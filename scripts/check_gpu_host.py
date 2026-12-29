@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check GPU allocation, mapping and submission with host IOKit fixtures."""
 import argparse
-from pathlib import Path
+import platform
 import subprocess
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2] / 'UniXNU'
+ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/marble_gpu_host'
 FLAGS = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined']
 CASES = {
@@ -30,47 +31,64 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     include = OUT / 'include'
     for name in ['IOKit/IOTypes.h', 'IOKit/IOReturn.h', 'IOKit/IOBufferMemoryDescriptor.h',
-                 'IOKit/IOLib.h', 'kern/task.h']:
+                 'IOKit/IOLib.h', 'kern/task.h', 'sys/resource_private.h']:
         path = include / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('#include "XnuMemoryFixture.h"\n')
-    # The board client queries task policy. The host tests expose the GPU role instead.
-    (include / 'mach').mkdir(exist_ok=True)
-    (include / 'mach/task_policy.h').write_text(
-        '#pragma once\nenum { TASK_FOREGROUND_APPLICATION = 1, TASK_BACKGROUND_APPLICATION = 2 };\n')
-    (include / 'kern/policy_internal.h').write_text("""#pragma once
-#include <mach/task_policy.h>
-enum { TASK_POLICY_DARWIN_BG, TASK_POLICY_ROLE };
-static inline int proc_get_effective_task_policy(task_t task, int policy) {
-    const int role = task_get_gpu_role(task);
-    if (policy == TASK_POLICY_DARWIN_BG) return role == 3;
-    return role == 4 ? TASK_BACKGROUND_APPLICATION : TASK_FOREGROUND_APPLICATION;
-}
-""")
-    driver = ROOT / 'drivers/NativeAdreno'
-    smmu = ROOT / 'kits/ArmSmmu4K'
+    driver = ROOT / 'shared/sources/Adreno740'
+    smmu = ROOT / 'shared/sources/ArmSmmu4K'
+    def host_source(stem):
+        source = driver / (stem + '.cpp')
+        if platform.machine() in ('arm64', 'aarch64'):
+            return source
+        # Use a host fence for ARM barriers in the simulated device only.
+        code = source.read_text()
+        host = code
+        for kind in ('st', 'sy'):
+            host = host.replace(f'__asm__ volatile("dsb {kind}":::"memory");',
+                                '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
+        if host == code:
+            return source
+        copy = OUT / source.name
+        copy.write_text(host)
+        return copy
+
     objects = []
     if any(name != 'memory' for name in selected):
         for stem in ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive', 'ArmSmmu4KStreams']:
             obj = OUT / (stem + '.o')
-            subprocess.run(['xcrun', 'clang', '-std=c11', *FLAGS, '-c',
+            subprocess.run(['clang', '-std=c11', *FLAGS, '-c',
                             smmu / (stem + '.c'), '-o', obj], check=True, timeout=90)
             objects.append(obj)
     pm4 = OUT / 'AdrenoPM4.o'
     if any(name in selected for name in ('submit', 'userclient')):
-        subprocess.run(['xcrun', 'clang', '-std=c11', *FLAGS, '-c',
-                        ROOT / 'kits/AdrenoPM4/AdrenoPM4.c', '-o', pm4], check=True, timeout=90)
-    includes = [value for path in [include, driver / 'tests', driver, smmu, ROOT / 'kits/AdrenoPM4']
+        subprocess.run(['clang', '-std=c11', *FLAGS, '-c',
+                        ROOT / 'shared/sources/AdrenoPM4/AdrenoPM4.c', '-o', pm4], check=True, timeout=90)
+    includes = [value for path in [include, driver / 'tests', driver, smmu, ROOT / 'shared/sources/AdrenoPM4']
                 for value in ['-I', str(path)]]
     for name in selected:
         binary = OUT / ('test_' + name)
         linked = objects if name != 'memory' else []
         if name in ('submit', 'userclient'):
             linked = [*linked, pm4]
-        command = ['xcrun', 'clang++', '-std=c++23', *FLAGS, *includes,
+        test = driver / 'tests' / ('test_' + name + '.cpp')
+        if name == 'vm':
+            # The last case deliberately retains quarantined buffers. Reclaim host doubles after its assertions.
+            code = test.read_text()
+            marker = '        CHECK(!fixture.live.empty());\n    }\n    std::printf("PASS:'
+            if code.count(marker) != 1:
+                raise RuntimeError('VM quarantine fixture changed; review host teardown')
+            test = OUT / test.name
+            test.write_text(code.replace(marker, '''        CHECK(!fixture.live.empty());
+    }
+    while (!fixture.live.empty()) fixture.live.back()->release();
+    while (!fixture.metadata.empty()) fixtureMetadataFree(fixture.metadata.back());
+    std::printf("PASS:'''))
+        command = ['clang++', '-std=c++23', *FLAGS, '-Wno-missing-field-initializers',
+                   '-Wno-deprecated-volatile', *includes,
                    driver / 'tests/HostKernelHooks.cpp',
-                   *[driver / (stem + '.cpp') for stem in CASES[name]],
-                   driver / 'tests' / ('test_' + name + '.cpp'), *linked, '-o', binary]
+                   *[host_source(stem) for stem in CASES[name]],
+                   test, *linked, '-o', binary]
         result = subprocess.run(command, capture_output=True, text=True, timeout=90)
         (OUT / (name + '_build.log')).write_text(result.stdout + result.stderr)
         if result.returncode:

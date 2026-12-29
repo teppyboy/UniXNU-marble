@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Check marble GPU IRQ dispatch and render pixels through the buffered scanout client."""
 import argparse
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -64,9 +64,12 @@ with tempfile.TemporaryDirectory(prefix='marble-gpu-scanout-') as tmp:
     test = tmp / 'irq.cpp'
     test.write_text(fixture)
     flags = ['-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined']
-    subprocess.run(['xcrun', 'clang++', *flags, '-I', DEVICE / 'package', test, '-o', tmp / 'irq'], check=True)
+    subprocess.run(['clang++', *flags, '-I', DEVICE / 'package', test, '-o', tmp / 'irq'], check=True)
     subprocess.run([tmp / 'irq'], check=True)
     print('PASS: Gen7 fence IRQ bit 20 and deferred preemption completion', flush=True)
+    if sys.platform != 'darwin':
+        print('SKIP: Metal scanout requires macOS (Foundation, Metal, IOSurface)')
+        sys.exit(0)
     subprocess.run(['xcrun', 'clang++', *flags, '-fobjc-arc', '-Wno-unused-parameter',
                     '-Wno-deprecated-declarations', '-I', DEVICE / 'package', '-I', driver,
                     DEVICE / 'package/tests/MarbleScanoutHost.mm',
