@@ -8,7 +8,7 @@ import tempfile
 device = Path(__file__).resolve().parents[1]
 source = (device / 'package/MarbleScanout.cpp').read_text()
 flip_start = source.index('IOReturn scanoutFlip(')
-flip_end = source.index('// Called with scanoutLock held, after the DCS sleep-in completes.', flip_start)
+flip_end = source.index('\n}', flip_start) + 2
 flip = source[flip_start:flip_end]
 flip = re.sub(r'__asm__ volatile\(.*?\);', '(void)0;', flip, flags=re.S)
 program = r'''
@@ -61,6 +61,11 @@ int main() {
  assert(scanoutFlip(0)==kIOReturnBusy&&!registers[0x5014/4]);
  fresh();registers[0x16018/4]=1U<<6;
  assert(scanoutFlip(0)==kIOReturnBusy&&!registers[0x5014/4]);
+ fresh();savedTiming=1;
+ assert(scanoutFlip(0)==kIOReturnSuccess && hasDeferredFlip && deferredSlot==0);
+ assert(scanoutFlip(1)==kIOReturnSuccess && deferredSlot==1 && marble_scanout_idle_stats[2]==2);
+ assert(!registers[0x5014/4] && !registers[0x16018/4] && !sleeps);
+ savedTiming=0;
  fresh();latchedAfter=0;assert(scanoutFlip(0)==kIOReturnTimeout);
  assert(registers[0x16018/4]==state.flush_mask&&ticks==50000000);
  fresh();state.pipe_mask=1U<<8;assert(scanoutFlip(0)==kIOReturnBadArgument);
