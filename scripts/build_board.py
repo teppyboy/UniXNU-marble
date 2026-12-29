@@ -59,13 +59,15 @@ def board_sources():
         yield None, IRIS/'kernel'/(name + '.cpp')
 
 
-def compile_unit(pair, cellular, incremental=False):
+def compile_unit(pair, cellular, incremental=False, bluetooth=False):
     record, source = pair
     if not record:
         record = BOOT/('MarbleMetal.command.json' if source.suffix == '.c' else 'MarbleDisplay.command.json')
     flags = ['-I'+str(folder) for folder in INCLUDES] + ['-I'+str(OUT)]
     if source.stem in ('MarbleBacklight', 'MarbleQrtr', 'MarbleAdsp', 'MarbleSsc', 'NativeHomeInput', 'MarbleHid18'):
         flags += ['-DMARBLE_ALS_BRIDGE=1']
+    if bluetooth and source.stem in ('MarbleMetal', 'MarbleHid18'):
+        flags.append('-DMARBLE_BLUETOOTH=1')
     if source.stem.startswith(('MarbleBluetooth', 'qbt_', 'btqca')):
         flags += ['-I'+str(SRC/'QcaBluetooth'/folder) for folder in ('include', 'src', 'shim', 'out/linux')]
     qcom, slots = cellular

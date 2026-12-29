@@ -514,6 +514,9 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
     const int install_error = native_gpu_addon_error ? native_gpu_addon_error :
         native_gpu_addon_files < 1 ? ENOENT : 0;
     __atomic_store_n(&marble_addon_install_result, install_error ? -install_error : 1, __ATOMIC_RELEASE);
+#if defined(MARBLE_BLUETOOTH)
+    native_marble_bluetooth_addon_ready();
+#endif
     if (install_error) return install_error;
     static const char source[] = "/private/var/ngpu/addons";
     static const char target[] = "/System/Library/Extensions";

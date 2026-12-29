@@ -24,6 +24,12 @@ def _metadata(path):
         raise ValueError(f'Invalid Bluetooth metadata: {path}') from exc
 
 
+def remove_audio_plugin(files):
+    for key in list(files):
+        if key.startswith('wired-hal/BTAudioHALPlugin.driver/'):
+            del files[key]
+
+
 def stage(files, root=INPUTS/'firmware/bluetooth', manifest=None):
     for key in OVERLAYS:
         if key not in files or not files[key][1]:

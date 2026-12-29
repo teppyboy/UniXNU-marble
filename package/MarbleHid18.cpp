@@ -88,6 +88,8 @@ extern "C" void native_marble_hid_start(void)
     native_marble_buttons_start();
     native_marble_haptics_start();
     native_marble_audio_start();
+#if defined(MARBLE_BLUETOOTH)
     native_marble_bluetooth_start();
+#endif
     IOLog("MarbleHID: Goodix digitizer started\n");
 }

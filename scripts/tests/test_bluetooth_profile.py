@@ -20,6 +20,12 @@ class BluetoothProfile(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bt.boot_args(bad, True)
 
+    def test_disabled_base_addon(self):
+        files = {'wired-hal/BTAudioHALPlugin.driver/Info.plist': (0o644, b'old'),
+                 'wired-hal/MarbleAudio.driver/Info.plist': (0o644, b'keep')}
+        bt.remove_audio_plugin(files)
+        self.assertEqual(list(files), ['wired-hal/MarbleAudio.driver/Info.plist'])
+
     def test_payload(self):
         files: dict[str, tuple[int, bytes]] = dict.fromkeys(bt.OVERLAYS, (0o755, b'overlay'))
         with tempfile.TemporaryDirectory() as tmp:

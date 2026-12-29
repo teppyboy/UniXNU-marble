@@ -88,7 +88,7 @@ def kernel_build(bluetooth=False):
     extra_units, cellular, audio_mod, abi_mod = board.prepare_cellular(work, voice_dir)
     units.extend(extra_units)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        objects = list(pool.map(lambda u: board.compile_unit(u, cellular, incremental=True), units))
+        objects = list(pool.map(lambda u: board.compile_unit(u, cellular, incremental=True, bluetooth=bluetooth), units))
     functions, data = audio_mod.bindings(work, work / 'MarbleCodecDevice.o', cellular[1])
     for source in abi_mod.emit_bindings({**functions, **data}, work, 'ioa2'):
         obj = source.with_suffix('.o')
@@ -339,6 +339,7 @@ def runtime_build(compiler, bluetooth=False):
     from marble_native_metal import NM_REPO, build_plugin, pack_addon, sign_binary
     runtime.mkdir(parents=True, exist_ok=True)
     files = unpack_addon(base/'runtime.gpuaddon')
+    bt.remove_audio_plugin(files)
     if bluetooth:
         bt.stage(files)
     # A device dump must replace the whole WCN6855 set together, including the M16T BDF.
