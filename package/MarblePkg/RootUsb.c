@@ -1189,7 +1189,8 @@ EFI_STATUS MarbleRootUsbContinue(VOID)
       } else if (!mRuntimeUsb) mUsb->Stop();
       return Retry ? EFI_NOT_READY : EFI_SUCCESS;
     } else if (!AsciiStrCmp(Command,"reboot")) {
-      Reply("OKAY",""); mUsb->Stop(); gRT->ResetSystem(EfiResetCold,EFI_SUCCESS,0,NULL);
+      if (!Reply("OKAY","")) continue;
+      mUsb->Stop(); gRT->ResetSystem(EfiResetCold,EFI_SUCCESS,0,NULL);
     } else Reply("FAIL","unknown command");
   }
 }
