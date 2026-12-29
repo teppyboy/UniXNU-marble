@@ -1,0 +1,72 @@
+import hashlib
+import plistlib
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import marble_bluetooth as bt
+import target
+
+
+class BluetoothProfile(unittest.TestCase):
+    def test_boot(self):
+        args = target.BOARD['payload']['kernel_args']
+        self.assertEqual(bt.boot_args(args, False), args)
+        self.assertEqual(bt.boot_args(args, True), ['bluetooth=1' if a == 'bluetooth=0' else a for a in args])
+        for bad in (args + ['qbt=0'], args + ['bluetooth=1'], [a for a in args if a != 'marble-wifi-service=1']):
+            with self.assertRaises(ValueError):
+                bt.boot_args(bad, True)
+
+    def test_payload(self):
+        files: dict[str, tuple[int, bytes]] = dict.fromkeys(bt.OVERLAYS, (0o755, b'overlay'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blob = b'firmware'
+            manifest = {'files': {'hpbtfw21.tlv': {'bytes': len(blob), 'sha256': hashlib.sha256(blob).hexdigest()}}}
+            with self.assertRaises(FileNotFoundError):
+                bt.stage(files, root, manifest)
+            path = root/'hpbtfw21.tlv'
+            path.write_bytes(b'bad data')
+            with self.assertRaises(ValueError):
+                bt.stage(files, root, manifest)
+            path.write_bytes(blob)
+            bt.stage(files, root, manifest)
+            self.assertEqual(files['firmware/qca/hpbtfw21.tlv'], (0o644, blob))
+            for key in bt.OVERLAYS:
+                with self.assertRaises(ValueError):
+                    bt.stage({k:v for k,v in files.items() if k != key}, root, manifest)
+
+    def test_kernel_dependencies(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bt, 'QBT', Path(tmp)):
+            root = Path(tmp)
+            (root/'tools').mkdir()
+            (root/'tools/source-lock.json').write_text('{"files":{"btqca.c":"bad"}}')
+            with self.assertRaises(FileNotFoundError):
+                list(bt.kernel_units(root))
+            (root/'out/linux').mkdir(parents=True)
+            (root/'out/linux/btqca.c').write_bytes(b'linux')
+            with self.assertRaises(ValueError):
+                list(bt.kernel_units(root))
+            with patch.object(bt, 'digest', return_value='bad'):
+                units = list(bt.kernel_units(root))
+            self.assertEqual({p.stem for _, p in units}, {'MarbleBluetooth', 'MarbleBluetoothFirmware',
+                             'btqca', 'qbt_core', 'qbt_geni', 'qbt_linux', 'qbt_transport'})
+
+    def test_jobs(self):
+        with patch.dict(sys.modules, {'kernel_toolchain': object()}):
+            import build_device as build
+        def jobs(labels):
+            return {'LaunchDaemons': {f'/System/Library/LaunchDaemons/{name}.plist': {'Label': name} for name in labels}}
+        data = plistlib.dumps(jobs(['org.unixnu.' + name for name in ('marble.cellular', 'marble.register-webkit', 'marble.debug', 'wifi.supplicant')]))
+        for enabled in (False, True):
+            with patch.object(build, 'stock_launchd', return_value=jobs(build.ANALYSIS_JOBS | {'com.apple.BlueTool'})):
+                cache = build.configure_jobs(data, enabled)
+            labels = {job['Label'] for job in cache['LaunchDaemons'].values()}
+            self.assertEqual(labels & build.ANALYSIS_JOBS, bt.JOBS if enabled else set())
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -66,6 +66,8 @@ def compile_unit(pair, cellular, incremental=False):
     flags = ['-I'+str(folder) for folder in INCLUDES] + ['-I'+str(OUT)]
     if source.stem in ('MarbleBacklight', 'MarbleQrtr', 'MarbleAdsp', 'MarbleSsc', 'NativeHomeInput', 'MarbleHid18'):
         flags += ['-DMARBLE_ALS_BRIDGE=1']
+    if source.stem.startswith(('MarbleBluetooth', 'qbt_', 'btqca')):
+        flags += ['-I'+str(SRC/'QcaBluetooth'/folder) for folder in ('include', 'src', 'shim', 'out/linux')]
     qcom, slots = cellular
     flags += ['-I'+str(folder) for folder in (PKG, PKG/'audio', qcom/'baseband', qcom/'ipa', source.parent)]
     if source.stem == 'MarbleUiPolicy27' and SYSTEM['build'] == '24C101':

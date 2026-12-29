@@ -13,6 +13,7 @@ import subprocess
 import sys
 from target import (BUILD, DEVICE, INPUTS, KERNEL, OS_VOLUME, OUTPUT, SDK,
                     SYSTEM, WORKSPACE, IOS_TARGET, PAGE_SIZE, XNU_16K_DIR, digest, save)
+import marble_bluetooth as bt
 import build_board as board
 import kernel_toolchain as k
 
@@ -60,8 +61,10 @@ def stock_bindings(abi, family):
     return objects
 
 
-def kernel_build():
+def kernel_build(bluetooth=False):
     work.mkdir(parents=True, exist_ok=True)
+    # Never reuse development controller objects in a subsequent default build.
+    shutil.copy2(INPUTS/'kernel/libMarbleBoot.a', work/'libMarbleBoot.a')
     _seed_archives()
     board.generate(work)
     from marble_board_sources import prepare_board_sources
@@ -76,7 +79,9 @@ def kernel_build():
         lines.append('};')
         vendor_inc.write_text('\n'.join(lines) + '\n')
     poster_provider_table()
-    units = list(board.board_sources())
+    units: list[tuple[Path | None, Path]] = list(board.board_sources())
+    if bluetooth:
+        units.extend(bt.kernel_units(board.BOOT))
     units.append((board.BOOT / 'MarbleExecutableDirectory27.command.json',
                   board.PKG / 'runtime/MarbleExecutableDirectory27.c'))
     voice_dir = os.environ.get('MARBLE_VOICE_DIR', WORKSPACE / 'cache/marble-voice-local/packs')
@@ -209,7 +214,7 @@ def stock_launchd():
     return plistlib.loads((system/'System/Library/xpc/launchd.plist').read_bytes())
 
 
-def configure_jobs(data):
+def configure_jobs(data, bluetooth=False):
     cache = stock_launchd()
     source = plistlib.loads(data)['LaunchDaemons']
     for label in ('marble.cellular', 'marble.register-webkit', 'marble.debug', 'wifi.supplicant'):
@@ -219,7 +224,11 @@ def configure_jobs(data):
             raise ValueError(f'Unexpected board service: {key}')
         cache['LaunchDaemons'][key] = source[key]
     jobs = cache['LaunchDaemons']
-    for label in sorted(ANALYSIS_JOBS):
+    if bluetooth:
+        for label in bt.JOBS | {'com.apple.BlueTool'}:
+            if sum(job.get('Label') == label for job in jobs.values()) != 1:
+                raise ValueError(f'Expected one Bluetooth service: {label}')
+    for label in sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS):
         key = '/System/Library/LaunchDaemons/' + label + '.plist'
         if jobs.pop(key)['Label'] != label:
             raise ValueError(key)
@@ -325,11 +334,13 @@ def resign_addon_binaries(files, info, pagesize):
     return retired, added
 
 
-def runtime_build(compiler):
+def runtime_build(compiler, bluetooth=False):
     from prepare_phone_resources import unpack_addon
     from marble_native_metal import NM_REPO, build_plugin, pack_addon, sign_binary
     runtime.mkdir(parents=True, exist_ok=True)
     files = unpack_addon(base/'runtime.gpuaddon')
+    if bluetooth:
+        bt.stage(files)
     # A device dump must replace the whole WCN6855 set together, including the M16T BDF.
     wifi_root = Path('firmware/ath11k/WCN6855/hw2.1')
     if (INPUTS / wifi_root).is_dir():
@@ -361,7 +372,7 @@ def runtime_build(compiler):
     if not hal.is_dir():
         raise FileNotFoundError(hal)
     for path in hal.rglob('*'):
-        if path.is_file() and path.relative_to(hal).parts[0] != 'BTAudioHALPlugin.driver':
+        if path.is_file() and (bluetooth or path.relative_to(hal).parts[0] != 'BTAudioHALPlugin.driver'):
             files['wired-hal/'+str(path.relative_to(hal))] = (path.stat().st_mode & 0o777, path.read_bytes())
     required = {
         'bin/marble-cellular', 'bin/unixnu-wpa_supplicant',
@@ -369,6 +380,11 @@ def runtime_build(compiler):
         'wired-hal/MarbleHaptics.driver/MarbleHaptics',
         'wp-local/DefaultWallpapers~iphone.plist',
     }
+    if bluetooth:
+        plugin = 'wired-hal/BTAudioHALPlugin.driver/'
+        required.add(plugin + 'Info.plist')
+        if plugin + 'Info.plist' in files:
+            required.add(plugin + plistlib.loads(files[plugin + 'Info.plist'][1])['CFBundleExecutable'])
     required.update('firmware/ath11k/WCN6855/hw2.1/' + name for name in
                     ('amss.bin', 'board-2.bin', 'm3.bin', 'regdb.bin'))
     if required - files.keys():
@@ -415,7 +431,7 @@ def runtime_build(compiler):
             rel = path.relative_to(nm_bundle).as_posix()
             mode = 0o755 if (rel == 'NativeAdrenoMetal' or rel.endswith('.dylib')) else 0o644
             files[bundle + rel] = (mode, path.read_bytes())
-    cache = configure_jobs(files['xpc/launchd.plist'][1])
+    cache = configure_jobs(files['xpc/launchd.plist'][1], bluetooth)
     from marble_ssh import install_ssh
     install_ssh(files, cache, resigned_added)
     info['poster_providers'] = register_posters(cache, files)
@@ -436,7 +452,7 @@ def runtime_build(compiler):
                bytes.fromhex(info['phone_ui_cdhash']),
                bytes.fromhex(info['cdhash'])} | resigned_retired
     for section in (info,info['cellular']):
-        section['launchd'].update(output_sha256=digest(path),removed_jobs=sorted(ANALYSIS_JOBS),
+        section['launchd'].update(output_sha256=digest(path),removed_jobs=sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS),
                                   original_entries_preserved=False)
     info['cellular']['signature'] = info['launchd_signature'] = sig
     owner = runtime/'owner.trustcache'
@@ -456,22 +472,23 @@ def runtime_build(compiler):
     info.update(files=len(files),page_size=PAGE_SIZE,cdhash=nm_cdhash,native_metal_commit=nm_rev,
                 power_threads_cdhash=identity,phone_ui_cdhash=ui_hash,
                 addon_sha256=digest(addon),trust_cache_sha256=digest(owner))
+    info['bluetooth'] = bluetooth
     save(runtime/'report.json',info)
 
-def pack():
+def pack(bluetooth=False):
     from pack_device import pack as assemble
-    assemble(work / 'kernel.release.macho', runtime, OUTPUT)
+    assemble(work / 'kernel.release.macho', runtime, OUTPUT, bluetooth=bluetooth)
 
 
-def build():
+def build(bluetooth=False):
     from prepare_shaders import prepare
     runtime.mkdir(parents=True, exist_ok=True)
     from marble_native_metal import build_air_precompiler
     compiler = build_air_precompiler(BUILD/'metal-host')
     prepare(runtime, compiler)
-    kernel_build()
-    runtime_build(compiler)
-    pack()
+    kernel_build(bluetooth)
+    runtime_build(compiler, bluetooth)
+    pack(bluetooth)
 
 
 if __name__ == '__main__':

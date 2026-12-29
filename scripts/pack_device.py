@@ -95,7 +95,7 @@ def storage_manifest(images, destination):
     return cursor
 
 
-def pack(kernel, runtime_dir, destination):
+def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     out = BUILD / 'package'
     root = INPUTS / 'system'
     dsp = INPUTS / 'firmware/adsp2.mbn'
@@ -143,6 +143,10 @@ def pack(kernel, runtime_dir, destination):
         raise ValueError('The kernel requires NativeMetal and board display support')
     from cellular import require_cellular
     require_cellular(runtime, native)
+    from marble_bluetooth import boot_args
+    if runtime.get('bluetooth', False) is not bluetooth:
+        raise ValueError('Bluetooth runtime and boot profiles differ')
+    board['payload']['kernel_args'] = boot_args(board['payload']['kernel_args'], bluetooth)
     arguments = ' '.join(board['payload']['kernel_args'])
     window = kernel_window(kernel, dsp, metadata, arguments, out / 'KernelSeed.bin', slpi)
     profile['root'] = {}

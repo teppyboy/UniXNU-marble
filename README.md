@@ -75,7 +75,7 @@ fastboot -s "$serial" reboot
 | 网络 | WCN6855 Wi-Fi、认证服务、基带、IPA、蜂窝数据及语音 |
 | 传感器与电源 | SLPI、传感器注册表、HID、自动亮度、充电和休眠 |
 | 系统界面 | 屏幕几何、灵动岛、横屏合成、壁纸扩展、动态模板与本地化资源 |
-| 蓝牙 | 源码留作开发，启动参数为 `bluetooth=0`，运行包停用蓝牙服务 |
+| 蓝牙 | 默认 `bluetooth=0`，停用蓝牙服务。`./marble build --bluetooth` 仅为本次构建启用实验性控制器、系统服务和音频插件 |
 
 ### 图形驱动
 
@@ -86,6 +86,8 @@ fastboot -s "$serial" reboot
 ## 维护
 
 系统升级时替换系统清单、对应磁盘与挂载卷、系统库索引、动态链接缓存数据和运行资源。内核 ABI 变化时同步设备 SDK、预链接符号、补丁与音频绑定。共享源码位于 `shared/source` 与 `shared/sources`。板级适配位于 `package`、`hal`、`dts` 和 `patches`。组件来源见 [source_origins.json](source_origins.json)，蜂窝代码来源见 [UPSTREAM.json](package/xigua/UPSTREAM.json)。
+
+蓝牙开发版需要先运行 `python3 shared/sources/QcaBluetooth/tools/prepare-linux.py` 准备锁定的 btqca 源码。基础 `runtime.gpuaddon` 须含 `bluetooth-lib/QcaBTType0.dylib` 和 `bluetooth-bin/QcaBluetooth.runtime`。按 `firmware/bluetooth/manifest.json` 将固件放入 `inputs/firmware/bluetooth/`，也可使用基础包内的 `firmware/qca/`。缺失或校验失败时构建停止。重新运行 `./marble build` 恢复默认配置。
 
 开发记录采用 Git 主线。本版配套 [NativeMetal fdc726f](https://github.com/FoXLinne/NativeMetal/commit/fdc726f)，镜像中的 `gpu-build.json` 记录驱动版本。
 

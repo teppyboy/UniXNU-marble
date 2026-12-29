@@ -60,7 +60,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action')
     sub.add_parser('status', help='显示开发版镜像路径')
-    sub.add_parser('build', help='编译内核、NativeMetal 和系统服务，生成开发版镜像')
+    build_parser = sub.add_parser('build', help='编译内核、NativeMetal 和系统服务，生成开发版镜像')
+    build_parser.add_argument('--bluetooth', action='store_true', help='启用实验性蓝牙开发配置')
     sub.add_parser('bootloader', help='从 RootStage 进入引导加载器 Fastboot')
     sub.add_parser('boot', help='通过 Fastboot 临时启动开发版')
     d = sub.add_parser('debug', help='查看连接、检查进程、接收和归档 Apple 系统日志')
@@ -90,7 +91,7 @@ def main():
         fcntl.flock(stream, fcntl.LOCK_EX)
         if args.action == 'build':
             from build_device import build
-            return build()
+            return build(bluetooth=args.bluetooth)
         if not (OUTPUT / IMAGE).is_file():
             raise SystemExit('请运行 ./marble build')
         serial = bootloader()
