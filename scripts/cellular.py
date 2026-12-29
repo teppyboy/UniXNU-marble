@@ -15,12 +15,12 @@ PREBOOT_KEY = KERNEL['baseband']['preboot_key'].encode().ljust(47, b'\0') + b'\1
 
 
 def add_service(files, output, cache):
-    from target import DEVICE as REPO, SDK, IOS_TARGET, PAGE_SIZE
+    from target import DEVICE as REPO, boot_runtime_script, IOS_TARGET, PAGE_SIZE
     from marble_native_metal import sign_binary
     import runpy
 
     source = REPO / 'package/MarbleCellularAgent.mm'
-    boot = runpy.run_path(str(SDK/'tree/scripts/build-boot-runtime.py'))
+    boot = runpy.run_path(str(boot_runtime_script()))
     program = 'bin/' + PROGRAM
     if program in files:
         raise ValueError('Duplicate cellular service in runtime')

@@ -12,7 +12,7 @@ import struct
 import subprocess
 import sys
 from target import (BUILD, DEVICE, INPUTS, KERNEL, OS_VOLUME, OUTPUT, SDK,
-                    SYSTEM, WORKSPACE, IOS_TARGET, PAGE_SIZE, XNU_16K_DIR, digest, save)
+                    SYSTEM, WORKSPACE, IOS_TARGET, PAGE_SIZE, XNU_16K_DIR, boot_runtime_script, digest, save)
 import marble_bluetooth as bt
 import build_board as board
 import kernel_toolchain as k
@@ -440,7 +440,7 @@ def runtime_build(compiler, bluetooth=False):
     path.write_bytes(plistlib.dumps(cache,sort_keys=False))
     subprocess.run(['plutil','-convert','binary1',path],check=True)
     assert plistlib.loads(path.read_bytes()) == cache
-    boot = runpy.run_path(str(SDK/'tree/scripts/build-boot-runtime.py'))
+    boot = runpy.run_path(str(boot_runtime_script()))
     sig_path = path.with_suffix('.plist.sig')
     subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE),
                     '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.wifi.launchd-cache',

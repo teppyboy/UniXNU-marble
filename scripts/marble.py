@@ -26,10 +26,11 @@ def status():
 def check_build_inputs():
     from target import INPUTS
     files = ('sdk/marble-boot/obj/MarbleCpu.command.json', 'sdk/sensor-work/registry/vendor.bin',
-             'sdk/tree/scripts/build-boot-runtime.py', 'kernel/libMarbleBoot.a',
+             'kernel/libMarbleBoot.a', 'firmware/uefi/UniXNU.efi', 'firmware/uefi/DarwinBoot.efi',
+             'firmware/uefi/MarbleBootstrap.efi',
              'runtime/runtime.gpuaddon', 'runtime/owner.trustcache', 'runtime/report.json',
              'firmware/adsp2.mbn', 'firmware/slpi2.mbn', 'board.json', 'identity.adt')
-    directories = ('system/ipsw', 'system/os', 'system/cryptex', 'firmware/uefi')
+    directories = ('system/ipsw', 'system/os', 'system/cryptex')
     missing = [name for name in files if not (INPUTS / name).is_file()]
     missing.extend(name for name in directories if not (INPUTS / name).is_dir())
     if missing:

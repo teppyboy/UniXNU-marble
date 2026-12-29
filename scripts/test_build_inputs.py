@@ -24,3 +24,19 @@ class BuildInputsTests(unittest.TestCase):
                              'system/cryptex', 'runtime/runtime.gpuaddon', 'firmware/slpi2.mbn'):
                     self.assertIn(name, result.stderr)
                 self.assertNotIn('system/os', result.stderr)
+                self.assertNotIn('build-boot-runtime.py', result.stderr)
+                for loader in ('UniXNU.efi', 'DarwinBoot.efi', 'MarbleBootstrap.efi'):
+                    self.assertIn('firmware/uefi/' + loader, result.stderr)
+
+    def test_runtime_helpers(self):
+        import runpy
+        from target import boot_runtime_script
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp)
+            helpers = runpy.run_path(str(boot_runtime_script(sdk)))
+            self.assertTrue(callable(helpers['verified_cdhash']))
+            self.assertTrue(callable(helpers['merge_launchd_cache']))
+            local = sdk/'tree/scripts/build-boot-runtime.py'
+            local.parent.mkdir(parents=True)
+            local.touch()
+            self.assertEqual(boot_runtime_script(sdk), local)

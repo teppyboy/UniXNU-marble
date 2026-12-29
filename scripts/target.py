@@ -28,6 +28,11 @@ DYLD_CACHE = INPUTS / 'system/cryptex/System/Library/Caches/com.apple.dyld'
 IMAGE = 'marble.img'
 
 
+def boot_runtime_script(sdk=SDK):
+    script = sdk / 'tree/scripts/build-boot-runtime.py'
+    return script if script.is_file() else DEVICE / 'shared/source/scripts/build-boot-runtime.py'
+
+
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
