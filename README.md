@@ -94,3 +94,15 @@ fastboot -s "$serial" reboot
 ```sh
 git -C work/UniXNU-marble log --first-parent --oneline
 ```
+
+### 相机链路诊断（未启用硬件）
+
+板级路由见 `package/MarbleCameraWiring.h`。使用 LineageOS 的 `android_kernel_xiaomi_sm8450-devicetrees` 提交 `27ed19d911349c27e341de5590cb405d7a1b1697`，运行 `python3 scripts/tests/check_camera_wiring.py <设备树仓库路径>` 核对四组 CCI、CSIPHY、时钟和复位引脚。路由表不包含模组识别、上电时序或校准数据。
+
+使用同级目录的 HackiOS（`af2c28996adea7dabcc63fe323a8170e1e8b9dd3`，许可见其 NOTICE.md）编译单帧诊断工具：
+
+    isp=../hackios/components/camera/src
+    clang -std=gnu11 -I"$isp" -Ihal -Ipackage scripts/capture_marble_camera.c "$isp/camera_isp.c" -lm -o /tmp/marble-camera
+    /tmp/marble-camera - < frame.rwframe > preview.bgra
+
+输入是一个完整的 RWFRAME1 头和 RAW10 数据，输出是宽高各减半的 BGRA，尺寸写入标准错误。省略 `-` 时读取本机 `/dev/hakios-camera`；Marble 尚无该设备的硬件驱动。主机测试 `python3 scripts/tests/check_camera_capture.py` 使用模拟读操作，不代表实机采集。
