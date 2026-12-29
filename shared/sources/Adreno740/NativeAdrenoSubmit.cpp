@@ -424,6 +424,15 @@ void NativeAdrenoSubmit::checkDisplayWatchLockFree()
     else if(__atomic_load_n(&ring_count_,__ATOMIC_ACQUIRE)==1u)reached=int32_t(done[0]-globalTarget)>=0;
     if(reached)fireDisplayWatchIfClaimed();
 }
+NativeAdrenoSubmit::~NativeAdrenoSubmit()
+{
+    global_imports_.release();
+    // Only release CPU bookkeeping. Quarantined device mappings must remain pinned.
+    for(size_t i=0;i<jobs_.count;++i)delete jobs_.items[i];
+    if(jobs_.items)IODeleteData(jobs_.items,Job *,jobs_.count);
+    if(fence_tag_)IOFree(fence_tag_,sizeof(uint32_t)*FenceMap);
+    if(fence_ring_)IOFree(fence_ring_,FenceMap);
+}
 IOReturn NativeAdrenoSubmit::poison()
 {
     poisoned_=true;return kIOReturnIOError;

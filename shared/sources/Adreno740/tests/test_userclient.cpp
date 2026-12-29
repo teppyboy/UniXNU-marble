@@ -212,8 +212,8 @@ int main()
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && reply.fence==1);
         /* The client's first submission carries the 26-word context entry (ending in the SRAM-init wait) before the IB. */
-        CHECK(cp.regs[0x0807]==72 && (ringmem[37]>>16&0x7fu)==0x3f && (ringmem[9]>>16&0x7fu)==0x1f && (ringmem[21]>>16&0x7fu)==0x3c);
-        CHECK(ringmem[38]==0x800000 && ringmem[39]==0 && ringmem[40]==256);
+        CHECK(cp.regs[0x0807]==74 && (ringmem[39]>>16&0x7fu)==0x3f && (ringmem[13]>>16&0x7fu)==0x1f && (ringmem[25]>>16&0x7fu)==0x3c);
+        CHECK(ringmem[40]==0x800000 && ringmem[41]==0 && ringmem[42]==256);
         CHECK(p.execbuf.stats().references_held==1);
         NativeAdrenoAbiBoFree released{allocated.handle};
         CHECK(p.client.freeBo(&released)==kIOReturnBusy); /* job outstanding */
@@ -382,7 +382,7 @@ int main()
         submit.buffer_count=1;submit.buffers[0]={allocated.handle,0x800000,2048};
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&submit,sizeof(submit),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
-        CHECK(reply.fence==1 && cp.regs[0x0807]==72);
+        CHECK(reply.fence==1 && cp.regs[0x0807]==74);
         NativeAdrenoAbiWaitFence wait{reply.fence,0};
         CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&wait,sizeof(wait),nullptr,0,&ringclock)==kIOReturnTimeout);
         fencemem[1]=1;
@@ -838,6 +838,9 @@ int main()
         native_adreno_import_rw_coherent = saved_imp;
         std::puts("PASS R5 Fix A: NativeAdrenoParamsImportRwCoherent query gating + WB-IS mapBo safety");
     }
+    // Simulated kernel teardown, after the poisoned-device retention assertions.
+    while(!fixture.live.empty())fixture.live.back()->release();
+    while(!fixture.metadata.empty())fixtureMetadataFree(fixture.metadata.back());
     std::printf("PASS: 1 complete user-client transaction with pre-submit wait, 1 CPU mapping lease block, 1 queue lifecycle block, 3 metadata refusals, 1 dispatched transaction, 6 dispatch size/argument refusals, 6 allocation refusals, 7 map refusals and 1 poisoned-commit retention case, 1 two-client shared-ring block with 8 scope/window refusals, 1 late-client first-scope block over software SMMU/CP peers\n");
 }
 /* Physical-page maintenance (imported BOs): record it; no host page is touched. */

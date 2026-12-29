@@ -287,7 +287,7 @@ public:
         return true;
     }
     NativeAdrenoSubmit()=default;
-    ~NativeAdrenoSubmit() {global_imports_.release();}
+    ~NativeAdrenoSubmit();
     NativeAdrenoSubmit(const NativeAdrenoSubmit &)=delete;
     NativeAdrenoSubmit &operator=(const NativeAdrenoSubmit &)=delete;
     IOReturn attach(NativeAdrenoVm *,NativeAdrenoRing *);
