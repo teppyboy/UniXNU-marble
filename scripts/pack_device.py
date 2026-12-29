@@ -30,8 +30,12 @@ def original_apple_adt(root, profile):
     if data.startswith((b'bvx2', b'bvxn', b'bvx-')):
         packed, decoded = root / 'apple.adt.lzfse', root / 'apple.adt'
         packed.write_bytes(data)
-        subprocess.run(['/usr/bin/compression_tool', '-decode', '-a', 'lzfse', '-i', str(packed),
-                        '-o', str(decoded)], check=True)
+        if sys.platform == 'linux':
+            prefix = Path(os.environ.get('UNIXNU_TOOLCHAIN', '/opt/unixnu-linux'))
+            decoder = [prefix / 'bin/lzfse', '-decode']
+        else:
+            decoder = ['/usr/bin/compression_tool', '-decode', '-a', 'lzfse']
+        subprocess.run([*decoder, '-i', packed, '-o', decoded], check=True)
         data = decoded.read_bytes()
     tree, end = read_adt(data)
     if end != len(data) or tree[0]['model'].rstrip(b'\0').decode() != profile['ipsw']['product']:
