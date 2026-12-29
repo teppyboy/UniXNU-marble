@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+import tempfile
 
 from target import BUILD, IMAGE, OUTPUT, SYSTEM, WORKSPACE
 
@@ -23,6 +24,29 @@ def status():
         print('构建命令  ./marble build')
 
 
+def build_tool_errors():
+    errors = []
+    try:
+        sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'],
+                                      text=True, stderr=subprocess.DEVNULL).strip()
+        if not sdk or not (Path(sdk) / 'System/Library/Frameworks/Foundation.framework/Headers/Foundation.h').is_file():
+            errors.append('iphoneos SDK: Foundation.framework')
+    except (OSError, subprocess.CalledProcessError):
+        errors.append('xcrun --sdk iphoneos')
+    # Linux XNU host tools may include a no-op codesign that accepts every file.
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / 'unsigned.txt'
+        probe.write_text('unsigned')
+        try:
+            result = subprocess.run(['codesign', '--verify', '--strict', probe],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if not result.returncode:
+                errors.append('codesign: accepted unsigned input')
+        except OSError:
+            errors.append('codesign: unavailable')
+    return errors
+
+
 def check_build_inputs():
     from target import INPUTS
     files = ('sdk/marble-boot/obj/MarbleCpu.command.json', 'sdk/sensor-work/registry/vendor.bin',
@@ -33,8 +57,11 @@ def check_build_inputs():
     directories = ('system/ipsw', 'system/os', 'system/cryptex')
     missing = [name for name in files if not (INPUTS / name).is_file()]
     missing.extend(name for name in directories if not (INPUTS / name).is_dir())
+    errors = build_tool_errors()
     if missing:
-        raise SystemExit(f'缺少本机构建输入（请参阅 README.md）：{INPUTS}\n  ' + '\n  '.join(missing))
+        errors.insert(0, f'缺少本机构建输入（请参阅 README.md）：{INPUTS}\n  ' + '\n  '.join(missing))
+    if errors:
+        raise SystemExit('\n'.join(errors))
 
 
 def fastboot_devices(timeout=8):

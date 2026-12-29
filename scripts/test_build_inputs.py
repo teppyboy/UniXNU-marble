@@ -40,3 +40,28 @@ class BuildInputsTests(unittest.TestCase):
             local.parent.mkdir(parents=True)
             local.touch()
             self.assertEqual(boot_runtime_script(sdk), local)
+
+    def test_reject_host_only_toolchain(self):
+        from marble import build_tool_errors
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('codesign', 'xcrun'):
+                tool = root/name
+                tool.write_text('#!/bin/sh\nexit 0\n')
+                tool.chmod(0o755)
+            with patch.dict(os.environ, PATH=tmp):
+                errors = build_tool_errors()
+                self.assertIn('iphoneos SDK: Foundation.framework', errors)
+                self.assertIn('codesign: accepted unsigned input', errors)
+                (root/'codesign').unlink()
+                (root/'xcrun').unlink()
+                self.assertEqual(build_tool_errors(), ['xcrun --sdk iphoneos', 'codesign: unavailable'])
+                header = root/'System/Library/Frameworks/Foundation.framework/Headers/Foundation.h'
+                header.parent.mkdir(parents=True)
+                header.touch()
+                (root/'xcrun').write_text('#!/bin/sh\necho "' + tmp + '"\n')
+                (root/'codesign').write_text('#!/bin/sh\nexit 1\n')
+                for name in ('xcrun', 'codesign'):
+                    (root/name).chmod(0o755)
+                self.assertEqual(build_tool_errors(), [])
