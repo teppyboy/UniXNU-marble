@@ -7,10 +7,12 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from marble_native_metal import NM_REPO, build_air_precompiler
-from target import BUILD
+from target import BUILD, INPUTS
 
 out = BUILD / 'metal-host'
 air = NM_REPO / 'cpp/air-to-nir'
+if not (INPUTS / 'mesa-host/build.ninja').is_file():
+    raise SystemExit('Run scripts/build_marble_mesa.py --host first')
 compiler = build_air_precompiler(out)
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)

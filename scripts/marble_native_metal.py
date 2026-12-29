@@ -135,7 +135,14 @@ def build_air_precompiler(out_dir: Path) -> Path:
     """Compile host and device AIR from the same compiler sources and cache ABI."""
     mesa = INPUTS / 'mesa-host'
     if not mesa.is_dir():
-        return INPUTS / 'nm_air_precompile'
+        binary = INPUTS / 'nm_air_precompile'
+        if sys.platform == 'linux':
+            if not os.access(binary, os.X_OK):
+                raise FileNotFoundError('Run scripts/build_marble_mesa.py --host first')
+            with binary.open('rb') as stream:
+                if stream.read(4) != b'\x7fELF':
+                    raise ValueError('Expected a Linux AIR precompiler; build Mesa with --host')
+        return binary
     out_dir.mkdir(parents=True, exist_ok=True)
     air = NM_REPO / 'cpp/air-to-nir'
     sources = [air / 'src' / name for name in AIR_SOURCES] + [air / 'tools/nm_air_precompile.cpp']
