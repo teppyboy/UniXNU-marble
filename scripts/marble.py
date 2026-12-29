@@ -23,6 +23,19 @@ def status():
         print('构建命令  ./marble build')
 
 
+def check_build_inputs():
+    from target import INPUTS
+    files = ('sdk/marble-boot/obj/MarbleCpu.command.json', 'sdk/sensor-work/registry/vendor.bin',
+             'sdk/tree/scripts/build-boot-runtime.py', 'kernel/libMarbleBoot.a',
+             'runtime/runtime.gpuaddon', 'runtime/owner.trustcache', 'runtime/report.json',
+             'firmware/adsp2.mbn', 'firmware/slpi2.mbn', 'board.json', 'identity.adt')
+    directories = ('system/ipsw', 'system/os', 'system/cryptex', 'firmware/uefi')
+    missing = [name for name in files if not (INPUTS / name).is_file()]
+    missing.extend(name for name in directories if not (INPUTS / name).is_dir())
+    if missing:
+        raise SystemExit(f'缺少本机构建输入（请参阅 README.md）：{INPUTS}\n  ' + '\n  '.join(missing))
+
+
 def fastboot_devices(timeout=8):
     lines = subprocess.check_output(['fastboot', 'devices'], text=True, timeout=timeout).splitlines()
     return [line.split()[0] for line in lines if line.strip()]
@@ -90,6 +103,7 @@ def main():
     with (BUILD / 'marble.lock').open('a') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         if args.action == 'build':
+            check_build_inputs()
             from build_device import build
             return build(bluetooth=args.bluetooth)
         if not (OUTPUT / IMAGE).is_file():
