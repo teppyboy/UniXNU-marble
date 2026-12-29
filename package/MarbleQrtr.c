@@ -4,6 +4,7 @@
  * battery manager runs in the charger domain. Everything runs in the DSP thread's callbacks: each packet is
  * handled at once and any answer is queued with marble_adsp_send, so nothing here waits. */
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include "QcomQrtr.h"
