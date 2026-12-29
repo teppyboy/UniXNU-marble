@@ -370,6 +370,19 @@ index 37fc89df9abcb452d0b78636a8055ef9de0a29ed..c2cc0f98189d1fba645287de33374fd4
    expect([]{header[16]^=1;},false,0,false);
    expect([]{entries[16]^=1;},false,0,false);
    expect([]{put32(header+12,4097);},false,0);
+diff --git a/tests/RootWindowRead.cpp b/tests/RootWindowRead.cpp
+index 22a67ac4816d7d821fbe50ed49e59961e4ac7011..9f9fec4f88af937b96f2cfa30363dbd711c20fa3 100644
+--- a/tests/RootWindowRead.cpp
++++ b/tests/RootWindowRead.cpp
+@@ -77,7 +77,7 @@ int main() {
+     assert(r.status==2 && r.done==131072 && !o.held); }
+   { Ops o(s); o.shortCopy=17; auto r=ufsReadWindow(o,0,o.disk.size(),0,8,s.bounce);
+     assert(r.status==2 && r.done==17 && !o.held && o.output[17]==0xa5); }
+-  { Ops o(s); for(auto count:{0ULL,UINT64_MAX}) {
++  { Ops o(s); for(auto count:{uint64_t(0),UINT64_MAX}) {
+       auto r=ufsReadWindow(o,0,o.disk.size(),0,count,s.bounce); assert(r.status==1 && !o.reads); }
+     auto r=ufsReadWindow(o,0,o.disk.size(),o.disk.size()/512,1,s.bounce); assert(r.status==1 && !o.reads); }
+   // First reader pauses inside verification until a second request has tried
 diff --git a/tests/SmmuTakeover.cpp b/tests/SmmuTakeover.cpp
 index bc94443e4a366d4073a73082a756303e6316eb92..d5304c71ea4543c90839468dd7e56b1ff79c6a9b 100644
 --- a/tests/SmmuTakeover.cpp

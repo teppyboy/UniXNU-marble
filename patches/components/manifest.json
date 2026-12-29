@@ -4,8 +4,8 @@
     "base": "08a32b56e1b9e9d0e9d2ee0644d1c5825e8215fe",
     "source": "shared/sources/Adreno740",
     "files": 115,
-    "index_sha256": "0b0eed6f25b9c6dd56256072b92e09d630636ec963a18b1e171b4055525abd18",
-    "sha256": "2ebd9d9d31c5b81453dc37b4d2987c47e1f138940b482b4956c28a4ce34786aa"
+    "index_sha256": "3b54d45a69fe4c81cbd7d5846ed15f125f6dd68fc20f7dcdae01d4d4e0c8931d",
+    "sha256": "81441116d61af30e5bff84f435f89814a658098f38dc59cd7b0a22e18a60364e"
   },
   "AdrenoFirmware": {
     "url": "https://github.com/UniXNU/AdrenoFirmware.git",
@@ -116,8 +116,8 @@
     "base": "57f031c99d7f69ffa611626bebaeab0731e93254",
     "source": "shared/sources/ShengUfs",
     "files": 31,
-    "index_sha256": "4d0c0c15f4570c4acf56a11ab1233375aa1dd6e9842876e938fe79ddef3c4b03",
-    "sha256": "d8f6bcd162531c6e16caf1ce366c2c91e0b869a1ac6ff53f37621b6f00a63557"
+    "index_sha256": "77530a981120af178db841adf9d5fc5c8375ff6db5a9a796f8a297651c52dda1",
+    "sha256": "7dc2c52480d7e588db8858f2c3e936f8015f2beb3f3363614322c3489d04b522"
   },
   "SoftwareAES": {
     "url": "https://github.com/UniXNU/SoftwareAES.git",

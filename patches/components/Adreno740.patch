@@ -4429,7 +4429,7 @@ index 8cdc4b8498f50b387aabec77ac2404d04a13f09b..2070a49412acf1d9ee70695591c065cd
      const volatile uint64_t *pageMapping(size_t i) const {return i<count_?pages_[i].mapping:nullptr;}
      void quarantine() {quarantined_=true;}
 diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
-index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401eccae0cd76cc 100644
+index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..9cae60f1bc66381fc623bb40e80a7425e0c503a3 100644
 --- a/NativeAdrenoSubmit.cpp
 +++ b/NativeAdrenoSubmit.cpp
 @@ -2,6 +2,7 @@
@@ -4594,7 +4594,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
  extern "C" volatile uint32_t native_adreno_table_switches[8];
  /* Where the last recover() stopped: [0] the step (1 fence read, 2 restart hook, 3 table write, 4 nop encode, 5 replay vm, 6 replay submit), [1] the IOReturn or value there, [2] fence, [3] last submitted. */
  extern "C" {volatile uint32_t native_adreno_recover_trace[4];}
-@@ -68,13 +189,241 @@ extern "C" {volatile uint32_t native_adreno_recover_trace[4];}
+@@ -68,13 +189,250 @@ extern "C" {volatile uint32_t native_adreno_recover_trace[4];}
   * ring the CP ran at submit << 16 | switch in flight << 20 | restarts that replayed it << 24, [7] when it was last replayed (us, 0 never).
   * native_adreno_tl_count is the total. */
  /* diag=1, set by the service before any client attaches: the driver's diagnostics (the jobs' timeline, the CP stamps) run only then. */
@@ -4834,10 +4834,19 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
 +    else if(__atomic_load_n(&ring_count_,__ATOMIC_ACQUIRE)==1u)reached=int32_t(done[0]-globalTarget)>=0;
 +    if(reached)fireDisplayWatchIfClaimed();
 +}
++NativeAdrenoSubmit::~NativeAdrenoSubmit()
++{
++    global_imports_.release();
++    // Only release CPU bookkeeping. Quarantined device mappings must remain pinned.
++    for(size_t i=0;i<jobs_.count;++i)delete jobs_.items[i];
++    if(jobs_.items)IODeleteData(jobs_.items,Job *,jobs_.count);
++    if(fence_tag_)IOFree(fence_tag_,sizeof(uint32_t)*FenceMap);
++    if(fence_ring_)IOFree(fence_ring_,FenceMap);
++}
  IOReturn NativeAdrenoSubmit::poison()
  {
      poisoned_=true;return kIOReturnIOError;
-@@ -101,6 +450,8 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
+@@ -101,6 +459,8 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
      if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
      if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
      vm_=vm;ring_=ring;rings_[0]=ring;ring_count_=1;attached_=true;stats_={};table_vm_=vm;
@@ -4846,7 +4855,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      if(!native_adreno_tl && native_adreno_diag) {   /* the jobs' timeline is a diagnostic (diag=1) */
          const uint32_t cap=16384;
          volatile uint64_t (*memory)[8]=(volatile uint64_t (*)[8])IOMallocZero(sizeof(uint64_t)*8*cap);
-@@ -205,11 +556,45 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
+@@ -205,11 +565,45 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
      if(preempt_.inFlight()) {
          if(!completeSwitch()) {
              /* The CP never finished a switch: no more are tried (the restart in recover() brings the CP back). */
@@ -4893,7 +4902,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
              }
              return;
          }
-@@ -228,7 +613,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
+@@ -228,7 +622,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
          if(!first)continue;
          if(i!=0 && high) {
              const uint64_t since=first->submit_us>low_service_us_?first->submit_us:low_service_us_;
@@ -4902,7 +4911,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
          }
          /* The incoming ring's preemption record keeps what it was given at setup and what the CP saved into it when it switched the
           * ring out (read pointer, info, errno); only the write pointer the CP resumes at is given again before every switch. */
-@@ -239,7 +624,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
+@@ -239,7 +633,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
          uint64_t ttbr0=0;
          if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
          (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
@@ -4911,7 +4920,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
          /* The trigger itself refused (a register write failed): the second ring cannot be reached, so it is given up at once and the
           * jobs already queued on it are replayed by the restart the hang check asks for. */
          preempt_.noteSkipped();
-@@ -255,13 +640,21 @@ bool NativeAdrenoSubmit::completeSwitch()
+@@ -255,13 +649,21 @@ bool NativeAdrenoSubmit::completeSwitch()
      NativeAdrenoRing *const now=ring(preempt_.loaded());
      for(unsigned i=0;i<ring_count_;++i)ring(i)->setCurrent(false);
      if(!now) {markPreemptDead(6);return false;}
@@ -4935,7 +4944,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      }
      aging_grant_=false;
      return true;
-@@ -286,11 +679,128 @@ bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uin
+@@ -286,11 +688,128 @@ bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uin
      if(rings){rings[0]=done[0];rings[1]=done[1];}
      *submitted=issued;*retired=prefix;return true;
  }
@@ -5065,7 +5074,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      if(!high || !low || high==low)return kIOReturnBadArgument;
      if(!high->preemption() || !low->preemption())return kIOReturnBadArgument;
      for(unsigned i=0;i<NativeAdrenoPreemptRingCount;++i)
-@@ -307,8 +817,23 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
+@@ -307,8 +826,23 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
          if(r->resetExecutedTable(ttbr0))return kIOReturnIOError;
          (void)r->writePreemptRecord(setup.pages.record_cpu[i]);
      }
@@ -5090,7 +5099,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      high->setCurrent(true);low->setCurrent(false);
      preempt_setup_=setup;low_service_us_=low_slice_until_=0;aging_grant_=false;
      const IOReturn attached_preempt=preempt_.attach(&setup.io,setup.pages,0,setup.now,setup.clock);
-@@ -316,21 +841,26 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
+@@ -316,21 +850,26 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
      preempt_on_=true;
      return kIOReturnSuccess;
  }
@@ -5120,7 +5129,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
          if(native_adreno_tl_cap) {
              const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];
              slot[0]=(uint64_t)job.fence|(uint64_t)job.count<<32|(uint64_t)stamped<<58;slot[1]=job.submit_us;
-@@ -342,12 +872,15 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
+@@ -342,12 +881,15 @@ IOReturn NativeAdrenoSubmit::release(Job &job)
              native_adreno_tl_count=n+1;
          }
      }
@@ -5137,7 +5146,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      attached_=false;vm_=nullptr;ring_=nullptr;return kIOReturnSuccess;
  }
  bool NativeAdrenoSubmit::queueOutstanding(uint64_t queue) const
-@@ -369,8 +902,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
+@@ -369,8 +911,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
      return submit(nullptr,buffers,count,queue,fence,nullptr);
  }
  IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
@@ -5148,7 +5157,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      if(!fence)return kIOReturnBadArgument;*fence=0;
      if(!vm)vm=vm_;
      NativeAdrenoVm *const vm_=vm;   /* this submission's VM: every vm_ below is the job's own */
-@@ -378,22 +912,36 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -378,22 +921,36 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
      /* msm_ioctl_gem_submit refuses a VM a hang made unusable. */
      if(vm->unusable())return kIOReturnNotPermitted;
      if(!buffers || !count || count>SubmitMaxBuffers)return kIOReturnBadArgument;
@@ -5188,7 +5197,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
          uint32_t header=0;
          if(AdrenoPM4Type7(SubmitIndirectBuffer,SubmitIbWords,&header)!=AdrenoPM4Success)
              return poison();
-@@ -401,22 +949,38 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -401,22 +958,38 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
          words[word_count++]=(uint32_t)buffer.iova;
          words[word_count++]=(uint32_t)(buffer.iova>>32);
          words[word_count++]=(uint32_t)(buffer.bytes/4);
@@ -5231,7 +5240,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      uint32_t value=0;
      /* int-070: the first IB word as the kernel's cacheable alias and DRAM see it before any maintenance, then DRAM after the CPU
       * caches over every mapped BO are cleaned and invalidated. The board shows the last submission's record on a stall. */
-@@ -436,9 +1000,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -436,9 +1009,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
          uint32_t lines=0,dirty=0,stale=0;size_t budget=SubmitAuditBytes;
          /* The re-assertion above is the correction and runs every time; the audit only detects. It found no dirty line in int-141's
           * 133798 nor in i566's 2765132 (1358 audits of every eighth submission, about 2 ms each under the publish lock, so every eighth
@@ -5243,7 +5252,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
          if(!audit_now)budget=0;
          for(size_t i=0;i<count && budget && !audited;++i) {   /* a failed re-assertion skips the audit and ends the trust */
              const size_t bytes=buffers[i].bytes<budget?(size_t)buffers[i].bytes:budget;
-@@ -456,12 +1020,31 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -456,12 +1029,31 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
              native_adreno_wc_distrusted=native_adreno_coherence[0]+1;
          }
      }
@@ -5277,7 +5286,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      if(!status && sample) {
          (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
          native_adreno_coherence[0]=native_adreno_coherence[0]+1;
-@@ -478,8 +1061,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -478,8 +1070,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
       * submission (10944 in i568), so each frame began with page walks. A stalled fence still invalidates (below). */
      if(status) {
          for(size_t i=0;i<handle_count;++i) {vm_->retireJobAfterCompletion(handles[i]);++stats_.references_retired;}
@@ -5288,7 +5297,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      /* The ring this job goes to (the first ring alone unless the board turned the switch on). */
      unsigned index=preemption()?ringForPriority():0;
      /* A priority change cannot overtake this queue's earlier submissions. It moves
-@@ -487,19 +1071,20 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -487,19 +1080,20 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
      for(const auto &earlier:jobs_)
          if(earlier.active && earlier.queue==queue) {index=earlier.ring;break;}
      NativeAdrenoRing *const target=ring(index);
@@ -5313,7 +5322,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      }
      /* One numbering for both rings: a fence tells its own ring, and a switch's arrival retires the jobs queued behind it. */
      /* The board's earlier submissions (the CP init and the probes) numbered themselves on the first ring: the next number is above
-@@ -512,32 +1097,46 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+@@ -512,32 +1106,46 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
          if(!value)fence_issued_=base;
          /* A poisoned ring may already have consumed the WPTR write, so the
           * referenced buffers cannot be retired here. */
@@ -5363,7 +5372,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      return kIOReturnSuccess;
  }
  IOReturn NativeAdrenoSubmit::observeFence(uint32_t fence,const NativeAdrenoRingClock *clock,
-@@ -545,11 +1144,12 @@ IOReturn NativeAdrenoSubmit::observeFence(uint32_t fence,const NativeAdrenoRingC
+@@ -545,11 +1153,12 @@ IOReturn NativeAdrenoSubmit::observeFence(uint32_t fence,const NativeAdrenoRingC
  {
      if(!attached_ || poisoned_)return kIOReturnNotReady;
      if(!fence)return kIOReturnBadArgument;
@@ -5377,7 +5386,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      if(result==NativeAdrenoRingFencePoisoned)return poison();
      if(result==NativeAdrenoRingFenceArgument)return kIOReturnBadArgument;
      if(result==NativeAdrenoRingFenceTimeout)return kIOReturnTimeout;
-@@ -568,7 +1168,7 @@ static bool snapshot_due(uint32_t *taken,uint64_t pending)
+@@ -568,7 +1177,7 @@ static bool snapshot_due(uint32_t *taken,uint64_t pending)
      if(want<=*taken)return false;
      *taken=want;return true;
  }
@@ -5386,7 +5395,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
  {
      const uint32_t next=observed+1;   /* the fence the CP is working on */
      const uint64_t now=clock && clock->now_us?clock->now_us(clock->cookie):0;
-@@ -596,9 +1196,55 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+@@ -596,9 +1205,55 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
              if(stall_timeouts>native_adreno_unstick[12])native_adreno_unstick[12]=stall_timeouts;
          }
          stall_fence=next;stall_timeouts=0;stall_stage=0;
@@ -5442,7 +5451,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      /* A fence that stops while the CP sits idle with work in the ring (int-317 hung with RBBM idle, RPTR short of WPTR, both threads at the same
       * cache clean) is nearly always a write pointer the CP never took: giving it again after a few waits ends it in a couple of milliseconds
       * (i343: 206 of 213 stalls ended at the second stage, 60 to 85 ms each, most of it the 100 waits before the write). After 10 waits now:
-@@ -607,10 +1253,11 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+@@ -607,10 +1262,11 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
       * 5 ms against 1 ms waits, so most "stalls" are ordinary jobs still running; the write pointer is never dropped (fenced writes saw no
       * drop) and invalidating at map time changed nothing. i553: the handler ran on 6712 of 6911 jobs. It now waits for 50 ms without
       * progress, measured in time (a timed-out wait is one poll, 100 us or less), and so does the snapshot below. */
@@ -5455,7 +5464,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
          log(stall_fence,1,pending,r0&0xffff,w0);
      }
      /* Still stopped well after that: the way a6xx drains the bus before a reset, which lets a write that was never acknowledged end. */
-@@ -622,11 +1269,26 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+@@ -622,11 +1278,26 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
          native_adreno_unstick[5]=ack[0];native_adreno_unstick[6]=ack[1];
          log(stall_fence,3,pending,r0&0xffff,w0);
      }
@@ -5486,7 +5495,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      (void)vm_->faultState(fault);
      for(uint32_t i=0;i<4;++i)native_adreno_stall_mem[i]=fault[i];
      uint64_t ib=0;uint32_t size=0;
-@@ -638,6 +1300,9 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+@@ -638,6 +1309,9 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
      if(!stalled->ibBefore(words[16],&ib,&size))peekIb(space,ib,size,words[18],&native_adreno_stall_mem[4+17]);
      else peekFetch(space,(uint64_t)words[11]<<32|words[17],&native_adreno_stall_mem[4+17]);   /* BV IB1 base: the low word only */
      peekFetch(space,(uint64_t)words[21]<<32|words[20],&native_adreno_stall_mem[4+34]);
@@ -5496,7 +5505,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      {
          uint64_t brIb=(uint64_t)words[11]<<32|words[10],bvIb=(uint64_t)words[11]<<32|words[17];
          if(!stalled->ibBefore(words[8],&ib,&size))brIb=ib;
-@@ -647,14 +1312,51 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
+@@ -647,14 +1321,51 @@ void NativeAdrenoSubmit::noteStall(uint32_t observed,const NativeAdrenoRingClock
          native_adreno_stall_mem[57]=(uint32_t)space->handleAt(bvIb);
          native_adreno_stall_mem[58]=(uint32_t)space->handleAt((uint64_t)words[21]<<32|words[20]);
      }
@@ -5548,7 +5557,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      Job *job=find(fence);
      if(preemption() && fence && fence_issued_ && (int32_t)(fence-fence_issued_)<=0 && !job)return kIOReturnSuccess;
      driveSwitch(clock);
-@@ -664,31 +1366,32 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
+@@ -664,31 +1375,32 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
      if(!r)return kIOReturnBadArgument;
      if(!job) {
          native_adreno_fence_wait[6]=native_adreno_fence_wait[6]+1;
@@ -5585,7 +5594,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      return kIOReturnSuccess;
  }
  IOReturn NativeAdrenoSubmit::waitAll(const NativeAdrenoRingClock *clock,uint32_t timeout_us)
-@@ -713,31 +1416,197 @@ IOReturn NativeAdrenoSubmit::waitRange(uint64_t first,uint64_t count,const Nativ
+@@ -713,31 +1425,197 @@ IOReturn NativeAdrenoSubmit::waitRange(uint64_t first,uint64_t count,const Nativ
      }
      return kIOReturnSuccess;
  }
@@ -5795,7 +5804,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      if(!progress)return false;
      ++progress_retries_;
      return true;
-@@ -750,18 +1619,29 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
+@@ -750,18 +1628,29 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
      const uint32_t last0=ring(0)->lastSubmitted(),last1=preemption()?ring(1)->lastSubmitted():0;
      const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
      if(!last)return kIOReturnSuccess;
@@ -5829,7 +5838,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
                  return kIOReturnSuccess;
              }
          }
-@@ -769,13 +1649,40 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
+@@ -769,13 +1658,40 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
      NativeAdrenoRing *const r=ringOfFence(last)?ringOfFence(last):ring(0);
      uint32_t fence=0;
      if(r->observeFence(last,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
@@ -5873,7 +5882,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
  {
      if(!out)return kIOReturnBadArgument;*out={};
      if(!attached_)return kIOReturnNotReady;
-@@ -784,7 +1691,8 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+@@ -784,7 +1700,8 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
      const uint32_t last0=ring(0)->lastSubmitted(),last1=preemption()?ring(1)->lastSubmitted():0;
      const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
      uint32_t fence=0;
@@ -5883,7 +5892,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      stranded_=false;last_stranded_=stranded;
      if(stranded) {
          /* No job is to blame: the second ring's work never got a CP. What each ring finished retires by that ring's own fence, and the
-@@ -793,7 +1701,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+@@ -793,7 +1710,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
              uint32_t done=0;
              NativeAdrenoRing *const r=ringOfFence(job.fence)?ringOfFence(job.fence):ring(0);
              if(!r->fenceValue(&done) && (int32_t)(done-job.fence)>=0) {
@@ -5892,7 +5901,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
                  ++stats_.completed;
              }
          }
-@@ -810,7 +1718,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+@@ -810,7 +1727,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
              uint32_t done=0;
              NativeAdrenoRing *const r=ringOfFence(job.fence)?ringOfFence(job.fence):ring(0);
              if(!r->fenceValue(&done) && (int32_t)(done-job.fence)>=0) {
@@ -5901,7 +5910,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
                  ++stats_.completed;
              } else if(!any || (int32_t)(job.fence-oldest)<0) {oldest=job.fence;any=true;}
          }
-@@ -836,11 +1744,13 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+@@ -836,11 +1753,13 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
      /* A hang inside a second-ring job is blamed on the second ring: it is given up (reason 4), the replay and everything after run on the first. */
      if(guilty && guilty->ring==1)markPreemptDead(4);
      recovery_info_[0]=guilty?uint32_t(guilty->ring):9;recovery_info_[1]=last0;recovery_info_[2]=last1;recovery_info_[3]=preemption()?preempt_.loaded():0;
@@ -5918,7 +5927,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
      /* The GPU is idle after the restart's CP init: the CPU installs the kernel table, and each replayed job switches to its own. */
      if(table_mode_) {
          if(!write_table_) {native_adreno_recover_trace[0]=3;native_adreno_recover_trace[1]=0;return poison();}
-@@ -852,22 +1762,33 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+@@ -852,22 +1771,33 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
      /* The restart's CP init ran on the first ring: it is the one the CP runs and every replayed job goes there, whatever ring it
       * came from (the words are ring-agnostic and their fence numbers are kept, so each waiter still finds its value). */
      if(preemption()) {
@@ -5957,7 +5966,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
          if(status) {native_adreno_recover_trace[0]=5;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
          ring(0)->useContext(job?job->context:0);
          uint32_t value=0;
-@@ -882,9 +1803,73 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
+@@ -882,9 +1812,73 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
          ++out->replayed;
      }
      ++stats_.restarts;
@@ -6033,7 +6042,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..a9f5361b5258bdf5dcc22dd43401ecca
 +    return ((uint64_t)surface_gen_overflow_<<32);
  }
 diff --git a/NativeAdrenoSubmit.h b/NativeAdrenoSubmit.h
-index e60a945eba557818f5846fee42cd15f8e6cb8f8d..90d302b3edd13d5984c4c9105f40e409c890bd15 100644
+index e60a945eba557818f5846fee42cd15f8e6cb8f8d..69a64e7e304a4e46fafbf12b5f2cabe5fdd4836a 100644
 --- a/NativeAdrenoSubmit.h
 +++ b/NativeAdrenoSubmit.h
 @@ -4,6 +4,8 @@
@@ -6253,7 +6262,7 @@ index e60a945eba557818f5846fee42cd15f8e6cb8f8d..90d302b3edd13d5984c4c9105f40e409
      }
      NativeAdrenoSubmit()=default;
 -    ~NativeAdrenoSubmit()=default;
-+    ~NativeAdrenoSubmit() {global_imports_.release();}
++    ~NativeAdrenoSubmit();
      NativeAdrenoSubmit(const NativeAdrenoSubmit &)=delete;
      NativeAdrenoSubmit &operator=(const NativeAdrenoSubmit &)=delete;
      IOReturn attach(NativeAdrenoVm *,NativeAdrenoRing *);
@@ -8849,7 +8858,7 @@ index bd8bb75ff1f439377e8137efb0d5b7cc172a56ce..0d7ad705027c8385bdb84eaefe7d676a
          if(pick<NativeGpuTraceMetadata)gpuMetadata[pick]=record;
          else __atomic_add_fetch(&gpuTrace.dropped,1,__ATOMIC_RELAXED);
 diff --git a/tests/HostKernelHooks.cpp b/tests/HostKernelHooks.cpp
-index 3b13d0ccb16a9c6faa83b80a7c00d33fddc2672f..f91c99b0c55fa221056fe4355d00c17a98a6eefe 100644
+index 3b13d0ccb16a9c6faa83b80a7c00d33fddc2672f..4f8e759f7038a807dfdab2a3d3f6691ebd5287ca 100644
 --- a/tests/HostKernelHooks.cpp
 +++ b/tests/HostKernelHooks.cpp
 @@ -2,6 +2,7 @@
@@ -8864,8 +8873,8 @@ index 3b13d0ccb16a9c6faa83b80a7c00d33fddc2672f..f91c99b0c55fa221056fe4355d00c17a
  extern "C" __attribute__((weak)) uint64_t native_adreno_now_us() {return 0;}
  
  extern "C" __attribute__((weak)) void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t) {}
-+extern "C" __attribute__((weak)) void native_adreno_submit_rejected(uint32_t,uint32_t,uint32_t,
-+    uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {}
++// NativeAdrenoSubmitDiagnostic.h already makes the rejection callback optional.
++// A second weak definition would shadow the test observer on ELF.
 +
 +// The pool's kernel services: a range's "kernel mapping" is host memory that stands for its pages, filled with a pattern no test
 +// writes, so a page handed out without its zero fill shows. The scrub is the kernel's: lines dropped (counted), then zeros.
@@ -11544,7 +11553,7 @@ index 00845ec3e0fcec87bcebc33281db6486e36c3a16..ec5e2f3d86887d22dd6ee6cd59698549
  IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
  {CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}
 diff --git a/tests/test_submit.cpp b/tests/test_submit.cpp
-index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..28a63c724ee617584aa19ea52e682bb995eae981 100644
+index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9c1c553e8 100644
 --- a/tests/test_submit.cpp
 +++ b/tests/test_submit.cpp
 @@ -8,7 +8,31 @@
@@ -11606,7 +11615,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..28a63c724ee617584aa19ea52e682bb9
  int main()
  {
      /* One validated indirect-buffer submission with exact ring bytes. */
-@@ -120,10 +147,10 @@ int main()
+@@ -120,13 +147,13 @@ int main()
          static_cast<volatile uint32_t *>(p.object.mapping())[0]=0x70970001u;
          const unsigned cache_calls=fixture.cache_calls;
          mmio[(CB+0x618)/4]=0xffffffffu;
@@ -11615,10 +11624,16 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..28a63c724ee617584aa19ea52e682bb9
          CHECK(fixture.cache_calls==cache_calls+1 && mmio[(CB+0x618)/4]==0xffffffffu);
 -        CHECK(native_adreno_coherence[0]==1 && native_adreno_coherence[1]==0x70970001u &&
 -            native_adreno_coherence[2]==~0u && native_adreno_coherence[3]==~0u);   /* no board DRAM reader installed */
+-        CHECK(cp.writes.back()==0x0807 && cp.regs[0x0807]==11+4+31);
+-        CHECK((ringmem[11]>>16&0x7fu)==0x3f && (ringmem[11]&0x3fffu)==3);
+-        CHECK(ringmem[12]==0x800000 && ringmem[13]==0 && ringmem[14]==1024);
 +        CHECK(native_adreno_coherence[0]==0);
-         CHECK(cp.writes.back()==0x0807 && cp.regs[0x0807]==11+4+31);
-         CHECK((ringmem[11]>>16&0x7fu)==0x3f && (ringmem[11]&0x3fffu)==3);
-         CHECK(ringmem[12]==0x800000 && ringmem[13]==0 && ringmem[14]==1024);
++        CHECK(cp.writes.back()==0x0807 && cp.regs[0x0807]==13+4+31);
++        CHECK((ringmem[13]>>16&0x7fu)==0x3f && (ringmem[13]&0x3fffu)==3);
++        CHECK(ringmem[14]==0x800000 && ringmem[15]==0 && ringmem[16]==1024);
+         CHECK(p.object.deviceReferences()==2); /* mapping + job */
+         CHECK(p.submit.outstanding()==1 && p.submit.stats().references_held==1);
+         CHECK(p.submit.detach()==kIOReturnBusy);
 @@ -139,12 +166,61 @@ int main()
          CHECK(p.object.deviceReferences()==1 && p.submit.stats().references_retired==1);
          CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess); /* retired job: the ring says the CP passed it */
@@ -11694,6 +11709,15 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..28a63c724ee617584aa19ea52e682bb9
          dirty_lines=2;
          CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==2);
          CHECK(!p.vm.writeCombinedTrusted() && native_adreno_wc_distrusted);
+@@ -224,7 +302,7 @@ int main()
+         /* Duplicate buffers share one device reference. */
+         NativeAdrenoSubmitBuffer twice[2]={{p.handle,0x800000,4096},{p.handle,0x800000,4096}};
+         CHECK(p.submit.submit(twice,2,0,&fence)==kIOReturnSuccess);
+-        CHECK(p.object.deviceReferences()==2 && cp.regs[0x0807]==11+8+31);
++        CHECK(p.object.deviceReferences()==2 && cp.regs[0x0807]==13+8+31);
+         fencemem[1]=1;
+         CHECK(p.submit.wait(1,&ringclock,100)==kIOReturnSuccess && p.object.deviceReferences()==1);
+         CHECK(p.submit.detach()==kIOReturnSuccess);
 @@ -251,6 +329,33 @@ int main()
          CHECK(submit.detach()==kIOReturnNotReady);
          CHECK(submit.submit(nullptr,1,0,nullptr)==kIOReturnBadArgument);
@@ -11840,7 +11864,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..28a63c724ee617584aa19ea52e682bb9
          CHECK(p.submit.fenceProgress(&issued,&retired) && issued==second && retired==second);
          CHECK(p.submit.wait(first,&ringclock,0)==0 && p.submit.observeFence(first,nullptr,0)==0);
          CHECK(p.submit.wait(second+1,&ringclock,0)==kIOReturnBadArgument);
-@@ -338,6 +510,582 @@ int main()
+@@ -338,6 +510,587 @@ int main()
          fencemem[1]=second;CHECK(p.submit.retireCompleted()==0);
          std::puts("PASS two-ring priorities, per-ring table/context, queue FIFO, fence-history rollover and CPU-table fallback");
      }
@@ -12360,6 +12384,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..28a63c724ee617584aa19ea52e682bb9
 +            CHECK(p.submit.submit(&vm2, &sb2, 1, 2, &f_xvm_busy, &ringclock, nullptr) == kIOReturnBusy);
 +            CHECK(vm2.unmap(ib2_h) == kIOReturnSuccess);
 +            CHECK(vm2.unmap(imp2_h) == kIOReturnSuccess);
++            CHECK(imp2.release() == kIOReturnSuccess);
 +            CHECK(vm2.unmap(own2_h) == kIOReturnSuccess);
 +            CHECK(vm2.detach() == kIOReturnSuccess);
 +        }
@@ -12415,11 +12440,15 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..28a63c724ee617584aa19ea52e682bb9
 +        CHECK(p.submit.outstanding() == 0);
 +
 +        CHECK(p.vm.unmap(imp_h) == kIOReturnSuccess);
++        CHECK(imp.release() == kIOReturnSuccess);
 +        CHECK(p.vm.unmap(extra_h) == kIOReturnSuccess);
 +        CHECK(p.vm.unmap(unpinned_h) == kIOReturnSuccess);
 +        p.submit.setDeferSubmitAcquire(false);
 +        std::puts("PASS R5 Fix B: Two-phase unlocked acquire (per-ring ordering, DMA exclusion, abort cleanup, jobs_-full drain)");
 +    }
++    // Simulated kernel teardown, after the poisoned-device retention assertions.
++    while(!fixture.live.empty())fixture.live.back()->release();
++    while(!fixture.metadata.empty())fixtureMetadataFree(fixture.metadata.back());
      std::printf("PASS: 1 execbuf submission with exact IB packet and fence, 8 pre-reference refusals, 1 duplicate-buffer reference case and 1 poisoned-commit retention case over software SMMU/CP peers; 2 write-combine audit cases (trusted, dirty and failed); 1 hangcheck and 1 recovery with replay, 1 usable VM after recovery and 1 failed restart\n");
  }
  /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
@@ -12485,7 +12514,7 @@ index 7bb0df22d68d822eb009d97d33fd8131bfb99812..1dafe3005410f1848a1fa5992abbe839
      return 0;
  }
 diff --git a/tests/test_userclient.cpp b/tests/test_userclient.cpp
-index 7d83973660806861133fd71655f7acb53c34ccb4..828a492271b75fe191f276c174088a40ae6ecfde 100644
+index 7d83973660806861133fd71655f7acb53c34ccb4..9fde53b67ae417316cb315537fa8a5adfb2f3b00 100644
 --- a/tests/test_userclient.cpp
 +++ b/tests/test_userclient.cpp
 @@ -2,15 +2,36 @@
@@ -12566,7 +12595,27 @@ index 7d83973660806861133fd71655f7acb53c34ccb4..828a492271b75fe191f276c174088a40
      /* Full client transaction: query, allocate, map, submit, wait, free, close. */
      {
          Path p;CHECK(exposed(p)==kIOReturnSuccess);
-@@ -663,6 +717,127 @@ int main()
+@@ -158,8 +212,8 @@ int main()
+         NativeAdrenoAbiSubmitReply reply{};
+         CHECK(p.client.submit(&submit,&reply,&ringclock)==kIOReturnSuccess && reply.fence==1);
+         /* The client's first submission carries the 26-word context entry (ending in the SRAM-init wait) before the IB. */
+-        CHECK(cp.regs[0x0807]==72 && (ringmem[37]>>16&0x7fu)==0x3f && (ringmem[9]>>16&0x7fu)==0x1f && (ringmem[21]>>16&0x7fu)==0x3c);
+-        CHECK(ringmem[38]==0x800000 && ringmem[39]==0 && ringmem[40]==256);
++        CHECK(cp.regs[0x0807]==74 && (ringmem[39]>>16&0x7fu)==0x3f && (ringmem[13]>>16&0x7fu)==0x1f && (ringmem[25]>>16&0x7fu)==0x3c);
++        CHECK(ringmem[40]==0x800000 && ringmem[41]==0 && ringmem[42]==256);
+         CHECK(p.execbuf.stats().references_held==1);
+         NativeAdrenoAbiBoFree released{allocated.handle};
+         CHECK(p.client.freeBo(&released)==kIOReturnBusy); /* job outstanding */
+@@ -328,7 +382,7 @@ int main()
+         submit.buffer_count=1;submit.buffers[0]={allocated.handle,0x800000,2048};
+         NativeAdrenoAbiSubmitReply reply{};
+         CHECK(p.client.dispatch(NativeAdrenoMethodSubmit,&submit,sizeof(submit),&reply,sizeof(reply),&ringclock)==kIOReturnSuccess);
+-        CHECK(reply.fence==1 && cp.regs[0x0807]==72);
++        CHECK(reply.fence==1 && cp.regs[0x0807]==74);
+         NativeAdrenoAbiWaitFence wait{reply.fence,0};
+         CHECK(p.client.dispatch(NativeAdrenoMethodWaitFence,&wait,sizeof(wait),nullptr,0,&ringclock)==kIOReturnTimeout);
+         fencemem[1]=1;
+@@ -663,6 +717,130 @@ int main()
          NativeAdrenoAbiQueueReply after{};
          CHECK(p.client.createQueue(&after)==kIOReturnNotReady);
      }
@@ -12691,6 +12740,9 @@ index 7d83973660806861133fd71655f7acb53c34ccb4..828a492271b75fe191f276c174088a40
 +        native_adreno_import_rw_coherent = saved_imp;
 +        std::puts("PASS R5 Fix A: NativeAdrenoParamsImportRwCoherent query gating + WB-IS mapBo safety");
 +    }
++    // Simulated kernel teardown, after the poisoned-device retention assertions.
++    while(!fixture.live.empty())fixture.live.back()->release();
++    while(!fixture.metadata.empty())fixtureMetadataFree(fixture.metadata.back());
      std::printf("PASS: 1 complete user-client transaction with pre-submit wait, 1 CPU mapping lease block, 1 queue lifecycle block, 3 metadata refusals, 1 dispatched transaction, 6 dispatch size/argument refusals, 6 allocation refusals, 7 map refusals and 1 poisoned-commit retention case, 1 two-client shared-ring block with 8 scope/window refusals, 1 late-client first-scope block over software SMMU/CP peers\n");
  }
  /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
