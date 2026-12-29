@@ -140,7 +140,8 @@ def build_air_precompiler(out_dir: Path) -> Path:
     air = NM_REPO / 'cpp/air-to-nir'
     sources = [air / 'src' / name for name in AIR_SOURCES] + [air / 'tools/nm_air_precompile.cpp']
     libs = [mesa / rel for rel in MESA_LIBS]
-    flags = ['xcrun', '--sdk', 'macosx', 'clang++', '-std=c++20', '-O2', *air_flags(mesa)]
+    compiler = ['xcrun', '--sdk', 'macosx', 'clang++'] if sys.platform == 'darwin' else [os.environ.get('CXX', 'clang++')]
+    flags = [*compiler, '-std=c++20', '-O2', *air_flags(mesa)]
     key = hashlib.sha256(repr(flags).encode())
     for f in [Path(__file__), *sources, *sorted((air / 'src').glob('*.inc')),
               *sorted((air / 'src').glob('*.hpp')), *sorted((air / 'include/air_to_nir').glob('*.h*')),
@@ -160,7 +161,7 @@ def build_air_precompiler(out_dir: Path) -> Path:
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         objects = list(pool.map(compile_one, sources))
     tmp = binary.with_suffix('.tmp')
-    run(['xcrun', '--sdk', 'macosx', 'clang++', *objects, *libs, '-lz', '-o', tmp])
+    run([*compiler, *objects, *libs, '-lz', '-o', tmp])
     tmp.replace(binary)
     stamp.write_text(key.hexdigest())
     return binary

@@ -28,6 +28,7 @@ def main():
     os.environ['PYTHONHASHSEED'] = '0'
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mirror', default=URL, help='Mesa Git URL or local Git checkout')
+    parser.add_argument('--host', action='store_true', help='Build native Mesa libraries for the AIR precompiler')
     args = parser.parse_args()
     MESA_SRC.mkdir(exist_ok=True, parents=True)
 
@@ -51,6 +52,17 @@ def main():
     if actual != PATCH.read_bytes():
         raise SystemExit(f'Check local changes in {MESA_SRC}')
     MESA_BLD.parent.mkdir(parents=True, exist_ok=True)
+    if args.host:
+        host = MESA_BLD.with_name('mesa-host')
+        opts = [opt for opt in OPTIONS if not opt.startswith(('platforms=', 'freedreno-kmds='))]
+        opts.extend(['platforms=', 'freedreno-kmds=msm'])
+        setup = [sys.executable, '-m', 'mesonbuild.mesonmain', 'setup', host, MESA_SRC,
+                 *['-D' + opt for opt in opts]]
+        if (host / 'build.ninja').exists():
+            setup.append('--reconfigure')
+        subprocess.run(setup, check=True)
+        subprocess.run(['ninja', '-C', host, *MESA_LIBS], check=True)
+        return
     cross = MESA_BLD.with_suffix('.cross')
     flags = ['-target', IOS_TARGET, '-isysroot', xcrun('--show-sdk-path'),
              '-fstack-protector-strong']
