@@ -200,7 +200,14 @@ int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
             static const uint8_t slow[] = {0x22, 7, 0x12, 5, 13, 0, 0, 0xa0, 0x40};
             if (continuous == 2 || continuous == 3) expected = slow;
 #endif
-            assert(size == 42 && !memcmp(pb+33, expected, sizeof rate));
+            if (expected == rate) {
+                // The display-on motion streams batch and flush every 100000 us.
+                static const uint8_t batch[] = {0x22,17,10,8,8,0xa0,0x8d,6,16,0xa0,0x8d,6};
+                assert(size == 52 && !memcmp(pb+33, batch, sizeof batch));
+                assert(!memcmp(pb+45, rate+2, sizeof rate-2));
+            } else {
+                assert(size == 42 && !memcmp(pb+33, expected, sizeof rate));
+            }
             ++continuous;
         } else if (id == 514) {
             assert(size == 35 && pb[33] == 0x22 && !pb[34]); ++onchange;
