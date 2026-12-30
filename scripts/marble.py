@@ -2,11 +2,11 @@
 """marble 开发版构建与 RootStage 启动工具。"""
 import argparse
 import fcntl
-from pathlib import Path
+import plistlib
 import subprocess
-import sys
-import time
 import tempfile
+import time
+from pathlib import Path
 
 from target import BUILD, IMAGE, OUTPUT, SYSTEM, WORKSPACE
 
@@ -39,7 +39,7 @@ def build_tool_errors():
         probe.write_text('unsigned')
         try:
             result = subprocess.run(['codesign', '--verify', '--strict', probe],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
             if not result.returncode:
                 errors.append('codesign: accepted unsigned input')
         except OSError:
@@ -47,17 +47,52 @@ def build_tool_errors():
     return errors
 
 
+def system_volume_errors(os_volume, cache):
+    errors = []
+    plist = os_volume / 'System/Library/CoreServices/SystemVersion.plist'
+    expected = SYSTEM['version'], SYSTEM['build']
+    try:
+        info = plistlib.loads(plist.read_bytes())
+    except Exception:  # plistlib can also raise XML and binary parser errors.
+        info = None
+    if not isinstance(info, dict):
+        errors.append(f'{plist}: 无法读取系统版本，请检查 OS 卷')
+    else:
+        actual = info.get('ProductVersion'), info.get('ProductBuildVersion')
+        if actual != expected:
+            errors.append(f'{plist}: 需要 iOS {expected[0]} ({expected[1]})，实际为 {actual[0]} ({actual[1]})')
+
+    for arch in ('arm64e', 'arm64'):
+        path = cache / f'dyld_shared_cache_{arch}'
+        try:
+            if path.is_file():
+                with path.open('rb') as stream:
+                    if stream.read(16) == f'dyld_v1{arch:>8}\0'.encode():
+                        break
+        except OSError:
+            continue
+    else:
+        errors.append(f'{cache}: 未找到有效的 dyld_shared_cache_arm64[e]，请检查 Cryptex 卷')
+    return errors
+
+
 def check_build_inputs():
-    from target import INPUTS
+    from target import DYLD_CACHE, INPUTS, OS_VOLUME, storage
     files = ('sdk/marble-boot/obj/MarbleCpu.command.json', 'sdk/sensor-work/registry/vendor.bin',
              'kernel/libMarbleBoot.a', 'firmware/uefi/UniXNU.efi', 'firmware/uefi/DarwinBoot.efi',
              'firmware/uefi/MarbleBootstrap.efi',
              'runtime/runtime.gpuaddon', 'runtime/owner.trustcache', 'runtime/report.json',
              'firmware/adsp2.mbn', 'firmware/slpi2.mbn', 'board.json', 'identity.adt')
-    directories = ('system/ipsw', 'system/os', 'system/cryptex')
+    files += ('sdk/kernelcache.decompressed',)
+    files += tuple('system/' + image['path'] for image in SYSTEM['images'].values())
+    files += tuple('system/ipsw/' + name for name in SYSTEM['sha256'])
     missing = [name for name in files if not (INPUTS / name).is_file()]
-    missing.extend(name for name in directories if not (INPUTS / name).is_dir())
-    errors = build_tool_errors()
+    errors = system_volume_errors(OS_VOLUME, DYLD_CACHE) + build_tool_errors()
+    if 'board.json' not in missing:
+        try:
+            storage()
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            errors.append('board.json: 请检查安装数据与存储配置是否有效且一致')
     if missing:
         errors.insert(0, f'缺少本机构建输入（请参阅 README.md）：{INPUTS}\n  ' + '\n  '.join(missing))
     if errors:
