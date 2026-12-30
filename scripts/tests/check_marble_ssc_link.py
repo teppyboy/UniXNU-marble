@@ -84,7 +84,7 @@ frames['aux_removed'] = wire(1, report(lookup + event(768, aux_name)))
 for name, rate in [('aux_attr', 5.0), ('aux_wrong_rate', 10.0)]:
     sample(name, aux, 128, attribute(6, struct.pack('<Bf', 29, rate)) +
            attribute(16, struct.pack('<BQ', 33, 0)))
-def light_fixture(name, signal, ticks, gain=256, count=16, accuracy=3):
+def light_fixture(name, signal, ticks, gain=256, count=16, accuracy: int | None = 3):
     values = [0, signal, gain, 20, 1370, 580, 600, 315] + [0] * 8
     data = field(10, struct.pack(f'<{count}f', *values[:count]))
     sample(name, aux, 1025, data + (bytes([16, accuracy]) if accuracy is not None else b''), ticks)
@@ -218,7 +218,15 @@ int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
     return 0;
 }
 #define RX(name) channel.receive(link_ctx, name, sizeof name)
+static unsigned wakes;
+void marble_adsp_wake_ssc(void) { ++wakes; }
+extern void marble_ssc_display_power(int);
 int main(void) {
+    marble_ssc_display_power(0);
+    marble_ssc_display_power(0);
+    assert(wakes == 1);
+    marble_ssc_display_power(1);
+    assert(wakes == 2);
 '''
 for name, data in frames.items():
     if name.startswith('aux_') and os.getenv('MARBLE_ALS_BRIDGE') != '1':
