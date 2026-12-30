@@ -81,7 +81,6 @@ int marble_ssc_samples_copy(int32_t *out)
 // Only the dedicated pre-mount collector asks for streaming measurements.
 static int gCapture;
 static volatile int gDesiredDisplayOn = 1;
-static int gAppliedDisplayOn = 1;
 extern void marble_adsp_wake_ssc(void) __attribute__((weak_import));
 void marble_ssc_enable_capture(void) { gCapture = 1; }
 void marble_ssc_display_power(int on) {
@@ -91,10 +90,9 @@ void marble_ssc_display_power(int on) {
     }
 }
 
-struct SensorQuery { const char *name; uint8_t asked; uint8_t attr, requested; MarbleSscSuid suid; uint32_t rate, stream; };
+struct SensorQuery { const char *name; uint8_t asked; uint8_t attr, requested, displayOn; MarbleSscSuid suid; uint32_t rate, stream; };
 static struct SensorQuery gSensors[kSensorCount] = {
-    {"accel", 0, 0, 0, {0, 0}, 0, 0}, {"gyro", 0, 0, 0, {0, 0}, 0, 0},
-    {"ambient_light", 0, 0, 0, {0, 0}, 0, 0}, {"proximity", 0, 0, 0, {0, 0}, 0, 0},
+    {.name="accel"}, {.name="gyro"}, {.name="ambient_light"}, {.name="proximity"},
 };
 static uint16_t gSscTxn;
 // Software sensors provide a positive control while board sensors await registry data.
@@ -271,6 +269,28 @@ static void light_trace(unsigned index, const MarbleSscStdEvent *ev)
     row[22] = MARBLE_SSC_MSG_STD_EVENT;
     ++row[3];
 }
+static void sync_light(struct SensorQuery *q, unsigned i, int on)
+{
+    if (q->requested) {
+        if (q->displayOn == on) return;
+    } else if (!on || !q->attr || !q->stream || native_ssc_stats[12] != 15) return;
+#if MARBLE_ALS_BRIDGE
+    if (!q->requested && (q->stream != 1 || q->rate != 5000)) return;
+#endif
+    uint8_t packet[256];
+    int n = on
+#if MARBLE_ALS_BRIDGE
+        ? marble_ssc_encode_light_stream(q->suid, ++gSscTxn, packet, sizeof packet)
+#else
+        ? marble_ssc_encode_enable(q->suid, q->stream == 2, ++gSscTxn, packet, sizeof packet)
+#endif
+        : marble_ssc_encode_disable(q->suid, ++gSscTxn, packet, sizeof packet);
+    if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; return; }
+    if (!q->requested) native_als_probe[i+1][0] = 5;
+    q->requested = 1;
+    q->displayOn = on;
+}
+
 static void light_query(void)
 {
     if (!gCapture || native_ssc_stats[12] != 15) return;
@@ -285,14 +305,8 @@ static void light_query(void)
         } else if (!q->attr && (q->suid.low || q->suid.high)) {
             n=marble_ssc_encode_attr_request(q->suid,++gSscTxn,packet,sizeof packet);
             if (n>0 && !ssc_send(packet,(size_t)n)) {q->attr=1; row[0]=3;}
-        } else if (q->attr && !q->requested && q->stream) {
-#if MARBLE_ALS_BRIDGE
-            if (q->stream!=1 || q->rate!=5000) continue;
-            n=marble_ssc_encode_light_stream(q->suid,++gSscTxn,packet,sizeof packet);
-#else
-            n=marble_ssc_encode_enable(q->suid,q->stream==2,++gSscTxn,packet,sizeof packet);
-#endif
-            if (n>0 && !ssc_send(packet,(size_t)n)) {q->requested=1; row[0]=5;}
+        } else if (!q->requested) {
+            sync_light(q, i, __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE));
         }
     }
 }
@@ -361,6 +375,7 @@ static void ssc_send_queries(void)
                 : marble_ssc_encode_enable(sensor->suid, i >= 2, ++gSscTxn, packet, sizeof packet);
             if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; break; }
             sensor->requested = 1;
+            sensor->displayOn = on;
         }
     }
 #if MARBLE_ALS_PROBE || MARBLE_ALS_BRIDGE
@@ -369,46 +384,30 @@ static void ssc_send_queries(void)
 }
 
 // Called only on the SLPI GLINK owner thread. When the screen turns off,
-// disable Gyroscope and 5 Hz CRGB light on SLPI and batch Accel at 150 ms so
+// disable Gyroscope and 5 Hz CRGB light on SLPI and batch Accel at 250 ms so
 // raise-to-wake stays responsive without waking the AP 100+ times/sec.
 void marble_ssc_sync_display(void)
 {
     if (!gCapture || !peer_port) return;
     const int want = __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE);
-    const int pendingGyro = want && gSensors[1].attr && !gSensors[1].requested;
-    const int changed = want != gAppliedDisplayOn;
-    if (!changed && !pendingGyro) return;
-    uint8_t packet[256];
-    int ok = 1;
-    // Accel (index 0): 250 ms batching while screen off, 100 ms while screen on to avoid 100+ Hz wake storms.
-    if (changed && gSensors[0].requested && (gSensors[0].suid.low || gSensors[0].suid.high)) {
-        int n = marble_ssc_encode_enable_batched(gSensors[0].suid, want ? 100000u : 250000u, ++gSscTxn, packet, sizeof packet);
-        if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; ok = 0; }
+    // A refused send must not undo another stream's accepted transition.
+    for (unsigned i = 0; i < 2; ++i) {
+        struct SensorQuery *q = &gSensors[i];
+        if (q->requested) {
+            if (q->displayOn == want) continue;
+        } else if (i != 1 || !want || !q->attr) continue;
+        uint8_t packet[256];
+        int n = i == 1 && !want
+            ? marble_ssc_encode_disable(q->suid, ++gSscTxn, packet, sizeof packet)
+            : marble_ssc_encode_enable_batched(q->suid, want ? 100000u : 250000u,
+                                                ++gSscTxn, packet, sizeof packet);
+        if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; continue; }
+        q->requested = 1;
+        q->displayOn = want;
     }
-    // Gyroscope (index 1): disabled during screen-off, 100 ms batched while screen on.
-    if ((pendingGyro || gSensors[1].requested) && (gSensors[1].suid.low || gSensors[1].suid.high)) {
-        int n = want
-            ? marble_ssc_encode_enable_batched(gSensors[1].suid, 100000u, ++gSscTxn, packet, sizeof packet)
-            : marble_ssc_encode_disable(gSensors[1].suid, ++gSscTxn, packet, sizeof packet);
-        if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; ok = 0; }
-        else if (pendingGyro) gSensors[1].requested = 1;
-    }
-    if (!changed) return;
 #if MARBLE_ALS_PROBE || MARBLE_ALS_BRIDGE
-    for (unsigned i = 0; i < kAuxLights; ++i) {
-        struct SensorQuery *q = &gLightAux[i];
-        if (!q->requested || (!q->suid.low && !q->suid.high)) continue;
-        int n = want
-#if MARBLE_ALS_BRIDGE
-            ? marble_ssc_encode_light_stream(q->suid, ++gSscTxn, packet, sizeof packet)
-#else
-            ? marble_ssc_encode_enable(q->suid, q->stream == 2, ++gSscTxn, packet, sizeof packet)
+    for (unsigned i = 0; i < kAuxLights; ++i) sync_light(&gLightAux[i], i, want);
 #endif
-            : marble_ssc_encode_disable(q->suid, ++gSscTxn, packet, sizeof packet);
-        if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; ok = 0; }
-    }
-#endif
-    if (ok) gAppliedDisplayOn = want;
 }
 
 // Called only by the GLINK owner, never from the snapshot thread. Alternate
