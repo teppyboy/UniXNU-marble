@@ -30,6 +30,14 @@ git fetch --no-tags upstream
 | `outputs/UniXNU_marble/development/kernel.macho` | 同版内核，供符号解析与故障定位 |
 | `outputs/UniXNU_marble/development/image.json` | 镜像、启动参数、系统卷和硬件信息 |
 
+### Linux 独立编译检查
+
+在设备仓运行 `bash scripts/build_xnu_objects.sh /tmp/marble-objects`，输出目录必须不存在。需要 UniXNU Linux 工具链（默认 `/opt/unixnu-linux`）、同级 `UniXNU` 源码仓，以及 `../upstream` 中的 Apple 开源 Git 仓（可用绝对路径 `MARBLE_REFER` 指定）。
+
+仓名为 `xnu-12377.121.6`、`xnu-8796.101.5`、`AvailabilityVersions`、`libdispatch`、`libplatform`。前两个需要包含脚本中固定的提交，不要求同名标签，后三个使用 UniXNU 固定版本的 `feeds.toml` 中对应的提交。缺少蓝牙或视频依赖时会下载并校验锁定的 Linux 源码。
+
+该命令从源码安装 XNU 头文件，检查 16 KiB 页配置，编译并检查 23 个独立的 arm64e 对象。它不生成内核归档、运行资源或可启动镜像，也不会填充正式 SDK。
+
 ### Apple 参考文件
 
 运行 `python3 scripts/prepare_apple_inputs.py` 从 Apple 下载并校验 24B119 内核参考集合与 24C101 设备树、静态信任缓存。该命令不会下载系统卷或生成设备身份。已存在的输入必须与配置中的 SHA-256 一致。
