@@ -1,22 +1,31 @@
-#!/usr/bin/env python3
 """Assemble the marble RootStage boot partition image."""
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import struct
 import subprocess
 import sys
 import tomllib
-from copy import deepcopy
 import zlib
+from copy import deepcopy
+from pathlib import Path
 
 from adt import read_adt, write_adt
 from build_pac_uefi import pack_boot_image
-from target import (BOARD, BUILD, DEVICE, IMAGE, INPUTS, KERNEL, STORAGE, SYSTEM,
-                    WORKSPACE, digest, save, storage)
 from marble_display_geometry import display_geometry, display_layout
+from target import (
+    BUILD,
+    DEVICE,
+    IMAGE,
+    INPUTS,
+    KERNEL,
+    STORAGE,
+    SYSTEM,
+    digest,
+    save,
+    storage,
+)
 
 
 def original_apple_adt(root, profile):
@@ -99,6 +108,40 @@ def storage_manifest(images, destination):
     return cursor
 
 
+def verify_efi_volume(volume, efi):
+    listing = subprocess.run(['mdir', '-i', str(volume), '-a', '-b', '-s', '::/EFI'],
+                             check=True, stdout=subprocess.PIPE, text=True)
+    files = {line.removeprefix('::/').casefold() for line in listing.stdout.splitlines()
+             if not line.endswith('/')}
+    staged = (p.relative_to(efi.parent).as_posix() for p in efi.rglob('*') if p.is_file())
+    missing = sorted(name for name in staged if name.casefold() not in files)
+    if missing:
+        raise ValueError('Missing EFI files in boot volume: ' + ', '.join(missing))
+
+
+def read_report(path, **fields):
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('duplicate JSON key')
+        return obj
+
+    def invalid_constant(value):
+        raise ValueError(f'invalid JSON constant {value}')
+
+    try:
+        report = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_object,
+                            parse_constant=invalid_constant)
+        if not isinstance(report, dict):
+            raise ValueError('expected a JSON object')
+        for key, kind in fields.items():
+            if not isinstance(report.get(key), kind):
+                raise ValueError(f'expected {kind.__name__} field {key}')
+        return report
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f'Invalid report {path}: {exc}') from exc
+
+
 def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     out = BUILD / 'package'
     root = INPUTS / 'system'
@@ -110,7 +153,9 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     from unixnu.profiles import merge
     board = tomllib.loads((DEVICE / 'board.toml').read_text())
     profile = deepcopy(KERNEL)
-    prelink = json.loads((kernel.parent / 'kernel.fileset.json').read_text())
+    prelink = read_report(kernel.parent / 'kernel.fileset.json', inputs=dict, candidate_sha256=str,
+                          mapping_complete=bool, candidate_written=bool, missing=dict, stubbed=dict,
+                          allow_missing=bool)
     if (not prelink.get('mapping_complete') or not prelink.get('candidate_written')
             or prelink.get('missing') or prelink.get('stubbed') or prelink.get('allow_missing')):
         raise ValueError('Candidate requires the complete kernel SDK prelink closure')
@@ -123,10 +168,11 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     if prelink.get('candidate_sha256') != digest(source_kernel):
         raise ValueError('Fileset kernel differs from its prelink report')
     if kernel != source_kernel.resolve():
-        debug = json.loads(kernel.with_suffix('.debug.json').read_text())
+        debug = read_report(kernel.with_suffix('.debug.json'), source_sha256=str, debug_sha256=str)
         if debug['source_sha256'] != digest(source_kernel) or debug['debug_sha256'] != digest(kernel):
             raise ValueError('Debug image provenance differs from this fileset kernel')
-    runtime = json.loads((runtime_dir / 'report.json').read_text())
+    runtime = read_report(runtime_dir / 'report.json', build=str, abi=str, addon_sha256=str,
+                          trust_cache_sha256=str)
     if runtime['build'] != SYSTEM['build'] or runtime['abi'] != 'submit-manifest':
         raise ValueError('The runtime must match the system and NativeMetal submission ABI')
     addon = runtime_dir / 'runtime.gpuaddon'
@@ -136,7 +182,7 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     if not 24 <= addon.stat().st_size <= 128 << 20:
         raise ValueError('Runtime addon exceeds the selected loader capacity')
     data_profile = storage()
-    metadata = dict(logical_bytes=data_profile['data_logical_bytes'], volume_uuid=data_profile['data_volume_uuid'])
+    metadata = {'logical_bytes': data_profile['data_logical_bytes'], 'volume_uuid': data_profile['data_volume_uuid']}
     sys.path.insert(0, str(DEVICE / 'shared/sources/XnuPrelink'))
     from kc_image import Image
     collection = Image(kernel.read_bytes())
@@ -172,10 +218,10 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
         if (path.stat().st_size != item['bytes'] or not 0 < gap['offset'] <= stored
                 or not 0 < gap['length'] <= stored or (gap['offset'] | gap['length']) % 4096):
             raise ValueError(f'Invalid zero extent for {name}')
-        images.append(dict(name=name, source=str(path), format='zero-extent', raw_bytes=stored,
-                           zero_extent=gap, sha256=gap['packed_sha256']))
-    images.append(dict(name='KernelSeed', source=str(window), format='raw', raw_bytes=window.stat().st_size,
-                       sha256=digest(window)))
+        images.append({'name': name, 'source': str(path), 'format': 'zero-extent', 'raw_bytes': stored,
+                       'zero_extent': gap, 'sha256': gap['packed_sha256']})
+    images.append({'name': 'KernelSeed', 'source': str(window), 'format': 'raw', 'raw_bytes': window.stat().st_size,
+                   'sha256': digest(window)})
     total = storage_manifest(images, out)
     platform = DEVICE / 'firmware'
     stage = out / 'stage/EFI/UniXNU'
@@ -332,6 +378,7 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
         stream.truncate(volume_bytes)
     subprocess.run(['mformat', '-i', str(volume), '-v', 'MARBLEESP', '::'], check=True)
     subprocess.run(['mcopy', '-i', str(volume), '-s', '-Q', str(stage.parent), '::/'], check=True)
+    verify_efi_volume(volume, stage.parent)
     trace = symbols.get('_native_marble_boot_events')
     trust_bytes = (payloads / 'kernel.macho.trustcache').stat().st_size
     prefix = (trust_bytes + 0x1fffff) & ~0x1fffff
