@@ -16,8 +16,8 @@ def install_ssh(files, cache, hashes):
     if '\n' in key or not key.startswith('ssh-ed25519 '):
         raise ValueError('Expected one Ed25519 development key')
     subprocess.run(['ssh-keygen', '-lf', public], check=True, stdout=subprocess.DEVNULL)
-    builder = DEVICE / 'scripts/build_marble_usb_ssh.sh'
-    patch = DEVICE / 'patches/dropbear-2025.89-marble-usb.patch'
+    builder = DEVICE / 'scripts/build_marble_ssh.sh'
+    patch = DEVICE / 'patches/dropbear-2025.89-marble.patch'
     archives = [source / 'dropbear.tar.bz2', source / 'dash.tar.gz']
     version = hashlib.sha256((IOS_TARGET + ''.join(map(digest, [builder, patch, *archives]))).encode()).hexdigest()
     build = BUILD / 'ssh' / version

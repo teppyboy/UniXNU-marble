@@ -30,7 +30,7 @@ jobs=$(sysctl -n hw.ncpu)
 
 (
     cd "$build/dropbear-2025.89"
-    patch -p1 < "$device/patches/dropbear-2025.89-marble-usb.patch"
+    patch -p1 < "$device/patches/dropbear-2025.89-marble.patch"
     AR="xcrun ar" RANLIB="xcrun ranlib" ./configure \
         --host=aarch64-apple-darwin --build=arm64-apple-darwin \
         --disable-zlib --enable-bundled-libtom --disable-shadow --disable-lastlog \
