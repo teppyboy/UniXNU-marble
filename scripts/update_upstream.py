@@ -2,24 +2,25 @@
 """Refresh upstream branches and merge their changes into device-owned sources."""
 import argparse
 import configparser
-from urllib.parse import urljoin, urlparse
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
-DEVICE = Path(__file__).resolve().parents[1]
-WORKSPACE = DEVICE.parent.parent
+from marble_workspace import DEVICE, WORKSPACE, read_json
+
 OUTPUT = DEVICE / 'build/upstream'
 
 
 def git(path, *arguments, **kwargs):
-    return subprocess.run(['git', '-C', str(path), *arguments], capture_output=True, **kwargs)
+    return subprocess.run(['git', '-C', str(path), *arguments], capture_output=True,
+                          check=kwargs.pop('check', False), **kwargs)
 
 
 def normalize(url):
@@ -29,15 +30,20 @@ def normalize(url):
 def refresh(record):
     record = dict(record)
     path = WORKSPACE / record['path']
-    for attempt in range(4):
+    attempt = 0
+    while True:
         response = git(path, 'ls-remote', '--symref', 'origin', 'HEAD', text=True)
         if response.returncode == 0:
             break
         print(record['url'] + ': ' + response.stderr.strip(), flush=True)
-        if attempt < 3:
-            time.sleep(4 * (attempt + 1))
-    response.check_returncode()
-    branch = re.search(r'^ref: refs/heads/(\S+)\s+HEAD$', response.stdout, re.M)[1]
+        attempt += 1
+        if attempt == 4:
+            response.check_returncode()
+        time.sleep(4 * attempt)
+    match = re.search(r'^ref: refs/heads/(\S+)[ \t]+HEAD$', response.stdout, re.MULTILINE)
+    if match is None:
+        raise RuntimeError(record['url'] + ': missing symbolic HEAD')
+    branch = match[1]
     for attempt in range(4):
         response = git(path, 'fetch', '--prune', '--depth=1', '--filter=blob:none', 'origin',
                        f'+refs/heads/{branch}:refs/remotes/origin/{branch}', text=True)
@@ -59,7 +65,7 @@ def merge_source(source, reference):
     repo = WORKSPACE / reference['path']
     destination = DEVICE / source['local']
     old, new = source['upstream_commit'], reference['revision']
-    result = dict(name=source['name'], old=old, new=new, changed=[], conflicts=[])
+    result = {'name': source['name'], 'old': old, 'new': new, 'changed': [], 'conflicts': []}
     if old == new:
         return result
     if git(repo, 'cat-file', '-e', old + '^{commit}').returncode:
@@ -109,7 +115,7 @@ def merge_source(source, reference):
                     (scratch / label).write_bytes(data.replace(b'\r\n', b'\n'))
                 response = subprocess.run(['git', 'merge-file', '-p', str(scratch / 'local'),
                                            str(scratch / 'base'), str(scratch / 'upstream')],
-                                          capture_output=True)
+                                          capture_output=True, check=False)
                 merged = response.stdout
                 if response.returncode:
                     conflict = OUTPUT / 'conflicts' / source['name'] / name
@@ -143,7 +149,7 @@ def main():
     args = parser.parse_args()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     registry = DEVICE / 'upstream_revisions.json'
-    records = json.loads(registry.read_text())['repositories']
+    records = read_json(registry)['repositories']
     with ThreadPoolExecutor(max_workers=4) as pool:
         records = list(pool.map(refresh, records))
     seen = {normalize(record['url']) for record in records}
@@ -176,14 +182,14 @@ def main():
                 if not destination.exists():
                     git(WORKSPACE, 'init', '--bare', str(destination)).check_returncode()
                     git(destination, 'remote', 'add', 'origin', url).check_returncode()
-                additions.append(dict(url=url, path=str(path)))
+                additions.append({'url': url, 'path': str(path)})
         if not additions:
             break
         with ThreadPoolExecutor(max_workers=4) as pool:
             records.extend(pool.map(refresh, additions))
-    report = dict(updated_at=datetime.now().astimezone().isoformat(), repositories=records)
+    report = {'updated_at': datetime.now().astimezone().isoformat(), 'repositories': records}
     registry.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n')
-    origins = json.loads((DEVICE / 'source_origins.json').read_text())
+    origins = read_json(DEVICE / 'source_origins.json')
     by_url = {normalize(record['url']): record for record in records}
     merged = []
     if not args.fetch_only:

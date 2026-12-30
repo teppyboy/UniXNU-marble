@@ -1,12 +1,13 @@
 """Apply the board changes to a private build copy of QcomBaseband."""
 import hashlib
-import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+from marble_workspace import DEVICE as ROOT
+from marble_workspace import WORKSPACE, read_json
+
 MANIFEST = ROOT / 'package/xigua/UPSTREAM.json'
 PATCHES = ROOT / 'patches/modem'
 # QcomBaseband dd0199c. Both the pinned source and the original local
@@ -22,7 +23,7 @@ BRIDGE = {
 
 def qcom_source():
     path = Path(os.environ.get('MARBLE_QCOM_BASEBAND',
-                               ROOT.parents[1] / 'work/upstream/QcomBaseband-marble')).resolve()
+                               WORKSPACE / 'work/upstream/QcomBaseband-marble')).resolve()
     if not (path / 'baseband/QcomBaseband.h').is_file():
         raise ValueError('Set MARBLE_QCOM_BASEBAND to QcomBaseband dd0199c (see README.md)')
     return path
@@ -51,8 +52,8 @@ def stage_bridge(directory, staging):
 
 def stage_xigua(qcom, out):
     """Check every imported file before applying the board-local IMS change."""
-    source = Path(os.environ.get('MARBLE_XIGUA', ROOT.parents[1] / 'work/upstream/unixnu-xigua'))
-    manifest = json.loads(MANIFEST.read_text())
+    source = Path(os.environ.get('MARBLE_XIGUA', WORKSPACE / 'work/upstream/unixnu-xigua'))
+    manifest = read_json(MANIFEST)
     vendor = out / 'xigua'
     vendor.mkdir(exist_ok=True)
     for name, record in manifest['files'].items():
