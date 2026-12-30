@@ -30,6 +30,10 @@ git fetch --no-tags upstream
 | `outputs/UniXNU_marble/development/kernel.macho` | 同版内核，供符号解析与故障定位 |
 | `outputs/UniXNU_marble/development/image.json` | 镜像、启动参数、系统卷和硬件信息 |
 
+### Apple 参考文件
+
+运行 `python3 scripts/prepare_apple_inputs.py` 从 Apple 下载并校验 24B119 内核参考集合与 24C101 设备树、静态信任缓存。该命令不会下载系统卷或生成设备身份。已存在的输入必须与配置中的 SHA-256 一致。
+
 ### 本机输入
 
 构建主机使用 macOS、Xcode 与 iPhoneOS SDK、Python 3.11 或以上、Homebrew LLVM、LLD、dtc、mtools、Rust 1.98.0 和 rust-src。USB 工具使用工作区 `tools/marble-build/venv`、libusb 与 Android Platform Tools。构建依赖设备配套输入，克隆两个代码仓后需配置下列本机资源。
