@@ -1,2 +1,3 @@
 patches/components/*.patch -whitespace
 patches/mesa/*.patch -whitespace
+patches/xnu-11417/marble-edge-stickiness.patch -whitespace

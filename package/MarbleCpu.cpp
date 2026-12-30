@@ -23,6 +23,52 @@ extern volatile uint32_t armcpu_gic_boot[8];
 extern unsigned int vm_page_free_count;
 uint64_t sheng_cpu_idle_mach(int cpu);
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
+extern volatile uint32_t marble_low_power_mode __attribute__((weak_import));
+extern volatile int32_t native_battery_stats[16];
+extern int marble_edge_prime_cpu __attribute__((weak_import));
+extern volatile uint32_t marble_prime_stats[4] __attribute__((weak_import));
+}
+
+static int gPrimeCpuId = -1;
+static volatile uint32_t gGovWake = 0;
+static volatile uint64_t gTouchBoostUntilAbs = 0;
+static uint64_t gTouchBoostHoldAbs = 0;
+static bool governorRunning = false;
+
+static bool touchBoostActive()
+{
+    const uint64_t until = __atomic_load_n(&gTouchBoostUntilAbs, __ATOMIC_ACQUIRE);
+    return until && mach_absolute_time() < until;
+}
+
+static uint32_t touchFloorKHz(unsigned domain)
+{
+    // SM7475 active scroll floors: keep A710/X2 off the 1440 MHz cliff between flicks
+    // while idle still drops cleanly to min clocks.
+    return (domain == 0u) ? 1209600u : (domain == 1u ? 1766400u : 1766400u);
+}
+
+static void govSleepMs(uint32_t ms)
+{
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime(uint64_t(ms) * 1000000ull, &delta);
+    const uint64_t deadline = mach_absolute_time() + delta;
+    if (__atomic_exchange_n(&gGovWake, 0u, __ATOMIC_ACQ_REL)) return;
+    assert_wait_deadline(event_t(&gGovWake), THREAD_UNINT, deadline);
+    if (__atomic_load_n(&gGovWake, __ATOMIC_ACQUIRE)) {
+        clear_wait(current_thread(), THREAD_INTERRUPTED);
+        __atomic_store_n(&gGovWake, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&gGovWake, 0u, __ATOMIC_RELEASE);
+}
+
+static void govKick()
+{
+    if (!__atomic_load_n(&governorRunning, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&gGovWake, 1u, __ATOMIC_RELEASE);
+    thread_wakeup(event_t(&gGovWake));
 }
 
 static unsigned domainFrequency[3], domainState[3];
@@ -66,7 +112,6 @@ static unsigned domainLutCount[3];
 static unsigned curLevelIdx[3];
 static unsigned curBusyPct[3];
 static unsigned l3CurIdx;
-static bool governorRunning = false;
 static bool memBcmEnabled = true;
 static bool brightSaveEnabled = true;
 static uint32_t baseEFloorKHz = MARBLE_DEFAULT_E_FLOOR_KHZ;
@@ -177,14 +222,34 @@ static void voteForDomain(unsigned domain)
 {
     if (!(configuredDomains & (1u << domain))) return;
     unsigned state = minimumState[domain];
+    const bool lpmOn = (&marble_low_power_mode &&
+                        __atomic_load_n(&marble_low_power_mode, __ATOMIC_RELAXED) != 0u);
+    const bool touchOn = displayOn && dvfsEnabled && !lpmOn && touchBoostActive();
+    const unsigned holdBusyPct = touchOn ? 25u : 55u;
     if (idlePolicy.active(domain)) {
         state = activeStateForDomain(domain);
-    } else if (displayOn && dvfsEnabled && curBusyPct[domain] >= 35u) {
-        // Hold current voted state across brief WFI pauses only while busy >= 35%,
-        // so quiet desktop WFI drops cleanly to minimumState.
+    } else if (displayOn && dvfsEnabled && (touchOn || curBusyPct[domain] >= holdBusyPct)) {
+        // Hold current voted state across brief WFI pauses while interacting or busy,
+        // so 120 Hz frames never stall at minimum OPPs while idle drops cleanly.
         state = activeStateForDomain(domain);
     }
     voteDomainState(domain, state);
+}
+
+extern "C" void native_marble_cpu_touch_kick(void)
+{
+    if (!__atomic_load_n(&votesReady, __ATOMIC_ACQUIRE)) return;
+    const bool lpmOn = (&marble_low_power_mode &&
+                        __atomic_load_n(&marble_low_power_mode, __ATOMIC_RELAXED) != 0u);
+    if (lpmOn || !displayOn) return;
+    if (!gTouchBoostHoldAbs) {
+        nanoseconds_to_absolutetime(500000000ull, &gTouchBoostHoldAbs);
+    }
+    const uint64_t now = mach_absolute_time();
+    const uint64_t prev = __atomic_load_n(&gTouchBoostUntilAbs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gTouchBoostUntilAbs, now + gTouchBoostHoldAbs, __ATOMIC_RELEASE);
+    // Wake governor immediately on fresh touch edge (avoid 16 ms polling lag on finger-down).
+    if (!prev || now >= prev) govKick();
 }
 
 static uint64_t counterTicks()
@@ -317,7 +382,8 @@ extern "C" void native_marble_cpu_idle(unsigned physical, bool entering)
             if (!__atomic_load_n(&governorRunning, __ATOMIC_RELAXED))
                 updateActiveDvfs(now);
         } else {
-            updateIdleL3(now);
+            if (!__atomic_load_n(&governorRunning, __ATOMIC_RELAXED))
+                updateIdleL3(now);
         }
     }
     __atomic_store_n(&voteLock, 0u, __ATOMIC_RELEASE);
@@ -333,8 +399,10 @@ extern "C" void native_marble_cpu_display_power(bool on)
     const bool changed = displayOn != on;
     if (changed) {
         displayOn = on;
-        if (&sheng_sched_low_power)
-            __atomic_store_n(&sheng_sched_low_power, on ? 0u : 1u, __ATOMIC_RELEASE);
+        if (&sheng_sched_low_power) {
+            const uint32_t lpm = &marble_low_power_mode ? __atomic_load_n(&marble_low_power_mode, __ATOMIC_RELAXED) : 0u;
+            __atomic_store_n(&sheng_sched_low_power, (on && !lpm) ? 0u : 1u, __ATOMIC_RELEASE);
+        }
         marble_cpu_screen_budget[0] = on;
         l3LastSample = 0;
         dvfsLastSample = 0;
@@ -346,7 +414,16 @@ extern "C" void native_marble_cpu_display_power(bool on)
             if (l3Levels.count) l3CurIdx = l3Levels.count - 1;
             setL3(l3Policy.update(true, 0));
         } else {
-            updateIdleL3(counterTicks());
+            // DISPLAY_INACTIVE parity (lineage-marble-devs 3d252821): immediately release
+            // Prime X2 and active floors on screen-off instead of waiting for governor poll.
+            if (&marble_edge_prime_cpu)
+                __atomic_store_n(&marble_edge_prime_cpu, -1, __ATOMIC_RELEASE);
+            for (unsigned d = 0; d < 3; ++d) curLevelIdx[d] = 0;
+            l3CurIdx = 0;
+            if (__atomic_load_n(&governorRunning, __ATOMIC_RELAXED))
+                setL3State(l3Minimum, true);
+            else
+                updateIdleL3(counterTicks());
         }
         for (unsigned domain = 0; domain < 3; ++domain) {
             voteForDomain(domain);
@@ -356,6 +433,7 @@ extern "C" void native_marble_cpu_display_power(bool on)
     }
     __atomic_store_n(&voteLock, 0u, __ATOMIC_RELEASE);
     ml_set_interrupts_enabled(interrupts);
+    if (changed && on) govKick();
 }
 
 extern "C" void native_marble_cpu_l3_sleep(bool asleep)
@@ -609,6 +687,9 @@ static bool sendMemBcmTier(unsigned tier)
     return false;
 }
 
+// Compare XNU idle accounting with the independent physical idle hooks.
+// The 8 slots below are indexed by physical affinity, even in resident mode.
+static uint32_t coreBusyPm[8];
 static void governorThread(void *, wait_result_t)
 {
     const ml_topology_info_t *topology = ml_get_topology_info();
@@ -623,7 +704,9 @@ static void governorThread(void *, wait_result_t)
     uint64_t lastTick = mach_absolute_time();
     uint64_t bootNs = 0;
     absolutetime_to_nanoseconds(lastTick, &bootNs);
-    uint64_t downNs[3] = {}, quietNs[3] = {}, l3DownNs = 0, memDownNs = 0, tsensAccumNs = 250000000ull;
+    uint64_t downNs[3] = {}, l3DownNs = 0, memDownNs = 0, tsensAccumNs = 250000000ull;
+    unsigned primeUpStreak = 0, primeDownStreak = 0, l3UpStreak = 0;
+    bool primeActive = false;
     marble_quiet_state brightSt = {}, l3QuietSt = {};
     marble_mem_state memSt = {};
     bool memInitAttempted = false;
@@ -632,8 +715,8 @@ static void governorThread(void *, wait_result_t)
     bool lastDisplayOn = true;
 
     for (;;) {
-        const unsigned sleepMs = !lastDisplayOn ? (gMemBcm.tier ? 32u : 64u) : (active ? 8u : 16u);
-        IOSleep(sleepMs);
+        const unsigned sleepMs = !lastDisplayOn ? (gMemBcm.tier ? 128u : 500u) : (active ? 12u : 40u);
+        govSleepMs(sleepMs);
         const uint64_t now = mach_absolute_time();
         const uint64_t dt = now - lastTick;
         lastTick = now;
@@ -642,8 +725,6 @@ static void governorThread(void *, wait_result_t)
         absolutetime_to_nanoseconds(dt, &ns);
 
         unsigned domainBusiestPm[3] = {};
-        unsigned overallBusiestPm = 0;
-        unsigned sumBusyPm = 0;
         for (unsigned cpu = 0; cpu < numCpus; ++cpu) {
             const uint64_t idle = sheng_cpu_idle_mach(int(cpu));
             const uint64_t prev = lastIdle[cpu];
@@ -651,10 +732,10 @@ static void governorThread(void *, wait_result_t)
             if (!prev && idle) continue;
             const uint64_t di = idle >= prev ? (idle - prev) : 0;
             const unsigned bpm = di >= dt ? 0u : unsigned((dt - di) * 1000ull / dt);
+            const unsigned physical = (topology->cpus[cpu].phys_id >> 8) & 0xffu;
+            if (physical < 8) __atomic_store_n(&coreBusyPm[physical], bpm, __ATOMIC_RELAXED);
             const unsigned dom = cpuDomain[cpu];
             if (bpm > domainBusiestPm[dom]) domainBusiestPm[dom] = bpm;
-            if (bpm > overallBusiestPm) overallBusiestPm = bpm;
-            sumBusyPm += bpm;
         }
         ++marble_cpu_mem_diag[9];
 
@@ -682,9 +763,29 @@ static void governorThread(void *, wait_result_t)
         if (d1Mc != MARBLE_THERM_NONE) pHotMc = d1Mc;
         if (d2Mc != MARBLE_THERM_NONE && (pHotMc == MARBLE_THERM_NONE || d2Mc > pHotMc)) pHotMc = d2Mc;
 
-        const bool heavyBurst = (domainBusiestPm[2] >= 350u || domainBusiestPm[1] >= 400u || sumBusyPm >= 1800u);
+        // Frequency-invariant WALT-style utilization (busy_pm * cur_khz / max_khz)
+        // so light work running at minimum OPP never tricks prime, L3, or DDR to ramp up.
+        unsigned utilPm[3] = {};
+        for (unsigned d = 0; d < 3; ++d) {
+            const DomainLevels &l = domLevels[d];
+            if (!l.count || !l.khz[l.count - 1u]) continue;
+            const uint32_t curK = l.khz[curLevelIdx[d] < l.count ? curLevelIdx[d] : 0u];
+            utilPm[d] = unsigned(uint64_t(domainBusiestPm[d]) * curK / l.khz[l.count - 1u]);
+        }
+        const unsigned pBusiestUtilPm = utilPm[1] > utilPm[2] ? utilPm[1] : utilPm[2];
+        const unsigned pSumUtilPm = utilPm[1] + utilPm[2];
+        const bool heavyBurst = (utilPm[1] >= 450u) ||
+                                (primeActive && utilPm[2] >= 500u) ||
+                                (pSumUtilPm >= 800u);
         const unsigned gpuBusyPm = __atomic_load_n(&marble_gpu_busy_pm, __ATOMIC_RELAXED);
-        const bool activeGpuLoad = (gpuBusyPm >= 80u) || (heavyBurst && gpuBusyPm >= 50u);
+        const bool activeGpuLoad = (gpuBusyPm >= 150u) || (heavyBurst && gpuBusyPm >= 80u);
+        // FEAS GPU-bound safeguard: when GPU is heavily busy and A710 has headroom,
+        // keep Prime X2 parked so CPU stops stealing thermal/power budget from the GPU.
+        const bool gpuBound = (gpuBusyPm >= 550u) && (utilPm[1] < 500u);
+        const int32_t batC100 = native_battery_stats[4];
+        const bool lpmOn = (&marble_low_power_mode &&
+                            __atomic_load_n(&marble_low_power_mode, __ATOMIC_RELAXED) != 0u);
+        const bool touchOn = touchBoostActive() && !lpmOn;
 
         bool onNow = true;
         bool needActive = false;
@@ -692,13 +793,71 @@ static void governorThread(void *, wait_result_t)
         while (__atomic_exchange_n(&voteLock, 1u, __ATOMIC_ACQUIRE))
             __asm__ volatile("yield");
         onNow = displayOn;
-        if (&sheng_sched_low_power)
-            __atomic_store_n(&sheng_sched_low_power, onNow ? 0u : 1u, __ATOMIC_RELEASE);
 
-        const int brightQuiet = (brightSaveEnabled && onNow)
+        if (!onNow) {
+            primeActive = false;
+            primeUpStreak = 0;
+            primeDownStreak = 0;
+            l3UpStreak = 0;
+            memSt.hi_streak = 0;
+            __atomic_store_n(&gTouchBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
+        }
+        const unsigned quietMaxPm = (utilPm[0] >= 800u && pBusiestUtilPm >= 150u)
+            ? utilPm[0] : pBusiestUtilPm;
+        const int brightQuiet = (brightSaveEnabled && onNow && !touchOn)
             ? marble_bright_quiet_step(&brightSt, ns, 1, heavyBurst ? 1 : 0,
-                                       gpuBusyPm, overallBusiestPm, sumBusyPm)
+                                       gpuBusyPm, quietMaxPm, pSumUtilPm)
             : 0;
+        if (&sheng_sched_low_power) {
+            __atomic_store_n(&sheng_sched_low_power,
+                (!onNow || lpmOn || (brightQuiet && !touchOn)) ? 1u : 0u, __ATOMIC_RELEASE);
+        }
+        // Keep Prime X2 parked off desktop/background scheduling using frequency-invariant
+        // A710 utilization so X2 only wakes on sustained real A710 saturation or GPU load.
+        if (&marble_edge_prime_cpu && gPrimeCpuId < 0) {
+            const int curPrime = __atomic_load_n(&marble_edge_prime_cpu, __ATOMIC_RELAXED);
+            if (curPrime >= 0) gPrimeCpuId = curPrime;
+        }
+        if (&marble_edge_prime_cpu && gPrimeCpuId >= 0) {
+            const bool primeHot = (d2Mc != MARBLE_THERM_NONE && d2Mc >= 75000) ||
+                                  (batC100 >= 4300);
+            const bool allowPrime = onNow && !lpmOn && !gpuBound && (!primeHot || utilPm[1] >= 750u);
+            if (!allowPrime) {
+                primeActive = false;
+                primeUpStreak = 0;
+                primeDownStreak = 0;
+            } else if (!primeActive) {
+                primeDownStreak = 0;
+                const bool primeNeed = touchOn
+                    ? (domainBusiestPm[1] >= 400u || utilPm[1] >= 300u)
+                    : (utilPm[1] >= 350u || (activeGpuLoad && utilPm[1] >= 280u));
+                const unsigned upTicks = touchOn ? 1u : 2u;
+                if (primeNeed) {
+                    if (++primeUpStreak >= upTicks) {
+                        primeActive = true;
+                        primeUpStreak = 0;
+                    }
+                } else {
+                    primeUpStreak = 0;
+                }
+            } else {
+                primeUpStreak = 0;
+                const bool primeDrop = touchOn
+                    ? (domainBusiestPm[1] < 280u && utilPm[1] < 220u && !activeGpuLoad)
+                    : (utilPm[1] < 250u && !activeGpuLoad);
+                if (primeDrop) {
+                    const unsigned downTicks = touchOn ? 16u : 6u;
+                    if (++primeDownStreak >= downTicks) {
+                        primeActive = false;
+                        primeDownStreak = 0;
+                    }
+                } else {
+                    primeDownStreak = 0;
+                }
+            }
+            __atomic_store_n(&marble_edge_prime_cpu,
+                primeActive ? gPrimeCpuId : -1, __ATOMIC_RELEASE);
+        }
         const uint32_t effEFloor = marble_effective_e_floor_khz(
             baseEFloorKHz, onNow ? 1 : 0, brightQuiet);
         marble_cpu_thermal_diag[12] = effEFloor;
@@ -716,9 +875,20 @@ static void governorThread(void *, wait_result_t)
             const DomainLevels &l = domLevels[d];
             if (!l.count || !(configuredDomains & (1u << d))) continue;
             const uint32_t nonTurboMax = l.khz[l.count - 1u];
-            const uint32_t capKHz = marble_thermal_domain_cap_khz(
+            uint32_t capKHz = marble_thermal_domain_cap_khz(
                 d, nonTurboMax, effEFloor, domMc[d], pHotMc,
                 memSt.mem_thermal_active, onNow ? 1 : 0);
+            // Apply SM7475 skin-proxy thermal ceiling (Little cluster excluded).
+            const uint32_t skinCap = marble_skin_domain_cap_khz(d, batC100, nonTurboMax);
+            if (skinCap < capKHz) capKHz = skinCap;
+            // Cut Prime X2 top high-voltage OPPs first unless sustained heavy load or touch scroll demands them.
+            if (d == 2u && !((heavyBurst && domainBusiestPm[2] >= 650u) || (touchOn && (domainBusiestPm[2] >= 550u || utilPm[2] >= 400u))) && !lpmOn) {
+                if (MARBLE_PRIME_SOFT_CAP_KHZ < capKHz) capKHz = MARBLE_PRIME_SOFT_CAP_KHZ;
+            }
+            if (lpmOn) {
+                const uint32_t lpmCap = marble_lpm_domain_cap_khz(d, nonTurboMax);
+                if (lpmCap < capKHz) capKHz = lpmCap;
+            }
             marble_cpu_thermal_diag[6 + d] = capKHz;
             if (onNow && curBusyPct[d] >= 75u && skhz > 0u) {
                 const uint32_t curVoteKHz = l.khz[curLevelIdx[d]];
@@ -735,31 +905,25 @@ static void governorThread(void *, wait_result_t)
                 continue;
             }
             const unsigned effMax = marble_effective_max_index(l.khz, l.count, d, capKHz, effEFloor);
-            const uint32_t curKHz = l.khz[curLevelIdx[d]];
-            unsigned want = effMax;
-            if (domainBusiestPm[d] < 700u) {
-                const uint64_t need = uint64_t(curKHz) * domainBusiestPm[d] * 150ull / 100000ull;
-                want = 0u;
-                while (want < effMax && l.khz[want] < need) ++want;
+            unsigned want = marble_cluster_target_index_ex(
+                l.khz, l.count, d, curLevelIdx[d], domainBusiestPm[d], effMax, (onNow && touchOn) ? 1 : 0);
+            if (onNow && touchOn && !lpmOn) {
+                const uint32_t tFloor = touchFloorKHz(d);
+                while (want < effMax && l.khz[want] < tFloor) ++want;
             }
-            if (d > 0u) {
-                quietNs[d] = domainBusiestPm[d] < 100u ? quietNs[d] + ns : 0ull;
-                if (marble_use_p_quiet_floor(onNow ? 1 : 0, heavyBurst ? 1 : 0,
-                        activeGpuLoad ? 1 : 0, domainBusiestPm[d], quietNs[d])) {
-                    while (want < effMax && l.khz[want] * 2u < l.khz[effMax]) ++want;
-                }
-            } else if (effEFloor > 0u && nonTurboMax >= 1500000u) {
+            if (d == 0u && effEFloor > 0u && nonTurboMax >= 1500000u) {
                 while (want < effMax && l.khz[want] < effEFloor) ++want;
             }
             if (want > effMax) want = effMax;
-            const bool urgentDrop = !onNow || curLevelIdx[d] > effMax || capKHz < nonTurboMax;
+            const bool urgentDrop = !onNow || curLevelIdx[d] > effMax;
             if (want > curLevelIdx[d]) {
                 curLevelIdx[d] = want;
                 downNs[d] = 0ull;
                 voteForDomain(d);
             } else if (want < curLevelIdx[d]) {
                 downNs[d] += ns;
-                const uint64_t hold = (heavyBurst && d == 2u) ? MARBLE_DOWN_HOLD_D2_NS : MARBLE_DOWN_HOLD_NS;
+                const uint64_t hold = touchOn ? 192000000ull
+                    : ((heavyBurst && d == 2u) ? MARBLE_DOWN_HOLD_D2_NS : MARBLE_DOWN_HOLD_NS);
                 if (urgentDrop || downNs[d] >= hold) {
                     curLevelIdx[d] = want;
                     downNs[d] = 0ull;
@@ -774,16 +938,27 @@ static void governorThread(void *, wait_result_t)
         if (l3Available && l3Levels.count > 0u) {
             const int l3Quiet = marble_l3_idle_step(
                 &l3QuietSt, ns, onNow ? 1 : 0, heavyBurst ? 1 : 0,
-                activeGpuLoad ? 1 : 0, gpuBusyPm, overallBusiestPm, sumBusyPm);
+                activeGpuLoad ? 1 : 0, gpuBusyPm, pBusiestUtilPm, pSumUtilPm);
             marble_cpu_thermal_diag[14] = uint32_t(l3Quiet);
-            const uint8_t l3Mode = !onNow ? uint8_t(MARBLE_L3_MIN) : uint8_t(MARBLE_L3_MAX);
-            const unsigned wantL3 = marble_l3_target_index(
-                l3Levels.count, l3Mode, overallBusiestPm, heavyBurst ? 1 : 0, gpuBusyPm, l3Quiet);
+            const uint8_t l3Mode = (!onNow || lpmOn) ? uint8_t(MARBLE_L3_MIN) : uint8_t(MARBLE_L3_ADAPTIVE);
+            unsigned wantL3 = marble_l3_target_index(
+                l3Levels.count, l3Mode, pBusiestUtilPm, heavyBurst ? 1 : 0, gpuBusyPm, l3Quiet);
+            if (onNow && touchOn && !lpmOn && l3Levels.count > 1u) {
+                const unsigned touchL3 = ((l3Levels.count - 1u) * 2u) / 3u;
+                if (wantL3 < touchL3) wantL3 = touchL3;
+            }
+            if (l3Mode == MARBLE_L3_ADAPTIVE && wantL3 == 0u && utilPm[0] >= 750u) {
+                wantL3 = (l3Levels.count - 1u) / 3u;
+            }
             if (wantL3 > l3CurIdx) {
-                l3CurIdx = wantL3;
                 l3DownNs = 0ull;
-                setL3State(l3Levels.index[l3CurIdx], l3CurIdx == 0u);
+                if (heavyBurst || activeGpuLoad || ++l3UpStreak >= 2u) {
+                    l3UpStreak = 0u;
+                    l3CurIdx = wantL3;
+                    setL3State(l3Levels.index[l3CurIdx], l3CurIdx == 0u);
+                }
             } else if (wantL3 < l3CurIdx) {
+                l3UpStreak = 0u;
                 l3DownNs += ns;
                 if (!onNow || l3DownNs >= MARBLE_DOWN_HOLD_NS) {
                     l3CurIdx = wantL3;
@@ -791,6 +966,7 @@ static void governorThread(void *, wait_result_t)
                     setL3State(l3Levels.index[l3CurIdx], l3CurIdx == 0u);
                 }
             } else {
+                l3UpStreak = 0u;
                 l3DownNs = 0ull;
             }
         }
@@ -811,7 +987,12 @@ static void governorThread(void *, wait_result_t)
                 uint64_t memDownHoldNs = MARBLE_MEM_HOLD_DESK_NS;
                 uint32_t wantTier = marble_mem_bcm_want_tier(
                     &memSt, onNow ? 1 : 0, heavyBurst ? 1 : 0,
-                    domainBusiestPm[1], domainBusiestPm[2], sumBusyPm, &memDownHoldNs);
+                    utilPm[1], utilPm[2], pSumUtilPm, &memDownHoldNs);
+                if (onNow && touchOn && !lpmOn) {
+                    const uint32_t touchTier = (domainBusiestPm[1] >= 500u || domainBusiestPm[2] >= 400u ||
+                                                utilPm[1] >= 350u || utilPm[2] >= 350u || gpuBusyPm >= 80u) ? 2u : 1u;
+                    if (wantTier < touchTier) wantTier = touchTier;
+                }
                 const uint32_t maxTier = marble_mem_bcm_max_tier(
                     &memSt, onNow ? 1 : 0, activeGpuLoad ? 1 : 0, gpuBusyPm,
                     gpuMc != MARBLE_THERM_NONE && (pHotMc == MARBLE_THERM_NONE || gpuMc > pHotMc) ? gpuMc : pHotMc,
@@ -987,11 +1168,15 @@ extern "C" void native_marble_cpu_start(void) {
     frequencyRegisters = base;
     voteRegisters = pdmem;
     marble_cpu_idle_power[0] = marble_cpu_screen_budget[0] = 1;
-    unsigned dvfsArg = 1, memArg = 1, brightArg = 1, eMinMHz = 768;
+    unsigned dvfsArg = 1, memArg = 1, brightArg = 1, eMinMHz = 0;
     PE_parse_boot_argn("marble-cpu-dvfs", &dvfsArg, sizeof(dvfsArg));
     PE_parse_boot_argn("marble-mem-bcm", &memArg, sizeof(memArg));
     PE_parse_boot_argn("marble-bright-save", &brightArg, sizeof(brightArg));
     PE_parse_boot_argn("marble-e-min", &eMinMHz, sizeof(eMinMHz));
+    if (&marble_edge_prime_cpu) {
+        gPrimeCpuId = __atomic_load_n(&marble_edge_prime_cpu, __ATOMIC_RELAXED);
+        __atomic_store_n(&marble_edge_prime_cpu, -1, __ATOMIC_RELEASE);
+    }
     dvfsEnabled = dvfsArg != 0;
     memBcmEnabled = memArg != 0;
     brightSaveEnabled = brightArg != 0;
@@ -1008,7 +1193,7 @@ extern "C" void native_marble_cpu_start(void) {
     if (kernel_thread_start(governorThread, nullptr, &govThread) == KERN_SUCCESS && govThread) {
         __atomic_store_n(&governorRunning, true, __ATOMIC_RELEASE);
         thread_deallocate(govThread);
-        IOLog("MarbleCPU: fuxi-parity governor thread started (8ms/16ms/64ms)\n");
+        IOLog("MarbleCPU: fuxi-parity governor thread started (16ms/40ms/128ms)\n");
     } else {
         IOLog("MarbleCPU: governor thread start failed; falling back to idle hook\n");
     }
@@ -1029,4 +1214,47 @@ extern "C" unsigned native_marble_cpu_report(char *out, unsigned cap) {
     at += snprintf(out + at, cap - at, "IPI sent=%llu received=%llu GICD_TYPER=%x\n",
         armcpu_ipi_sent, armcpu_ipi_interrupts, armcpu_gic_boot[3]);
     return at;
+}
+
+extern "C" void marble_cpu_report(char *out, unsigned cap) {
+    if (!out || !cap) return;
+    const int prime = &marble_edge_prime_cpu ? __atomic_load_n(&marble_edge_prime_cpu, __ATOMIC_RELAXED) : -2;
+    const uint32_t ps0 = &marble_prime_stats ? marble_prime_stats[0] : 0u;
+    const uint32_t ps1 = &marble_prime_stats ? marble_prime_stats[1] : 0u;
+    const uint32_t ps2 = &marble_prime_stats ? marble_prime_stats[2] : 0u;
+    const uint32_t ps3 = &marble_prime_stats ? marble_prime_stats[3] : 0u;
+    const uint32_t lpm = (&marble_low_power_mode && __atomic_load_n(&marble_low_power_mode, __ATOMIC_RELAXED)) ? 1u : 0u;
+    snprintf(out, cap,
+             "khz=%u/%u/%u vote=%u/%u/%u busy=%u/%u/%u l3=%u mem=%u t=%d/%d/%d/%d/%d cap=%u/%u/%u lpm=%u prime=%d pstats=%u/%u/%u/%u",
+             marble_cpu_dvfs_diag[0], marble_cpu_dvfs_diag[1], marble_cpu_dvfs_diag[2],
+             marble_cpu_dvfs_diag[3], marble_cpu_dvfs_diag[4], marble_cpu_dvfs_diag[5],
+             marble_cpu_dvfs_diag[6], marble_cpu_dvfs_diag[7], marble_cpu_dvfs_diag[8],
+             marble_cpu_dvfs_diag[12], marble_cpu_dvfs_diag[13],
+             int32_t(marble_cpu_thermal_diag[0]) / 1000,
+             int32_t(marble_cpu_thermal_diag[1]) / 1000,
+             int32_t(marble_cpu_thermal_diag[2]) / 1000,
+             int32_t(marble_cpu_thermal_diag[3]) / 1000,
+             int32_t(marble_cpu_thermal_diag[4]) / 1000,
+             marble_cpu_thermal_diag[6] / 1000u,
+             marble_cpu_thermal_diag[7] / 1000u,
+             marble_cpu_thermal_diag[8] / 1000u,
+             lpm, prime, ps0, ps1, ps2, ps3);
+}
+
+extern "C" void marble_cpu_idle_snapshot(uint64_t out[34])
+{
+    // Read on demand only, without adding another timer to idle CPUs.
+    const bool interrupts = ml_set_interrupts_enabled(false);
+    while (__atomic_exchange_n(&voteLock, 1u, __ATOMIC_ACQUIRE)) __asm__ volatile("yield");
+    const uint64_t now = counterTicks();
+    out[0] = now;
+    out[1] = displayOn;
+    for (unsigned i = 0; i < 8; ++i) {
+        out[2+i] = idleElapsed[i] + (idleSince[i] ? now-idleSince[i] : 0);
+        out[10+i] = __atomic_load_n(&coreBusyPm[i], __ATOMIC_RELAXED);
+        out[18+i] = armcpu_core_timer[i];
+        out[26+i] = armcpu_core_sgi[i];
+    }
+    __atomic_store_n(&voteLock, 0u, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(interrupts);
 }

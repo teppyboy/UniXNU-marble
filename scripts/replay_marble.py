@@ -35,6 +35,7 @@ def board_patches():
         'patches/xnu-11417/native-rtc.patch',
         'shared/source/patches/xnu-12377/zzx-pmap-batch-flush-non-cacheable.patch',
         'patches/xnu-11417/marble-edge-prime-cpu.patch',
+        'patches/xnu-11417/marble-edge-stickiness.patch',
         'patches/xnu-11417/sheng-cpu-idle.patch',
         'patches/xnu-11417/audiomxd-rt-computation-19m.patch',
         'patches/xnu-11417/early-video-console.patch',

@@ -1,0 +1,108 @@
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -4721,8 +4721,14 @@
+ 			    silo_id != idle_pset->pset_id &&
+ 			    highest_populated_bucket >= TH_BUCKET_SHARE_UT &&
+ 			    pset_available_cpu_count(steal_from_pset) > 0 &&
+-			    marble_edge_prime_cpu >= 0 &&
+-			    marble_sched_cpu_running_role(marble_edge_prime_cpu) >= 1u) {
++			    os_atomic_load(&steal_from_pset->pset_runnable_depth[highest_populated_bucket], relaxed) <=
++			    (uint32_t)pset_available_cpu_count(steal_from_pset)) {
++				continue;
++			}
++			if (idle_pset->pset_type == PSET_AMP_E &&
++			    steal_from_pset->pset_type == PSET_AMP_P &&
++			    highest_populated_bucket < TH_BUCKET_SHARE_DF &&
++			    pset_available_cpu_count(steal_from_pset) > 0) {
+ 				continue;
+ 			}
+ #endif
+@@ -4807,9 +4813,21 @@
+ 			    silo_id != idle_pset->pset_id &&
+ 			    bucket >= TH_BUCKET_SHARE_UT &&
+ 			    pset_available_cpu_count(steal_from_pset) > 0 &&
+-			    marble_edge_prime_cpu >= 0 &&
+-			    marble_sched_cpu_running_role(marble_edge_prime_cpu) >= 1u) {
++			    os_atomic_load(&steal_from_pset->pset_runnable_depth[bucket], relaxed) <=
++			    (uint32_t)pset_available_cpu_count(steal_from_pset)) {
+ 				break;
++			}
++			if (idle_pset->pset_type == PSET_AMP_E &&
++			    steal_from_pset->pset_type == PSET_AMP_P &&
++			    pset_available_cpu_count(steal_from_pset) > 0) {
++				if (bucket < TH_BUCKET_SHARE_DF) {
++					continue;
++				}
++				if (bucket == TH_BUCKET_SHARE_DF &&
++				    os_atomic_load(&steal_from_pset->pset_runnable_depth[bucket], relaxed) <=
++				    (uint32_t)pset_available_cpu_count(steal_from_pset) + 1u) {
++					continue;
++				}
+ 			}
+ #endif
+ 			sched_clutch_edge silo_edge = sched_edge_config_get(silo_id, idle_pset->pset_id, bucket);
+@@ -5827,7 +5845,7 @@
+ 		static uint64_t marble_prime_last_pull_abs;
+ 		uint64_t interval = os_atomic_load(&marble_prime_pull_interval_abs, relaxed);
+ 		if (interval == 0) {
+-			nanoseconds_to_absolutetime(2000ULL * NSEC_PER_USEC, &interval);
++			nanoseconds_to_absolutetime(3000ULL * NSEC_PER_USEC, &interval);
+ 			os_atomic_store(&marble_prime_pull_interval_abs, interval, relaxed);
+ 		}
+ 		const uint64_t now = mach_absolute_time();
+@@ -5841,7 +5859,7 @@
+ 			integer_t best_pri = -1;
+ 			for (int cpuid = lsb_first(running_map); cpuid >= 0; cpuid = lsb_next(running_map, cpuid)) {
+ 				const uint32_t cand_role = marble_sched_cpu_running_role(cpuid);
+-				if (cand_role < 1u) {
++				if (cand_role < 2u) {
+ 					continue;
+ 				}
+ 				processor_t cand = processor_array[cpuid];
+@@ -5975,12 +5993,18 @@
+ 		return false;
+ 	}
+ 
++	if (preferred_pset_type == PSET_AMP_P &&
++	    dst_pset->pset_type == PSET_AMP_E &&
++	    thread->th_sched_bucket < TH_BUCKET_SHARE_DF &&
++	    preferred_pset_load != UINT32_MAX) {
++		return false;
++	}
+ 	sched_clutch_edge edge = sched_edge_config_get(preferred_pset_id, pset_id, thread->th_sched_bucket);
+ 	if (edge.sce_migration_allowed == false) {
+ 		return false;
+ 	}
+ 	uint32_t dst_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(dst_pset, shared_rsrc_type) : sched_edge_pset_load_metric(dst_pset, thread->th_sched_bucket);
+-	if (dst_load == 0
++	if (dst_load == 0 && (preferred_pset_type == dst_pset->pset_type)
+ #if CONFIG_SCHED_PERF_ISLANDS
+ 	    /* Still enforce edge weights across performance islands */
+ 	    && (sched_edge_crosses_perf_islands(preferred_pset, dst_pset, edge) == false)
+@@ -6587,7 +6611,7 @@
+ 	sched_clutch_edge edge_config_defaults[MAX_PSET_TYPES][MAX_PSET_TYPES];
+ 	sched_clutch_edge free_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+ 	sched_clutch_edge no_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0};
+-	sched_clutch_edge weighted_spill = (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
++	sched_clutch_edge weighted_spill = (sched_clutch_edge){.sce_migration_weight = 2000, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+ 	/* P -> P */
+ 	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = free_spill;
+ 	/* E -> E */
+@@ -6673,6 +6697,17 @@
+ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 				/* Set tunables for an edge based on the pset types at either ends of it */
+ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
++				if ((src_pset->pset_type == PSET_AMP_P) && (dst_pset->pset_type == PSET_AMP_E)) {
++					static const uint32_t marble_pe_weight_us[TH_BUCKET_SCHED_MAX] = {
++						4000, /* FIXPRI: display/render/audio stay on P unless saturated */
++						4000, /* FG: foreground UI/main thread sticky on P */
++						3000, /* IN: user-initiated sticky on P */
++						1500, /* DF: default moderate stickiness */
++						500,  /* UT: utility spills cleanly to A510 */
++						0     /* BG: background spills to A510 immediately */
++					};
++					edge_config.sce_migration_weight = marble_pe_weight_us[bucket];
++				}
+ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
+ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
+ 					if (bucket == TH_BUCKET_SHARE_BG) {

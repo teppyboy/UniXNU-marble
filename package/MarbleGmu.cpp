@@ -14,7 +14,10 @@
 #include "MarbleGpuIdlePolicy.h"
 #include "MarbleGpuDcvsPolicy.h"
 #include "MarbleGpuThermal.h"
+#include "MarbleSchedPolicy.h"
 extern "C" uint64_t marbleLastTouch;
+extern "C" volatile uint32_t marble_low_power_mode __attribute__((weak_import));
+extern "C" volatile int32_t native_battery_stats[16];
 extern "C" { uint64_t marbleGpuDisplayWaitAbs; }
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
@@ -450,9 +453,20 @@ struct GpuDcvs {
             uint64_t ns=0;absolutetime_to_nanoseconds(at-then,&ns);return ns;
         };
         const uint64_t waitAge=age(&marbleGpuDisplayWaitAbs);
-        const bool touch=age(&marbleLastTouch)<150000000ull;
+        const bool touch=age(&marbleLastTouch)<300000000ull;
         const bool active=submit || pending;
         const uint64_t prevLastWork=lastWork;
+        const int32_t batC100=native_battery_stats[4];
+        const bool lpmOn=(&marble_low_power_mode &&
+            __atomic_load_n(&marble_low_power_mode,__ATOMIC_RELAXED)!=0u);
+        const unsigned hardCap=marble_skin_gpu_cap_level(batC100,lpmOn?1:0,panel?1:0);
+        // On touch/scroll keep GPU at least at L5 (439 MHz, cx=0x80, bw=6) to absorb
+        // image-heavy texture upload/composite bursts; jump to L7 (580 MHz, bw=11) quickly.
+        auto clampBoost=[hardCap](unsigned want)->unsigned { return want>hardCap?hardCap:want; };
+        auto boostLevelFor=[&clampBoost](uint32_t bpm,uint64_t pend)->unsigned {
+            if (bpm>=150u || pend>=2u) return clampBoost(unsigned(SHENG_GPU_TOP));
+            return clampBoost(5u);
+        };
         if (submit || pending) lastWork=now;
         if (!panel && !active) {lastUs=0;busyPm=0;demandActive=false;return 1;}
         if (!lastUs || now<=lastUs || now-lastUs>1000000ull) {
@@ -462,17 +476,21 @@ struct GpuDcvs {
             sampleTemperature();
             demandActive = active && (touch || pending>=2);
             if (submit && demandActive && (!prevLastWork || now-prevLastWork>=80000)) wakeUntil=now+50000;
+            const unsigned want = demandActive ? boostLevelFor(0u, pending) : (cur>hardCap?hardCap:cur);
             ShengGpuDcvsInput initial{};
-            initial.cur = demandActive ? unsigned(SHENG_GPU_TOP) : cur;
+            initial.cur = want;
             initial.sum_ns = 1;
             initial.gpu_mc = gpuMc;
-            initial.touch_active = touch;
-            const auto cfg = sheng_gpu_dcvs_make_config(1,1,80,demandActive,95,5);
-            return sheng_gpu_dcvs_decide(&cfg,&initial,&state).want;
+            initial.touch_active = false;
+            const auto base = sheng_gpu_dcvs_make_config(1,1,80,false,95,5);
+            const auto cfg = sheng_gpu_dcvs_effective_config(&base,
+                lpmOn?SHENG_GPU_PM_LOW_POWER:SHENG_GPU_PM_AUTO,!panel,batC100>=4700?2u:(batC100>=4400?1u:0u));
+            return limited(clampBoost(sheng_gpu_dcvs_decide(&cfg,&initial,&state).want));
         }
         if (now-lastUs<16000) {
-            const bool boost=active && (touch || pending>=2 || (demandActive && (now<wakeUntil || waitAge<=250000000ull)));
-            return limited(boost?unsigned(SHENG_GPU_TOP):cur);
+            const bool boost=!lpmOn && ((active && (touch || pending>=2)) || (demandActive && (now<wakeUntil || waitAge<=250000000ull)));
+            const unsigned want = boost ? boostLevelFor(busyPm, pending) : ((touch && panel && !lpmOn && cur<5u) ? clampBoost(5u) : cur);
+            return limited(clampBoost(want));
         }
         sampleTemperature();
         const uint64_t t=ticks(),ns=(now-lastUs)*1000ull;
@@ -497,18 +515,22 @@ struct GpuDcvs {
         const uint64_t sumNs=span[0]+span[1]+span[2],sumBusy=busy[0]+busy[1]+busy[2];
         busyPm=sumNs?uint32_t(sumBusy*1000ull/sumNs):0u;
         const bool sustDemand=demandForWake || busyPm>=80u;
-        demandActive=active && sustDemand;
+        demandActive=active && (sustDemand || touch);
         const bool boost=demandActive && (touch || pending>=2 || now<wakeUntil || waitAge<=250000000ull);
-        const uint64_t need=(work[0]+work[1]+work[2])*2/sumNs;
+        const uint64_t need=(work[0]+work[1]+work[2])*3/2/sumNs;
         kept[keep]=need;keep=(keep+1)%16;
         uint64_t peak=0;for(auto v:kept)if(v>peak)peak=v;
         runNs=busyNs*100>=ns*95?runNs+ns:0;
         const auto base=sheng_gpu_dcvs_make_config(1,1,80,sustDemand,95,5);
-        auto cfg=sheng_gpu_dcvs_effective_config(&base,SHENG_GPU_PM_AUTO,false,0);
+        const uint32_t powerMode=lpmOn ? SHENG_GPU_PM_LOW_POWER : SHENG_GPU_PM_AUTO;
+        const uint32_t gpuThermalLevel=(batC100>=4900)?2u:(batC100>=4600?1u:0u);
+        auto cfg=sheng_gpu_dcvs_effective_config(&base,powerMode,!panel,gpuThermalLevel);
+        if (cfg.max_level>hardCap) { cfg.max_level=hardCap; cfg.allow_boost=false; }
         const ShengGpuDcvsInput in={cur,hold,activeMask,busyNow,busyActive,sumBusy,sumNs,
             need,peak,runNs,(now-lastWork)*1000ull,waitAge,touch,demandForWake && now<wakeUntil,gpuMc};
         const auto decision=sheng_gpu_dcvs_decide(&cfg,&in,&state);
-        const unsigned want=limited(boost?unsigned(SHENG_GPU_TOP):decision.want);
+        const unsigned touchBoostLevel=boostLevelFor(busyPm,pending);
+        const unsigned want=limited(clampBoost((boost && cfg.allow_boost)?touchBoostLevel:decision.want));
         if(want!=cur){hold=want>cur;state.down=0;}
         return want;
     }
@@ -562,14 +584,18 @@ extern "C" IOReturn native_marble_gpu_power_activity(bool mayIdle,uint64_t pendi
         return result;
     };
     // HFI indices from marble_live.dts qcom,gpu-pwrlevels, in ascending OPP order.
+    // Drop to DTS qcom,bus-min (1) when screen is off or light/idle on L1-L3 (cx=0x40).
     static constexpr unsigned bw[]={0,2,2,2,3,6,6,11};
     const unsigned want=activeIdleEnabled ?
         dcvs.decide(nowUs,idlePolicy.currentLevel(),!mayIdle,panelOn,pending) :
         (idle?1u:7u);
     const uint32_t gpuBusyPm = (!activeIdleEnabled) ? (idle ? 0u : 250u) : (idle ? 0u : dcvs.busyPm);
+    unsigned wantBw = bw[want];
+    if (!panelOn && !pending) wantBw = 1u;
+    else if (want <= 3u && gpuBusyPm < 30u && !pending && !dcvs.demandActive) wantBw = 1u;
     __atomic_store_n(&marble_gpu_busy_pm,gpuBusyPm,__ATOMIC_RELEASE);
     __atomic_store_n(&marble_gpu_boost_active,(want==7 && (!activeIdleEnabled || dcvs.demandActive))?1ULL:0ULL,__ATOMIC_RELEASE);
-    const int status=idlePolicy.setTarget(want,bw[want],applyVote);
+    const int status=idlePolicy.setTarget(want,wantBw,applyVote);
     marble_gpu_idle_power[1]=idlePolicy.lowConfirmed();
     marble_gpu_idle_power[13]=idlePolicy.needsRestore();
     marble_gpu_idle_power[14]=idlePolicy.idleDisabled();

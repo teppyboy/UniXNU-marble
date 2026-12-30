@@ -408,6 +408,12 @@ static const uint8_t touchDescriptor[] = {
 extern "C" { volatile uint64_t native_touch_idle_clears[2]; }
 extern "C" { volatile uint64_t native_touch_wake_requests; }
 
+extern "C" {
+extern uint64_t marbleLastTouch __attribute__((weak_import));
+extern void native_marble_vrr_kick(void) __attribute__((weak_import));
+extern void native_marble_cpu_touch_kick(void) __attribute__((weak_import));
+}
+
 class NativeMarbleTouchInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeMarbleTouchInput)
     IOWorkLoop *inputLoop = nullptr;
@@ -545,6 +551,11 @@ public:
     }
     void contact(unsigned x, unsigned y, bool active) {
         tapTimer->cancelTimeout();
+        if (active) {
+            if (&marbleLastTouch) __atomic_store_n(&marbleLastTouch, mach_absolute_time(), __ATOMIC_RELEASE);
+            if (&native_marble_vrr_kick) native_marble_vrr_kick();
+            if (&native_marble_cpu_touch_kick) native_marble_cpu_touch_kick();
+        }
         x *= 10; y *= 10;   // the same tenth-of-a-pixel units as the controller frames
         uint8_t point[8] = {0, 0, uint8_t(x), uint8_t(x >> 8), uint8_t(y), uint8_t(y >> 8), 1, 0};
         publish(active ? 1 : 0, point);

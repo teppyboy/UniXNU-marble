@@ -22,12 +22,19 @@ enum {
     MARBLE_MEM_HOLD_GAME_NS = 960000000ull,
     MARBLE_MEM_HOLD_DESK_NS = 240000000ull,
     MARBLE_DOWN_HOLD_NS = 64000000ull,
-    MARBLE_DOWN_HOLD_D2_NS = 160000000ull,
-    MARBLE_DEFAULT_E_FLOOR_KHZ = 768000u,
-    MARBLE_DDR_MID_KBPS = 25600000u,  /* MC0 (unit=3.2MB/s, 16B): 25.6 GB/s -> 8000 */
-    MARBLE_DDR_MAX_KBPS = 51200000u,  /* MC0 (unit=3.2MB/s, 16B): 51.2 GB/s (3196 MHz) -> 16000 */
-    MARBLE_SH0_MID_KBPS = 34400000u,  /* SH0 (unit=4.2MB/s, 64B): 34.4 GB/s -> 8191 */
-    MARBLE_SH0_MAX_KBPS = 68800000u,  /* SH0 (unit=4.2MB/s, 64B): 68.8 GB/s (1066 MHz) -> 16381 */
+    MARBLE_DOWN_HOLD_D2_NS = 120000000ull,
+    MARBLE_DEFAULT_E_FLOOR_KHZ = 0u,
+    MARBLE_PRIME_SOFT_CAP_KHZ = 2707200u, /* allow X2 headroom for UI/video scroll bursts */
+    MARBLE_BIG_EFF_FLOOR_KHZ = 1440000u,  /* lineage-marble-devs SM7475 A710 efficiency knee */
+    MARBLE_LPM_D0_MAX_KHZ = 1500000u,
+    MARBLE_LPM_D1_MAX_KHZ = 1651200u,
+    MARBLE_LPM_D2_MAX_KHZ = 1497600u,
+    MARBLE_CAP_BIG = 2253u,               /* marble_live.dts A710 capacity-dmips-mhz */
+    MARBLE_CAP_PRIME = 2386u,             /* marble_live.dts Cortex-X2 capacity-dmips-mhz */
+    MARBLE_DDR_MID_KBPS = 20000000u,      /* ~20 GB/s mid tier (post_boot-cape DDR cap 2092 MHz) */
+    MARBLE_DDR_MAX_KBPS = 33472000u,      /* ~33.5 GB/s (2092 MHz cap, vs 3196 MHz peak) */
+    MARBLE_SH0_MID_KBPS = 26000000u,      /* ~26 GB/s LLCC mid */
+    MARBLE_SH0_MAX_KBPS = 52000000u,      /* ~52 GB/s LLCC (806 MHz cape ceiling) */
 };
 
 struct marble_quiet_state {
@@ -146,8 +153,8 @@ static inline unsigned marble_l3_target_index(
     const unsigned top = l3_count - 1u;
     if (l3_mode == MARBLE_L3_MIN) return 0u;
     if (l3_mode == MARBLE_L3_ADAPTIVE) {
-        if (max_busy_pm >= 700u) return (top * 2u) / 3u;
-        if (max_busy_pm >= 350u || heavy_burst) return top / 2u;
+        if (max_busy_pm >= 650u || gpu_busy_pm >= 350u) return (top * 2u) / 3u;
+        if (max_busy_pm >= 350u || heavy_burst || gpu_busy_pm >= 150u) return top / 2u;
         return 0u;
     }
     if (heavy_burst || gpu_busy_pm >= 80u || max_busy_pm >= 500u) {
@@ -192,8 +199,8 @@ static inline uint32_t marble_mem_bcm_want_tier(
         if (st) st->hi_streak = 0u;
         return 0u;
     }
-    const int high = (busy2_pm >= 550u) || (busy1_pm >= 550u) || (sum_busy_pm >= 2400u);
-    const int mid  = (busy2_pm >= 350u) || (busy1_pm >= 350u) || (sum_busy_pm >= 1200u);
+    const int high = (busy2_pm >= 650u) || (busy1_pm >= 650u) || (sum_busy_pm >= 1100u);
+    const int mid  = (busy2_pm >= 450u) || (busy1_pm >= 400u) || (sum_busy_pm >= 700u);
     if (heavy_load) {
         if (st) st->hi_streak = high ? 2u : 0u;
         return high ? 2u : (mid ? 1u : 0u);
@@ -310,6 +317,117 @@ static inline unsigned marble_effective_max_index(
         if (khz[i] <= eff_cap) best = i;
     }
     return best;
+}
+
+/* Per-cluster SM7475 target-load curve weighted by marble_live.dts
+ * dynamic-power-coefficient (A510=100, A710=257, X2=509):
+ *   d0 (A510):  80% target load (125% headroom), peak jump >= 88%
+ *   d1 (A710):  76% target load (132% headroom), peak jump >= 88%
+ *   d2 (X2):    80% target load (125% headroom), peak jump >= 90% */
+static inline unsigned marble_cluster_target_index_ex(
+    const uint32_t *khz,
+    unsigned count,
+    unsigned domain,
+    unsigned cur_idx,
+    uint32_t busy_pm,
+    unsigned eff_max,
+    int fast_ramp)
+{
+    if (!count || !khz) return 0u;
+    if (eff_max >= count) eff_max = count - 1u;
+    if (cur_idx >= count) cur_idx = eff_max;
+    const uint32_t peak_pm = (domain == 0u) ? 880u : (domain == 1u ? (fast_ramp ? 820u : 880u) : (fast_ramp ? 850u : 900u));
+    const uint32_t headroom = (domain == 0u) ? 125u : (domain == 1u ? (fast_ramp ? 140u : 132u) : (fast_ramp ? 135u : 125u));
+    const uint32_t hispeed = (domain == 0u) ? 1209600u
+        : (domain == 1u ? MARBLE_BIG_EFF_FLOOR_KHZ : 1497600u);
+    if (busy_pm >= peak_pm) {
+        if (fast_ramp || khz[cur_idx] >= hispeed) return eff_max;
+        unsigned hi = 0u;
+        while (hi < eff_max && khz[hi] < hispeed) ++hi;
+        return hi;
+    }
+    if (busy_pm < 80u) return 0u;
+    const uint64_t need = (uint64_t)khz[cur_idx] * (uint64_t)busy_pm * (uint64_t)headroom / 100000ull;
+    unsigned want = 0u;
+    while (want < eff_max && khz[want] < need) ++want;
+    /* A710 efficiency knee from SM7475 power model: avoid lingering below 1440 MHz
+     * under sustained active load (>= 75%); lighter desktop/60fps load drops freely to low OPPs. */
+    if (domain == 1u && busy_pm >= 750u) {
+        while (want < eff_max && khz[want] < MARBLE_BIG_EFF_FLOOR_KHZ) ++want;
+    }
+    return want > eff_max ? eff_max : want;
+}
+
+static inline unsigned marble_cluster_target_index(
+    const uint32_t *khz,
+    unsigned count,
+    unsigned domain,
+    unsigned cur_idx,
+    uint32_t busy_pm,
+    unsigned eff_max)
+{
+    return marble_cluster_target_index_ex(khz, count, domain, cur_idx, busy_pm, eff_max, 0);
+}
+
+/* Equal-capacity Cortex-X2 frequency matching an A710 clock (FEAS cpufreq.c parity). */
+static inline uint32_t marble_prime_parity_khz(uint32_t big_khz)
+{
+    return (uint32_t)(((uint64_t)big_khz * MARBLE_CAP_BIG) / MARBLE_CAP_PRIME);
+}
+
+/* Skin-proxy thermal cap driven by battery temperature (0.01 C units), ported
+ * from lineage-marble-devs SM7475 thermal policy with equal-capacity Prime pairing:
+ *   d0 (A510): uncapped to preserve responsiveness
+ *   bat >= 40.5 C: trim X2 top OPPs first (2476 -> 1051 MHz), A710 -> 1440 MHz
+ *   bat >= 44.0 C (~48 C skin): Big <= 1113.6 MHz, Prime <= parity (~1051 MHz)
+ *   bat >= 47.0 C (~51 C skin): Big <= 883.2 MHz,  Prime <= parity (~834 MHz) */
+static inline uint32_t marble_skin_domain_cap_khz(
+    unsigned domain,
+    int32_t bat_c100,
+    uint32_t non_turbo_max_khz)
+{
+    if (domain == 0u || bat_c100 <= 0) return non_turbo_max_khz;
+    uint32_t cap = non_turbo_max_khz;
+    if (bat_c100 >= 5000) {
+        cap = (domain == 1u) ? 1113600u : marble_prime_parity_khz(1113600u);
+    } else if (bat_c100 >= 4750) {
+        cap = (domain == 1u) ? 1440000u : marble_prime_parity_khz(1440000u);
+    } else if (bat_c100 >= 4450) {
+        const uint32_t span = 4750u - 4450u;
+        const uint32_t prog = (uint32_t)(bat_c100 - 4450);
+        if (domain == 1u) {
+            const uint32_t floor_khz = 1766400u;
+            const uint32_t hi = non_turbo_max_khz > floor_khz ? non_turbo_max_khz : floor_khz;
+            cap = hi - (uint32_t)(((uint64_t)(hi - floor_khz) * prog) / span);
+        } else {
+            const uint32_t hi = non_turbo_max_khz > MARBLE_PRIME_SOFT_CAP_KHZ
+                ? MARBLE_PRIME_SOFT_CAP_KHZ : non_turbo_max_khz;
+            const uint32_t lo = 1497600u;
+            cap = hi > lo ? (hi - (uint32_t)(((uint64_t)(hi - lo) * prog) / span)) : hi;
+        }
+    }
+    return cap < non_turbo_max_khz ? cap : non_turbo_max_khz;
+}
+
+/* Shared SM7475 GPU ceiling (L1..L7) aligned with marble_live.dts cx-rail cliffs:
+ *   L1-L3 (220-324 MHz): cx=0x40, bus 1-2
+ *   L4-L6 (364-515 MHz): cx=0x80, bus 3-6
+ *   L7    (580 MHz):     cx=0xc0, bus 11 */
+static inline unsigned marble_skin_gpu_cap_level(int32_t bat_c100, int lpm_on, int panel_on)
+{
+    if (!panel_on) return 1u;
+    unsigned cap = 7u;
+    if (lpm_on && cap > 5u) cap = 5u;
+    if (bat_c100 >= 4900 && cap > 3u) cap = 3u;
+    else if (bat_c100 >= 4600 && cap > 5u) cap = 5u;
+    return cap;
+}
+
+static inline uint32_t marble_lpm_domain_cap_khz(unsigned domain, uint32_t non_turbo_max_khz)
+{
+    const uint32_t lim = (domain == 0u) ? MARBLE_LPM_D0_MAX_KHZ
+        : (domain == 1u ? MARBLE_LPM_D1_MAX_KHZ : MARBLE_LPM_D2_MAX_KHZ);
+    return lim < non_turbo_max_khz ? lim : non_turbo_max_khz;
 }
 
 #endif /* MARBLE_SCHED_POLICY_H */
