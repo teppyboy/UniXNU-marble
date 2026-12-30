@@ -537,6 +537,11 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
 // ---- client glue (DSP thread side) ----
 void clientState(void *context, QcomGlinkChannel *, int up) {
     MarbleAdspChannel *c = static_cast<MarbleAdspChannel *>(context);
+    if (!up) {  // unsent messages belong to the closed session; this thread is the only consumer
+        IOLockLock(gClientLock);
+        c->head = c->count = 0;
+        IOLockUnlock(gClientLock);
+    }
     if (c->client.state) c->client.state(c->context, up);
 }
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
