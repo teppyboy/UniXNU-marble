@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Runtime USB bridge: AppleUSBXDCI startup and bootloader reset.
+// Runtime entry points for MarbleUsb and the bootloader reset sequence.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>

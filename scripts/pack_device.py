@@ -549,11 +549,14 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
         compat[0] = identity_profile['hardware_model'].encode()
         tree[0]['compatible'] = b'\0'.join(compat)
     add_baseband(tree, product, chosen[0], (out/'root_manifest.bin').read_bytes())
+    tokens = arguments.split()
+    resident_usb = 'rootstage-runtime-usb=3' in tokens
     affinities = list(range(0, 0x800, 0x100))
-    cpus = next(node for node in tree[1] if node[0]['name'] == b'cpus\0')
-    cpus[1][:] = [node for node in cpus[1]
-                  if int.from_bytes(node[0].get('reg', b''), 'little') != 0x100]
-    affinities.remove(0x100)
+    if resident_usb:
+        cpus = next(node for node in tree[1] if node[0]['name'] == b'cpus\0')
+        cpus[1][:] = [node for node in cpus[1]
+                      if int.from_bytes(node[0].get('reg', b''), 'little') != 0x100]
+        affinities.remove(0x100)
     apple_chosen = next(node[0] for node in apple[1] if node[0]['name'] == b'chosen\0')
     for key in ('crypto-hash-method', 'amfi-only-platform-code'):
         if key not in apple_chosen:
@@ -628,6 +631,8 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
              ('root.gicawake', b'1'),
              ('root.usb', b'1'),
              ('root.storage', b'1'), ('volume.img', volume.read_bytes())]
+    if not resident_usb:
+        blobs.insert(2, ('root.nativeusb', b'1'))
     hz = int(next(token.split('=')[1] for token in arguments.split() if token.startswith('sheng-vsync=')))
     if hz not in (60, 90, 120):
         raise ValueError('Unsupported marble panel rate')
@@ -653,9 +658,9 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
               'delivery': 'boot-partition',
               'image_capacity_bytes': capacity,
               'kernel': str(kernel), 'kernel_sha256': digest(kernel), 'boot_args': arguments,
-              'usb_owner': 'firmware-resident',
+              'usb_owner': 'firmware-resident' if resident_usb else 'kernel',
               'enabled_cpu_affinities': affinities,
-              'resident_usb_affinity': 0x100,
+              'resident_usb_affinity': 0x100 if resident_usb else None,
               'panel_hz': hz, 'gpu_abi': runtime.get('abi'),
               'system_source': 'ufs', 'kernel_source': 'boot-image', 'storage_bytes': total,
               'kernel_seed_source': 'boot-image',

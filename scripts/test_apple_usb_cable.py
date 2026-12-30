@@ -152,6 +152,22 @@ static void run(const char *test, std::vector<int> expected) {
 }
 int main() {
     resetCases();
+    {
+        QcomUcsi port{};
+        uint8_t packet[QCOM_UCSI_MAX_MESSAGE]{};
+        port.state=kUcsiReady; port.connected=port.status_valid=1;
+        port.buffer_bytes=48; port.partner=kUcsiPartnerDfp;
+        port.power_op_mode=kUcsiPwrOpModePd;
+        ucsi_set_usb_host_attached(&port,1);
+        assert(ucsi_data_host(&port)==-16 && !ucsi_request_data_host(&port,packet));
+        ucsi_set_usb_host_attached(&port,0);
+        port.power_dir=1;
+        assert(!ucsi_request_data_host(&port,packet));
+        port.power_dir=0;
+        assert(ucsi_request_data_host(&port,packet)==64);
+        assert(ucsi_get32(packet+12+kUcsiOffControl)==kUcsiDataHost);
+        assert(!ucsi_request_data_host(&port,packet));
+    }
     QcomUcsi u{};
     uint8_t msg[64]={}, out[QCOM_UCSI_MAX_MESSAGE]={};
     ucsi_put32(msg,QCOM_UCSI_OWNER);
@@ -160,27 +176,27 @@ int main() {
         ucsi_put32(msg+12+kUcsiOffCci,cci);
         return ucsi_receive(&u,msg,sizeof msg,out);
     };
-    ucsi_start(&u,out);
     ucsi_put32(msg+12+kUcsiOffVersion,0x0120);
+    ucsi_start(&u,out);
     assert(reply(0) && u.state==kUcsiResetting);
     assert(ucsi_reply_timeout(&u,out)==12 && ucsi_get32(out+8)==kUcsiOpRead);
     assert(reply(kUcsiCciResetComplete) && !u.missedReplies);
+    assert(u.state==kUcsiEnableMin);
     assert(reply(kUcsiCciCommandComplete) && u.state==kUcsiAckEnableMin);
     assert(reply(kUcsiCciAckComplete) && u.state==kUcsiGetCap);
     msg[12+kUcsiOffMessageIn+4]=1;
     assert(reply(kUcsiCciCommandComplete|(16u<<8)) && u.state==kUcsiAckGetCap);
     assert(reply(kUcsiCciAckComplete) && u.state==kUcsiGetConnCap);
-    assert(reply(kUcsiCciCommandComplete|(4u<<8)) && u.state==kUcsiAckGetConnCap);
+    assert(reply(kUcsiCciCommandComplete|(2u<<8)) && u.state==kUcsiAckGetConnCap);
     assert(reply(kUcsiCciAckComplete) && u.state==kUcsiGetInitStatus);
-    assert(reply(kUcsiCciCommandComplete|(4u<<8)) && u.state==kUcsiAckInitStatus);
-    assert(reply(kUcsiCciAckComplete) && u.state==kUcsiEnabling);
-    assert(reply(kUcsiCciCommandComplete) && u.state==kUcsiAckEnable);
-    assert(reply(kUcsiCciAckComplete) && u.state==kUcsiPostEnableRead);
-    assert(reply(1u<<1) && u.state==kUcsiAskStatus);
     ucsi_put32(msg+12+kUcsiOffMessageIn,(1u<<19)|(1u<<21)|(1u<<29));
     assert(reply(kUcsiCciCommandComplete|(4u<<8)) && u.connected && u.usb);
+    assert(reply(kUcsiCciAckComplete) && u.state==kUcsiEnabling);
+    assert(reply(kUcsiCciCommandComplete) && u.state==kUcsiAckEnable);
+    assert(reply(kUcsiCciAckComplete) && u.state==kUcsiPostEnableRead && u.ready);
+    assert(reply(1u<<1) && u.state==kUcsiAskStatus);
     for(unsigned i=0;i<3;++i) assert(ucsi_reply_timeout(&u,out)==12);
-    assert(ucsi_reply_timeout(&u,out) && u.state==kUcsiResetting && !u.ready);
+    assert(ucsi_reply_timeout(&u,out) && u.state==kUcsiResetting && u.recoveries==1);
     for(unsigned i=0;i<3;++i) assert(ucsi_reply_timeout(&u,out)==12);
     assert(!ucsi_reply_timeout(&u,out) && !u.status_valid && u.state==kUcsiFailed);
     assert(!reply(kUcsiCciAckComplete) && u.state==kUcsiFailed);

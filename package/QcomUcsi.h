@@ -87,7 +87,7 @@ enum QcomUcsiState {
     kUcsiAskPostStatus,
     kUcsiAckPostStatus,
     kUcsiGetErrStatus,
-    kUcsiAckErrStatus
+    kUcsiAckErrStatus, kUcsiSetDataHost, kUcsiAckDataHost
 };
 enum {kUcsiPartnerDfp = 1, kUcsiPartnerUfp = 2, kUcsiPartnerCableUfp = 4};
 enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250, kUcsiBusyGracePolls = 150, kUcsiMaxRecoveries = 3};
@@ -98,7 +98,7 @@ struct QcomUcsi {
     int connected, partner, usb, status_valid;   /* latest GET_CONNECTOR_STATUS */
     uint32_t request_data_object;
     unsigned missedReplies;
-    int connect_change_latched;
+    int connect_change_latched, data_host_requested, data_host_error, usb_host_attached;
     /* UCSI 1.2/2.0 metadata & recovery tracking */
     uint8_t num_connectors, init_conn_idx, active_conn, pending_conn_change;
     uint16_t features;
@@ -160,6 +160,31 @@ static inline uint32_t ucsi_command(struct QcomUcsi *u, int state, uint8_t *out,
     u->state = state; u->polls = 0; u->polling = 0; u->cmd_had_error = 0; u->cmd_need_err_status = 0; u->busy_polls = 0;
     return ucsi_write_request(u, out, control);
 }
+/* UniXNU/QcomDwc3 a24abde6, data role only. */
+enum {kUcsiPwrOpModePd = 3};
+static const uint64_t kUcsiDataHost = 0x09ull | (1ull << 16) | (1ull << 23) | (1ull << 25);
+static inline void ucsi_set_usb_host_attached(struct QcomUcsi *u, int attached) {
+    u->usb_host_attached = attached ? 1 : 0;
+}
+/* MiPPS authentication uses the host data role. SET_UOR leaves the power role
+ * and the firmware's PD/PPS contract unchanged. Refuse DR_Swap while an
+ * external USB host is actively attached to the DWC3 device controller. */
+static inline uint32_t ucsi_request_data_host(struct QcomUcsi *u, uint8_t *out) {
+    if (u->state != kUcsiReady || !u->status_valid || !u->connected || u->power_dir || u->data_host_requested || u->data_host_error ||
+        u->power_op_mode != kUcsiPwrOpModePd || u->partner != kUcsiPartnerDfp ||
+        u->usb_host_attached) return 0;
+    u->data_host_requested = 1;
+    return ucsi_command(u, kUcsiSetDataHost, out, kUcsiDataHost);
+}
+static inline int ucsi_data_host(const struct QcomUcsi *u) {
+    if (u->state == kUcsiFailed || u->data_host_error) return -95;
+    if (!u->status_valid || u->state != kUcsiReady) return 0;
+    if (!u->connected) return -107;
+    if (u->partner == kUcsiPartnerUfp) return 1;
+    if (u->usb_host_attached) return -16;
+    return 0;
+}
+
 static inline uint32_t ucsi_ack_after_cmd(struct QcomUcsi *u, int ack_state, uint32_t cci, uint8_t *out) {
     const int had_err = (cci & (kUcsiCciError | kUcsiCciNotSupported)) != 0u;
     const int need_err_st = (cci & kUcsiCciError) != 0u && !(cci & kUcsiCciNotSupported);
@@ -186,6 +211,7 @@ static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t cci, cons
     const int connect_change = (int)((status >> 14) & 1u);
     if (!u->status_valid || connected != u->connected || (connect_change && !u->connect_change_latched)) {
         u->connection_generation++;
+        u->data_host_requested = u->data_host_error = 0;
     }
     if (connect_change) u->connect_change_latched = 1;
     u->status = status;
@@ -218,6 +244,8 @@ static inline uint32_t ucsi_after_cancel_or_err(struct QcomUcsi *u, int state, u
         }
         u->ntfy_mask = ucsi_supported_ntfy(u->version, u->features);
         return ucsi_command(u, kUcsiEnabling, out, 0x05ull | u->ntfy_mask);
+    case kUcsiSetDataHost:
+        u->data_host_error = 1; u->state = kUcsiReady; u->polling = 0; return 0;
     case kUcsiAskStatus:
     case kUcsiGetCamSup:
         if (u->change_read || u->pending_conn_change) {
@@ -492,6 +520,20 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             if (u->active_conn == 1u) ucsi_apply_conn_status(u, cci, mi);
             u->post_change_pending = ((st & 0xffffu) != 0u) ? 1u : 0u;
             return ucsi_ack_after_cmd(u, kUcsiAckPostStatus, cci, out);
+        }
+        break;
+    case kUcsiSetDataHost:
+        if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
+            if (cci & (kUcsiCciError | kUcsiCciNotSupported)) {u->errors++; u->data_host_error = 1;}
+            return ucsi_ack_after_cmd(u, kUcsiAckDataHost, cci, out);
+        }
+        break;
+    case kUcsiAckDataHost:
+        if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiSetDataHost, out);
+            if (u->data_host_error) {u->state = kUcsiReady; u->polling = 0; return 0;}
+            u->active_conn = 1;
+            return ucsi_command(u, kUcsiAskStatus, out, kUcsiStatus);
         }
         break;
     case kUcsiAckPostStatus:

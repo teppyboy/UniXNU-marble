@@ -115,14 +115,16 @@ def fastboot_var(serial, key, timeout=4):
     raise RuntimeError(f'Fastboot 缺少 {key} 响应')
 
 
-def bootloader():
+def bootloader(from_apple=False):
     """Match the installed board. RootUsb checks the RootStage2 protocol."""
     from adt import read_adt
     from target import INPUTS
     tree, _ = read_adt((INPUTS / 'identity.adt').read_bytes())
     chosen = next(n[0] for n in tree[1] if n[0].get('name') == b'chosen\0')
     serial = format(int.from_bytes(chosen['unique-chip-id'], 'little'), 'x')
-    if serial not in fastboot_devices():
+    if from_apple:
+        subprocess.run([PYTHON, SCRIPTS / 'apple_restart.py'], check=True)
+    elif serial not in fastboot_devices():
         subprocess.run([PYTHON, SCRIPTS / 'root_control.py', 'reboot-bootloader'], check=True)
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
@@ -142,8 +144,10 @@ def main():
     build_parser.add_argument('--bluetooth', action='store_true', help='启用实验性蓝牙开发配置')
     runtime_parser = sub.add_parser('runtime', help='从板级源码生成首套运行资源')
     runtime_parser.add_argument('--bluetooth', action='store_true', help='启用实验性蓝牙开发配置')
-    sub.add_parser('bootloader', help='从 RootStage 进入引导加载器 Fastboot')
-    sub.add_parser('boot', help='通过 Fastboot 临时启动开发版')
+    loader = sub.add_parser('bootloader', help='从 RootStage 进入引导加载器 Fastboot')
+    boot = sub.add_parser('boot', help='通过 Fastboot 临时启动开发版')
+    for command in (loader, boot):
+        command.add_argument('--from-apple', action='store_true', help='通过配对的 Apple USB 重启并等待 RootStage 固件返回')
     d = sub.add_parser('debug', help='查看连接、检查进程、接收和归档 Apple 系统日志')
     d.add_argument('task', nargs='?', choices=('status', 'probe', 'follow', 'archive'), default='status')
     d.add_argument('--via', choices=('auto', 'usb', 'wifi'), default='auto')
@@ -178,7 +182,7 @@ def main():
             return build_first_runtime(bluetooth=args.bluetooth)
         if not (OUTPUT / IMAGE).is_file():
             raise SystemExit('请运行 ./marble build')
-        serial = bootloader()
+        serial = bootloader(args.from_apple)
         if args.action == 'boot':
             subprocess.run(['fastboot', '-s', serial, 'boot', OUTPUT / IMAGE], check=True)
         else:
