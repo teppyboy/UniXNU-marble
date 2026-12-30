@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Experimental 24B119 source replay only. Run optional tests inside the temporary XNU tree."""
+import argparse
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BOARD = Path(__file__).resolve().parents[1]
+U = '58fd80fd6f5561f0a1e7397f4828f250f798989c'
+X = 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f'
+
+
+def entries(series):
+    return [s.strip() for s in series.splitlines() if s.strip() and not s.lstrip().startswith('#')]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, usage='%(prog)s UNIXNU APPLE [-- COMMAND ...]')
+    parser.add_argument('unixnu')
+    parser.add_argument('apple')
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    for repo, pin in [(args.unixnu, U), (args.apple, X)]:
+        head = subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
+        if head != pin:
+            sys.exit(f'{repo}: expected {pin}, got {head}')
+
+    def upstream(path):
+        return subprocess.check_output(['git', '-C', args.unixnu, 'show', f'{U}:{path}'])
+
+    arch = entries(upstream('profiles/arch/arm64e/patches/xnu/series').decode())
+    soc = entries((BOARD / 'socs/sm7475/patches/xnu/series').read_text())
+    os_series = entries((BOARD / 'profiles/os/kernel/patches/xnu/series').read_text())
+    if len(arch) != 100 or soc or len(os_series) != 4 or not all(p.startswith('arch:') for p in os_series):
+        sys.exit('Expected 100 architecture, 0 SoC and 4 upstream OS patches')
+    patches = ['patches/xnu-12377/' + Path(p).name for p in arch + os_series]
+    patches.insert(100, 'shared/source/patches/xnu/sheng-platform-power.patch')
+    patches.extend(['patches/xnu-12377/marble-startup.patch',
+                    'patches/xnu-11417/fractional-mhz-microtime.patch'])
+    with tempfile.TemporaryDirectory() as work:
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(['git', '-C', args.apple, 'archive', X], stdout=archive, check=True)
+            archive.seek(0)
+            subprocess.run(['tar', 'xf', '-'], cwd=work, stdin=archive, check=True)
+        subprocess.run(['git', 'init', '-q'], cwd=work, check=True)
+        for i, patch in enumerate(patches, 1):
+            print(i, patch, flush=True)
+            try:
+                data = (BOARD / patch).read_bytes() if i in (101, 106, 107) else upstream(patch)
+            except OSError as exc:
+                sys.exit(f'First failure: #{i} {exc}')
+            if subprocess.run(['git', 'apply', '-'], cwd=work, input=data, check=False).returncode:
+                sys.exit(f'First failure: #{i} {patch}')
+        if args.command:
+            return subprocess.run(args.command, cwd=work, check=False).returncode
+
+
+if __name__ == '__main__':
+    sys.exit(main())
