@@ -1,11 +1,13 @@
 """Offline checks for the published marble source inputs."""
 import hashlib
 import json
-from pathlib import Path
+import tempfile
 import tomllib
 import unittest
+from pathlib import Path
 
 from export_component_patches import staged_files
+from marble_sources import stage_drivers
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -15,6 +17,18 @@ def read(name):
 
 
 class SourceTests(unittest.TestCase):
+    def test_board_prepares_iris_before_compilation(self):
+        import sys
+        from unittest.mock import patch
+
+        from marble_board_sources import prepare_board_sources
+
+        with tempfile.TemporaryDirectory() as tmp, patch('subprocess.run') as run:
+            prepare_board_sources(Path(tmp))
+            run.assert_called_once_with(
+                [sys.executable, ROOT / 'shared/sources/QcomIris/tools/fetch-sources.py'],
+                check=True)
+
     def test_components(self):
         sources = read('source_origins.json')['sources']
         manifest = read('patches/components/manifest.json')
@@ -37,6 +51,15 @@ class SourceTests(unittest.TestCase):
             else:
                 self.assertFalse(path.exists())
         self.assertEqual(set(manifest), expected)
+
+    def test_geni_spi_staged_at_catalog_path(self):
+        catalog = tomllib.loads((ROOT / 'shared/source/components.toml').read_text())
+        spi = next(c for c in catalog['component'] if c['id'] == 'QcomGeniSpi')
+        with tempfile.TemporaryDirectory() as temp:
+            stage_drivers(Path(temp))
+            for name in spi['source_files'] + ['GeniSpi.h', 'SmmuBypass.h']:
+                self.assertEqual((Path(temp) / spi['path'] / name).read_bytes(),
+                                 (ROOT / 'shared/sources/QcomGeniSpi' / name).read_bytes())
 
     def test_series(self):
         series = ROOT / 'patches/xnu/series'

@@ -1,4 +1,6 @@
 """Generate the common board sources for the UFS-backed boot path."""
+import subprocess
+import sys
 from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[1]
@@ -10,6 +12,8 @@ def _write_if_changed(path, text):
 
 
 def prepare_board_sources(out):
+    iris = DEVICE / 'shared/sources/QcomIris/tools/fetch-sources.py'
+    subprocess.run([sys.executable, iris], check=True)
     adsp = out / 'MarbleAdsp.cpp'
     original = (DEVICE / 'package/MarbleAdsp.cpp').read_text()
     declaration = 'extern const uint8_t marble_adsp_firmware[];'
