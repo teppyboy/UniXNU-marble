@@ -16,8 +16,10 @@ with tempfile.TemporaryDirectory() as tmp:
 int main(void) {
     struct isp isp;
     isp_init(&isp);
-    struct hakios_camera_frame f = {.magic=HAKIOS_CAMERA_MAGIC, .header_bytes=sizeof(f),
+    struct hakios_camera_frame f = {.header_bytes=sizeof(f),
         .width=16, .height=12, .format=1, .stride=24, .black=64};
+    _Static_assert(sizeof(HAKIOS_CAMERA_MAGIC)-1 == sizeof(f.magic), "camera magic length");
+    memcpy(f.magic, HAKIOS_CAMERA_MAGIC, sizeof(f.magic));
     uint8_t raw[288], out[8*6*4];
     memset(raw, 128, sizeof(raw));
     for (unsigned b=0; b<4; ++b) {
