@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The capture thread alone owns DMA and request state. GLINK callbacks only
 // post messages. Terminal errors keep the DMA arena wired until RAM reset.
+extern "C" void marble_motion_notify(void) __attribute__((weak_import));
 namespace SensorSession {
 using namespace MarbleSensorRpc;
 #include "MarbleSensorDma.inc"
@@ -13,8 +14,12 @@ static const MarbleAdspClient callbacks = {
         if (!up && __atomic_load_n(&online,__ATOMIC_ACQUIRE)) __atomic_store_n(&disconnected,1u,__ATOMIC_RELEASE);
         native_slpi_stats[2]=up?2:1;
         __atomic_store_n(&online,unsigned(up!=0),__ATOMIC_RELEASE);
+        if (marble_motion_notify) marble_motion_notify();
     },
-    [](void *,const uint8_t *data,uint32_t len) {xigua_fastrpc_push(inbox,data,len);}
+    [](void *,const uint8_t *data,uint32_t len) {
+        xigua_fastrpc_push(inbox,data,len);
+        if (marble_motion_notify) marble_motion_notify();
+    }
 };
 struct Slot { Layout layout; Step pending; };
 struct State {
@@ -23,7 +28,8 @@ struct State {
     MarbleSensorListener::Service service;
     bool registered;
     Step phase;
-    unsigned seq,wait,trial,retryMask,capWritten,capNonzero,capCode;
+    uint64_t deadline;
+    unsigned seq,trial,retryMask,capWritten,capNonzero,capCode;
     bool legacy,failed;
     uint32_t result,handle;
     void fail(uint32_t rc) {failed=true; result=rc;}
@@ -47,7 +53,9 @@ struct State {
     }
     void send(Step op) {
         if (failed) return;
-        phase=op; wait=0;
+        phase=op;
+        // Incoming messages can wake the worker before its next timeout.
+        clock_interval_to_deadline(service.calls ? 500 : 3125, kMillisecondScale, &deadline);
         unsigned i=op==Init || op==Next;
         auto &slot=slots[i];
         uint8_t msg[40]={};
@@ -128,12 +136,12 @@ struct State {
         }
         VoiceRpcMessage m={};
         while (!failed && phase!=Request && xigua_fastrpc_pop(inbox,m)) receive(m);
-        if (!failed && phase!=Listening && phase!=Request && ++wait>125) fail(-ETIMEDOUT);
+        if (!failed && phase!=Listening && phase!=Request && mach_absolute_time()>=deadline) fail(-ETIMEDOUT);
     }
 };
 static State *state;
 }
-extern "C" void marble_slpi_rpc_step(unsigned int *status) {
+extern "C" void marble_slpi_rpc_step(unsigned int *status, bool *listening) {
     using namespace SensorSession;
     const uint32_t pd=marble_slpi_pd_status();
     if (native_slpi_stats[0]==13) native_slpi_stats[15]=int32_t(pd);
@@ -145,6 +153,7 @@ extern "C" void marble_slpi_rpc_step(unsigned int *status) {
     }
     if (((pd&255)!=4 || native_slpi_stats[0]<0) && !state->failed) state->fail(-EIO);
     state->tick();
+    *listening = state->phase == Listening;
     if (native_slpi_stats[0]==13 && (pd&255)==4 && state->capCode)
         native_slpi_stats[15]=int32_t(0x54000000u | (state->capNonzero<<16) | (state->capWritten<<8) | 4);
     status[0]=0x40u|unsigned(state->phase)|(unsigned(dmaStats[0])<<8)|(unsigned(srSession)<<12)|

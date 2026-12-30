@@ -4,7 +4,7 @@
 #include "MarbleSensorHid.h"
 #include "MarbleMotionPolicy.h"
 extern "C" {
-extern volatile uint32_t marble_backlight_stats[8];
+extern volatile uint32_t marble_backlight_stats[8], marble_pickup_stats[8];
 extern volatile int32_t native_xigua_handset[36];
 volatile uint32_t marble_motion_stats[24];
 void marble_motion_publish(const uint32_t *,bool);
@@ -59,7 +59,17 @@ static void motionUpdate(const uint32_t *s) {
             }
         }
     } else {near=false;haveProx=false;light=-1;policy=MarbleMotion::Policy{};}
-    const bool blank=prox.update(now,receiver && haveProx && now-lastTime<750,near);
+    static uint32_t lastLift, offSince;
+    const uint32_t lift=__atomic_load_n(&marble_pickup_stats[4],__ATOMIC_ACQUIRE);
+    const bool hub=__atomic_load_n(&marble_pickup_stats[2],__ATOMIC_ACQUIRE)!=0;
+    if (on) offSince=0;
+    else if (!offSince) offSince=now;
+    if (lift!=lastLift && !on && s && !near && !receiver && now-offSince>=900 &&
+        (!m[5] || now-m[5]>=5000)) {
+        ++m[4];m[5]=now;
+    }
+    lastLift=lift;
+    const bool blank=prox.update(now,receiver && haveProx && s && (hub || now-lastTime<750),near);
 #if MARBLE_ALS_BRIDGE
     // Piggyback on the existing worker. Do not wake it for the auxiliary
     // stream or use a raw signal to drive a standard HID light sensor.
@@ -93,7 +103,7 @@ static void motionUpdate(const uint32_t *s) {
 #include <kern/thread.h>
 extern "C" int marble_ssc_diagnostics(uint32_t *);
 extern "C" int marble_ssc_capture_active(void);
-extern "C" void marble_slpi_rpc_step(unsigned *);
+extern "C" void marble_slpi_rpc_step(unsigned *, bool *);
 extern "C" void marble_slpi_rpc_detail(unsigned *);
 extern "C" volatile int32_t native_slpi_stats[16];
 namespace {
@@ -281,7 +291,8 @@ static void marbleSensorWorker(void *arg,wait_result_t) {
     h->put(0,2);
     for (;;) {
         unsigned rpc[2]={};
-        marble_slpi_rpc_step(rpc);
+        bool listening=false;
+        marble_slpi_rpc_step(rpc, &listening);
         h->put(2,rpc[0]);h->put(3,rpc[1]);
         if (rpc[0]>>31 || native_slpi_stats[0]<0) {h->put(0,0xffff0001);break;}
         const bool scan=!(iteration++%25);
@@ -312,10 +323,15 @@ static void marbleSensorWorker(void *arg,wait_result_t) {
                 h->put(31,attempted);
             }
         }
-        if (created==15) {
+        // An optional HID may never report. Once the RPC listener is armed,
+        // use its inbox and SSC notifications even with a partial HID set.
+        if (listening || created==15) {
             const bool screenOn=__atomic_load_n(&marble_backlight_stats[7],__ATOMIC_ACQUIRE)!=0;
-            motionWait(screenOn?200:1000);
-        } else IOSleep((rpc[0]&32)?4:25);
+            // The hub can be silent for minutes. Keep receiver proximity
+            // debounce responsive even without periodic acceleration batches.
+            const bool receiver=native_xigua_handset[2]==6 && native_xigua_handset[19]==1;
+            motionWait(receiver ? 100 : screenOn ? 200 : 1000);
+        } else motionWait(25);
     }
     motionUpdate(nullptr);
     parent->release();

@@ -123,6 +123,10 @@ extern void marble_qrtr_start(void);
 extern int marble_ssc_snapshot(uint32_t *);
 extern int marble_ssc_diagnostics(uint32_t *);
 extern void marble_ssc_enable_capture(void);
+extern void marble_ssc_display_power(int on);
+static unsigned wake_count;
+void marble_motion_notify(void) {}
+void marble_adsp_wake_ssc(void) { ++wake_count; }
 extern void marble_ssc_probe(uint32_t *,uint32_t *,uint32_t *);
 extern void marble_qrtr_slpi_start(void);
 static void *link_ctx;
@@ -130,7 +134,7 @@ static unsigned continuous, onchange, resumes, registered, ack;
 extern uint32_t marble_slpi_pd_status(void);
 static MarbleAdspClient audio;
 static MarbleAdspClient channel;
-static unsigned sent, announcements, queries;
+static unsigned sent, announcements, queries, pickup_queries;
 static char dummy;
 MarbleAdspChannel *marble_adsp_channel(const char *name,uint32_t size,uint32_t count,int active,
                                         const MarbleAdspClient *cb,void *ctx) {
@@ -227,39 +231,38 @@ int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
             } else return 0;
         }
         if (id == 513) {
-            static const uint8_t rate[] = {0x22, 7, 0x12, 5, 13, 0, 0, 0x20, 0x41};
-            const uint8_t *expected = rate;
+            // 10 Hz motion, batch and flush periods both 100000 us.
+            static const uint8_t motion[] = {0x22,17,0x0a,8,8,0xa0,0x8d,6,16,0xa0,0x8d,6,
+                                             0x12,5,13,0,0,0x20,0x41};
+            const uint8_t *expected = motion;
+            size_t length = sizeof motion;
 #if MARBLE_ALS_BRIDGE
-            static const uint8_t slow[] = {0x22, 7, 0x12, 5, 13, 0, 0, 0xa0, 0x40};
-            if (!gyro_test && (continuous == 2 || continuous == 3)) expected = slow;
-#endif
-            if (expected == rate) {
-                // The display-on motion streams batch and flush every 100000 us.
-                static const uint8_t batch[] = {0x22,17,10,8,8,0xa0,0x8d,6,16,0xa0,0x8d,6};
-                assert(size == 52 && !memcmp(pb+33, batch, sizeof batch));
-                assert(!memcmp(pb+45, rate+2, sizeof rate-2));
-            } else {
-                assert(size == 42 && !memcmp(pb+33, expected, sizeof rate));
+            static const uint8_t light[] = {0x22,7,0x12,5,13,0,0,0xa0,0x40};
+            if (!gyro_test && (continuous == 2 || continuous == 3)) {
+                expected = light;
+                length = sizeof light;
             }
+#endif
+            assert(pb[32] == 1 && size == 33 + length && !memcmp(pb+33, expected, length));
             ++continuous;
         } else if (id == 514) {
             assert(size == 35 && pb[33] == 0x22 && !pb[34]); ++onchange;
         } else assert(id == 512 || id == 1);
-        ++queries;
+        if (id == 512 && size >= 45 && pb[38] == 6 && !memcmp(pb+39, "pickup", 6))
+            ++pickup_queries;
+        else
+            ++queries;
     }
     ++sent;
     return 0;
 }
 #define RX(name) channel.receive(link_ctx, name, sizeof name)
-static unsigned wakes;
-void marble_adsp_wake_ssc(void) { ++wakes; }
-extern void marble_ssc_display_power(int);
 int main(void) {
     marble_ssc_display_power(0);
     marble_ssc_display_power(0);
-    assert(wakes == 1);
+    assert(wake_count == 1);
     marble_ssc_display_power(1);
-    assert(wakes == 2);
+    assert(wake_count == 2);
 '''
 for name, data in frames.items():
     if name.startswith('aux_') and os.getenv('MARBLE_ALS_BRIDGE') != '1':
@@ -280,7 +283,7 @@ source += r'''
     RX(lookup); RX(lookup); RX(bad_attr); assert(marble_ssc_diagnostics(s) && !s[29]); RX(attr);
     assert(marble_ssc_diagnostics(s) && s[110] == 12500 && s[114] == 1);
     assert(marble_ssc_snapshot(s) && s[27] == 3 && s[28] == 1 && s[29] == 1);
-    assert(queries == 6 && s[32] == 1 && s[33] == 0x12345678 && s[34] == 2 && s[35] == 1);
+    assert(pickup_queries == 1 && queries == 6 && s[32] == 1 && s[33] == 0x12345678 && s[34] == 2 && s[35] == 1);
     assert(s[24] == 1 && s[23] == 1 && s[19] == 4);
     RX(gyro_found); RX(ambient_light_found); RX(proximity_found);
 #if MARBLE_ALS_BRIDGE
@@ -333,7 +336,7 @@ source += r'''
     marble_ssc_probe(&reply,&found,&round);
     assert(!reply && !found && !round && queries == extra + 18);
     channel.state(link_ctx,1); RX(hello); RX(available); RX(lookup);
-    assert(queries == extra + 24);
+    assert(pickup_queries == 3 && queries == extra + 24);
     marble_ssc_probe(&reply,&found,&round);
     assert(!reply && !found && round == 1 && queries == extra + 30);
     RX(registry_probe); RX(resampler_probe); RX(timer_probe);
@@ -428,10 +431,10 @@ source += r'''
         channel.state(link_ctx,1); RX(hello); RX(available); RX(lookup);
         assert(accel_attrs == 1 && accel_attempts == 1 && !accel_fast && !accel_slow);
         if (scenario == 1) marble_ssc_display_power(0);
-        unsigned before = wakes;
+        unsigned before = wake_count;
         for (now_ms = 1000; now_ms <= 4000; now_ms += 1000) {
             marble_ssc_sync_display();
-            assert(wakes == before && accel_attrs == 1);
+            assert(wake_count == before && accel_attrs == 1);
             violations += accel_attempts != (scenario == 2 ? 1 + now_ms / 1000 : 2)
                        || accel_fast != (scenario == 0) || accel_slow != (scenario == 1);
         }
@@ -453,7 +456,7 @@ with tempfile.TemporaryDirectory(prefix='ssc-link-') as tmp:
     src.write_text(source)
     exe = src.with_suffix('')
     flags = ['-DMARBLE_ALS_BRIDGE=1'] if os.getenv('MARBLE_ALS_BRIDGE') == '1' else []
-    subprocess.run(['xcrun', 'clang', *flags, '-std=c11', '-Wall', '-Wextra', '-Werror',
+    subprocess.run(['xcrun', 'clang', *flags, '-std=c11', '-include', 'stdbool.h', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', PKG, src,
                     PKG/'MarbleSsc.c', PKG/'MarbleQrtr.c', PKG/'QcomQrtr.c', '-o', exe], check=True)
     subprocess.run([exe], check=True)

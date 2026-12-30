@@ -25,7 +25,7 @@ static void put_bytes(Writer *w, const void *p, size_t n) {
 }
 
 static int encode_client_batch(uint16_t txn, MarbleSscSuid suid, uint32_t msg_id,
-                               uint32_t batch_us, const uint8_t *inner, size_t inner_len,
+                               uint32_t batch_us, int wakeup, const uint8_t *inner, size_t inner_len,
                                uint8_t *out, size_t cap) {
     uint8_t suid_buf[24], batch_buf[24], body[160], pb[256];
     Writer sw = { suid_buf, suid_buf + sizeof suid_buf, 0 };
@@ -44,9 +44,11 @@ static int encode_client_batch(uint16_t txn, MarbleSscSuid suid, uint32_t msg_id
     if (inner_len) { put_tag(&bw, 2, WT_BYTES); put_bytes(&bw, inner, inner_len); }
     put_tag(&pw, 1, WT_BYTES); put_bytes(&pw, suid_buf, (size_t)(sw.p - suid_buf));
     put_tag(&pw, 2, WT_FIXED32); put_fixed32(&pw, msg_id);
-    /* APSS + wakeup delivery, sns_suspend_config {1, 0}. */
-    static const uint8_t suspend_cfg[] = { 0x08, 0x01, 0x10, 0x00 };
-    put_tag(&pw, 3, WT_BYTES); put_bytes(&pw, suspend_cfg, sizeof suspend_cfg);
+    /* APSS delivery: 0 = wakeup (on-change/prox), 1 = no-wakeup (continuous/batched). */
+    static const uint8_t suspend_wakeup[] = { 0x08, 0x01, 0x10, 0x00 };
+    static const uint8_t suspend_nowakeup[] = { 0x08, 0x01, 0x10, 0x01 };
+    const uint8_t *suspend_cfg = wakeup ? suspend_wakeup : suspend_nowakeup;
+    put_tag(&pw, 3, WT_BYTES); put_bytes(&pw, suspend_cfg, 4);
     put_tag(&pw, 4, WT_BYTES); put_bytes(&pw, body, (size_t)(bw.p - body));
     if (sw.bad || bw.bad || pw.bad) return -1;
     const size_t pb_len = (size_t)(pw.p - pb);
@@ -62,7 +64,7 @@ static int encode_client_batch(uint16_t txn, MarbleSscSuid suid, uint32_t msg_id
 
 static int encode_client(uint16_t txn, MarbleSscSuid suid, uint32_t msg_id,
                          const uint8_t *inner, size_t inner_len, uint8_t *out, size_t cap) {
-    return encode_client_batch(txn, suid, msg_id, 0, inner, inner_len, out, cap);
+    return encode_client_batch(txn, suid, msg_id, 0, 1, inner, inner_len, out, cap);
 }
 
 int marble_ssc_encode_lookup_mode(const char *data_type, int only_default, uint16_t txn, uint8_t *out, size_t cap) {
@@ -88,8 +90,9 @@ int marble_ssc_encode_attr_request(MarbleSscSuid suid, uint16_t txn, uint8_t *ou
 int marble_ssc_encode_light_stream(MarbleSscSuid suid, uint16_t txn, uint8_t *out, size_t cap) {
     if (!suid.low && !suid.high) return -1;
     // TCS3701 advertises 5 Hz as the lowest continuous rate on marble.
+    // Delivery is non-wakeup: ALS is only consumed while the display is on.
     static const uint8_t rate[] = {0x0d, 0, 0, 0xa0, 0x40};
-    return encode_client(txn, suid, MARBLE_SSC_MSG_ENABLE_CONT, rate, sizeof rate, out, cap);
+    return encode_client_batch(txn, suid, MARBLE_SSC_MSG_ENABLE_CONT, 0, 0, rate, sizeof rate, out, cap);
 }
 
 int marble_ssc_encode_enable(MarbleSscSuid suid, int on_change, uint16_t txn, uint8_t *out, size_t cap) {
@@ -97,13 +100,13 @@ int marble_ssc_encode_enable(MarbleSscSuid suid, int on_change, uint16_t txn, ui
     if (on_change) return encode_client(txn, suid, MARBLE_SSC_MSG_ENABLE_CHANGE, NULL, 0, out, cap);
     // sns_std_sensor_config.sample_rate, fixed32 10 Hz. No kernel FP instructions.
     static const uint8_t rate[] = {0x0d, 0, 0, 0x20, 0x41};
-    return encode_client(txn, suid, MARBLE_SSC_MSG_ENABLE_CONT, rate, sizeof rate, out, cap);
+    return encode_client_batch(txn, suid, MARBLE_SSC_MSG_ENABLE_CONT, 0, 0, rate, sizeof rate, out, cap);
 }
 
 int marble_ssc_encode_enable_batched(MarbleSscSuid suid, uint32_t batch_us, uint16_t txn, uint8_t *out, size_t cap) {
     if (!suid.low && !suid.high) return -1;
     static const uint8_t rate[] = {0x0d, 0, 0, 0x20, 0x41};
-    return encode_client_batch(txn, suid, MARBLE_SSC_MSG_ENABLE_CONT, batch_us, rate, sizeof rate, out, cap);
+    return encode_client_batch(txn, suid, MARBLE_SSC_MSG_ENABLE_CONT, batch_us, 0, rate, sizeof rate, out, cap);
 }
 
 int marble_ssc_encode_disable(MarbleSscSuid suid, uint16_t txn, uint8_t *out, size_t cap) {

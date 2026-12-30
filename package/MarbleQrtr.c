@@ -95,6 +95,28 @@ static struct SensorQuery gSensors[kSensorCount] = {
     {.name="accel"}, {.name="gyro"}, {.name="ambient_light"}, {.name="proximity"},
 };
 static uint16_t gSscTxn;
+// QcomQshSensors e8166f67 uses the SLPI pickup on-change sensor while
+// asleep. Keep the existing four HID slots and the snapshot ABI unchanged.
+static struct SensorQuery pickup = {.name="pickup"};
+static uint16_t pickupTxn;
+static uint64_t pickupTicks;
+static int pickupPending, pickupReady, pickupFailed, accelPaused;
+volatile uint32_t marble_pickup_stats[8]; // found, enabled, paused, events, lifts, errors, changes, display
+extern void marble_motion_notify(void) __attribute__((weak_import));
+static void pickupChanged(void) {
+    marble_pickup_stats[0] = !!(pickup.suid.low || pickup.suid.high);
+    marble_pickup_stats[1] = pickupReady;
+    __atomic_store_n(&marble_pickup_stats[2], accelPaused, __ATOMIC_RELEASE);
+    marble_pickup_stats[6]++;
+    marble_pickup_stats[7] = __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE);
+    if (marble_motion_notify) marble_motion_notify();
+}
+static void pickupError(void) {
+    pickupPending = pickupReady = 0;
+    pickupFailed = 1;
+    marble_pickup_stats[5]++;
+    pickupChanged();
+}
 // Software sensors provide a positive control while board sensors await registry data.
 static const char *const gControls[] = {"registry", "resampler", "timer"};
 static unsigned gControlReply, gControlFound, gProbeRound;
@@ -314,6 +336,10 @@ static void light_query(void)
 
 static void clear_queries(void)
 {
+    pickup = (struct SensorQuery){.name="pickup"};
+    pickupTicks = 0;
+    pickupPending = pickupReady = pickupFailed = accelPaused = 0;
+    pickupChanged();
     for (unsigned i = 0; i < kSensorCount; ++i) {
         reset_sensor(i);
         gSensors[i].asked = 0;
@@ -375,35 +401,59 @@ static void ssc_send_queries(void)
                 : marble_ssc_encode_enable(sensor->suid, i >= 2, ++gSscTxn, packet, sizeof packet);
             if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; break; }
             sensor->requested = 1;
-            sensor->displayOn = on;
+            // The on-change light stream always starts enabled.
+            sensor->displayOn = i == 2 ? 1 : on;
         }
     }
 #if MARBLE_ALS_PROBE || MARBLE_ALS_BRIDGE
     light_query();
 #endif
+    if (gCapture && !pickup.asked && gSensors[0].requested) {
+        uint8_t packet[256];
+        int n = marble_ssc_encode_suid_lookup(pickup.name, ++gSscTxn, packet, sizeof packet);
+        if (n > 0 && !ssc_send(packet, (size_t)n)) pickup.asked = 1;
+    }
 }
 
-// Called only on the SLPI GLINK owner thread. When the screen turns off,
-// disable Gyroscope and 5 Hz CRGB light on SLPI and batch Accel at 250 ms so
-// raise-to-wake stays responsive without waking the AP 100+ times/sec.
+// Only the GLINK owner changes subscriptions. Leave acceleration running
+// until the hub accepts pickup. A missing sensor, lost reply or rejected
+// subscription keeps the 250 ms software gesture path available.
 void marble_ssc_sync_display(void)
 {
     if (!gCapture || !peer_port) return;
     const int want = __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE);
+    uint8_t packet[256];
+    if (!want && !pickupFailed && !pickup.requested && (pickup.suid.low || pickup.suid.high)) {
+        int n = marble_ssc_encode_enable(pickup.suid, 1, ++gSscTxn, packet, sizeof packet);
+        if (n > 0 && !ssc_send(packet, (size_t)n)) {
+            pickupTxn = gSscTxn;
+            pickupPending = pickup.requested = 1;
+        }
+    }
     // A refused send must not undo another stream's accepted transition.
-    for (unsigned i = 0; i < 2; ++i) {
+    const int pause = !want && pickupReady;
+    for (unsigned i = 0; i < 3; ++i) {
         struct SensorQuery *q = &gSensors[i];
         if (q->requested) {
-            if (q->displayOn == want) continue;
-        } else if (!q->attr || (i == 1 && !want)) continue;
-        uint8_t packet[256];
-        int n = i == 1 && !want
+            if (q->displayOn == want && (i || pause == accelPaused)) continue;
+        } else if (!q->attr || (i && !want)) continue;
+        int n = (i ? !want : pause)
             ? marble_ssc_encode_disable(q->suid, ++gSscTxn, packet, sizeof packet)
+            : i == 2 ? marble_ssc_encode_enable(q->suid, 1, ++gSscTxn, packet, sizeof packet)
             : marble_ssc_encode_enable_batched(q->suid, want ? 100000u : 250000u,
                                                 ++gSscTxn, packet, sizeof packet);
         if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; continue; }
         q->requested = 1;
         q->displayOn = want;
+        if (!i && pause != accelPaused) { accelPaused = pause; pickupChanged(); }
+    }
+    // Keep the hub's pickup until acceleration is running again.
+    if (want && pickup.requested && !accelPaused) {
+        int n = marble_ssc_encode_disable(pickup.suid, ++gSscTxn, packet, sizeof packet);
+        if (n > 0 && !ssc_send(packet, (size_t)n)) {
+            pickup.requested = pickupPending = pickupReady = 0;
+            pickupChanged();
+        } else native_ssc_stats[5]++;
     }
 #if MARBLE_ALS_PROBE || MARBLE_ALS_BRIDGE
     for (unsigned i = 0; i < kAuxLights; ++i) sync_light(&gLightAux[i], i, want);
@@ -432,6 +482,23 @@ static void ssc_event(void *ctx, MarbleSscSuid source, uint32_t id, uint64_t tic
                       const uint8_t *data, size_t length)
 {
     (void)ctx;
+    if (pickup.requested && same_suid(source, pickup.suid)) {
+        if (id == 130) pickupError();
+        if (id == 1024 && ticks > pickupTicks && !__atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE)) {
+            MarbleSscStdEvent ev;
+            if (marble_ssc_decode_std_event(data, length, &ev) || !ev.count || !ev.valid[0]) {
+                pickupError();
+                return;
+            }
+            pickupTicks = ticks;
+            marble_pickup_stats[3]++;
+            if (ev.value_milli[0] == 1000) {
+                __atomic_add_fetch(&marble_pickup_stats[4], 1, __ATOMIC_RELEASE);
+                if (marble_motion_notify) marble_motion_notify();
+            }
+        }
+        return;
+    }
     const MarbleSscSuid lookup = {MARBLE_SSC_SUID_LOOKUP_LOW, MARBLE_SSC_SUID_LOOKUP_HIGH};
 #if MARBLE_ALS_PROBE || MARBLE_ALS_BRIDGE
     for (unsigned i=0; i<kAuxLights; ++i) {
@@ -479,6 +546,16 @@ static void ssc_event(void *ctx, MarbleSscSuid source, uint32_t id, uint64_t tic
             return;
         }
 #endif
+        if (!strcmp(event.data_type, pickup.name)) {
+            MarbleSscSuid next = event.count ? event.suids[0] : (MarbleSscSuid){0,0};
+            if (!same_suid(next, pickup.suid)) {
+                pickup.suid = next;
+                pickupTicks = 0;
+                pickup.requested = pickupReady = pickupPending = pickupFailed = 0;
+                pickupChanged();
+            }
+            return;
+        }
         native_ssc_stats[3]++;
         for (unsigned i = 0; i < 3; ++i) {
             if (strcmp(event.data_type,gControls[i])) continue;
@@ -568,6 +645,11 @@ static void ssc_receive(void *context, QcomQrtr *q, uint32_t port, uint32_t node
         uint16_t n = 0;
         const uint8_t *v = marble_ssc_qmi_tlv(&msg, 2, &n);
         if (!v || n != 4) { native_ssc_stats[4]++; return; }
+        if (pickupPending && msg.transaction == pickupTxn) {
+            pickupPending = 0;
+            if (v[0] || v[1]) pickupError();
+            else {pickupReady = 1; pickupChanged();}
+        }
         native_ssc_stats[9]++;
         if (v[0] || v[1]) native_ssc_stats[10] = v[2] | (v[3] << 8);
         v = marble_ssc_qmi_tlv(&msg, 0x11, &n);
@@ -576,9 +658,6 @@ static void ssc_receive(void *context, QcomQrtr *q, uint32_t port, uint32_t node
     } else if (marble_ssc_decode_report(&msg, ssc_event, NULL) < 0) native_ssc_stats[4]++;
 }
 
-#if defined(MARBLE_IOS27) && defined(KERNEL)
-extern void marble_motion_notify(void);
-#endif
 static void publish(void)
 {
     if (!gSscPublication) return;
