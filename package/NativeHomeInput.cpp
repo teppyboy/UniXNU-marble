@@ -21,6 +21,7 @@ static constexpr unsigned kInputReportType = 0;
 #include "MarbleDisplayFeatures.h"
 #include <kern/clock.h>
 #include "MarbleButtonReports.h"
+#include "MarbleTouchReport.h"
 #include "MarbleInputLatency.h"
 extern "C" void native_hid_input_observed(unsigned,int);
 extern "C" void native_hid_live_checkpoint(IOService *);
@@ -443,12 +444,8 @@ class NativeMarbleTouchInput : public IOHIDDevice {
             const uint8_t *p = points + 8 * i;
             unsigned id = p[0] >> 4;
             if (id >= 10) continue;
-            unsigned x = p[2] | unsigned(p[3]) << 8, y = p[4] | unsigned(p[5]) << 8;
-            // The controller reports tenths of a pixel (config maximum 10800 x 24000); the panel is 1080 x 2400.
-            x = (x < 10800 ? x : 10799) * 32767 / 10799;
-            y = (y < 24000 ? y : 23999) * 32767 / 23999;
             seen[id][0] = 1;
-            seen[id][2] = x; seen[id][3] = x >> 8; seen[id][4] = y; seen[id][5] = y >> 8;
+            marble_touch_coordinates(p, seen[id] + 2);
         }
         unsigned slots = 0;
         bool pending = false;

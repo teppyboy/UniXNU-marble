@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Check Marble display feature sources and event-driven ambient-light policy."""
-from pathlib import Path
 import subprocess
 import tempfile
+from pathlib import Path
 
 repo = Path(__file__).resolve().parents[2]
 harness = r"""
@@ -10,8 +10,28 @@ harness = r"""
 #include <cstdint>
 #include "MarbleDisplayFeatures.h"
 #include "MarbleButtonReports.h"
+#include "MarbleTouchReport.h"
+
+// Synthetic coordinates, not captured frames. Android advertises inclusive
+// maxima 10800 and 24000; the current mapping saturates one unit earlier.
+static void checkTouch(unsigned x, unsigned y, unsigned hidX, unsigned hidY) {
+    uint8_t point[8] = {0x20, 0, uint8_t(x), uint8_t(x >> 8), uint8_t(y), uint8_t(y >> 8)};
+    uint8_t out[4] = {};
+    marble_touch_coordinates(point, out);
+    assert(out[0] + 256u * out[1] == hidX);
+    assert(out[2] + 256u * out[3] == hidY);
+}
 
 int main() {
+    checkTouch(0, 0, 0, 0);
+    checkTouch(1, 1, 3, 1);
+    checkTouch(5400, 12000, 16385, 16384);
+    checkTouch(10798, 23998, 32763, 32765);
+    checkTouch(10799, 23999, 32767, 32767);
+    checkTouch(10800, 0, 32767, 0);
+    checkTouch(0, 24000, 0, 32767);
+    checkTouch(10801, 24001, 32767, 32767);
+    checkTouch(65535, 65535, 32767, 32767);
     MarbleDisplayFeatureState marble = marble_display_feature_state(1, 1, 0, 1, 0, 0);
     assert(marble.features == 0);
     assert(marble.sources == (MARBLE_DISPLAY_SOURCE_TOUCH |
@@ -79,4 +99,4 @@ with tempfile.TemporaryDirectory(prefix='marble-display-features-') as directory
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
                     '-I', str(repo / 'package'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print('PASS: display capability gating, power-key dispatch and ambient-light policy')
+print('PASS: Goodix HID coordinates, display capability gating, power-key dispatch and ambient-light policy')
