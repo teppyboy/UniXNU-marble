@@ -13,18 +13,7 @@ enum { MwTxCount=8, MwRxCount=16, MwTxBase=0x10000, MwRxBase=0x20000,
        MwTxStride=2048, MwRxStride=65536, MwRxBytes=65535, MwGuard=0xa5,
        MwArena=MwRxBase+MwRxCount*MwRxStride, MwIova=0x20000000, MwMtu=1500 };
 static_assert(MwTxBase+MwTxCount*MwTxStride<=MwRxBase && MwArena<=0x200000,"WAN layout");
-struct MwRegister { unsigned offset, value; };
-static constexpr MwRegister mwProducer[] = {
-    {8,0},{12,0},{16,0x44},{20,1},{32,0},{36,0},{52,0},{56,0},{60,4},{64,0}
-};
-static constexpr MwRegister mwConsumer[] = {
-    {8,0},{16,0x2800c4},{20,0xb},{24,0xff000000},{36,0},{44,0},{56,0},{64,0}
-};
-// IPA v5.1 vendor ipa_cfg_qtime and ipa3_cfg_ep_holb. The AP WAN
-// consumer uses generator 1 (1 ms) with a 31 ms head-of-line timeout.
-static constexpr unsigned MwTimestamp=14u|(1u<<7)|(14u<<8)|(24u<<16);
-static constexpr unsigned MwGranularity=3u|(4u<<3)|(5u<<6)|(5u<<9);
-static constexpr MwRegister mwHolb[]={{0x2c,0},{0x30,(1u<<8)|31u},{0x2c,1},{0x2c,1}};
+#include "MarbleWanRegisters.h"
 static inline uint32_t mwDivider(uint32_t prior,bool enable) {
     return (prior&0x1ffu)|(enable?(1u<<31):0u);
 }

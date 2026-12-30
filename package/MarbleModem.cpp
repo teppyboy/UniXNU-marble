@@ -45,13 +45,17 @@ extern "C" {
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomQrtr.h"
+// The board GLINK driver owns the channel. Share only the SDX queue geometry.
+#define QCOM_SDX70_IPCRTR_INTENT_SIZE 0x4400u
+#define QCOM_SDX70_TX_QUEUE_SLOTS 64u
+#include "marble-sdx/transport/QcomSdx70TxQueue.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "MarbleAdsp.h"
 #include "MarbleModem.h"
-#include "QcomBaseband.h"
+#include "marble-sdx/commcenter/QcomBaseband.h"
 #include "MarbleIpaConfig.h"
 #include "MarbleIpaRule.h"
 #include "MarbleIpaPublish.h"
@@ -119,7 +123,7 @@ volatile uint32_t native_ipa_entries[QCOM_SMP2P_MAX_ENTRIES][5];
 char native_modem_text[128];
 }
 
-#include "MarbleCellularService.inc"
+#include "marble-sdx/commcenter/MarbleCellularService.inc"
 #include "MarbleFirmwareWatch.inc"
 
 // The MPSS worker publishes this receive hook after WDS and ifnet are ready.
@@ -149,8 +153,7 @@ constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvSend = 4;
 constexpr uint32_t kRmtfsMemSize = 0x280000;  // 2.5 MiB from marble_live.dts qcom,rmtfs_sharedmem@0
 constexpr uint32_t kLocalNode = 1, kLocatorPort = 1, kRmtfsPort = 2;
 constexpr uint32_t kRmtfsService = 14u, kRmtfsInstance = 1u;
-constexpr uint32_t kQrtrMaxPacket = 0x4400u;
-constexpr unsigned kTxQueueSlots = 64;
+
 
 constexpr const char *kModemFwPath = "/private/var/marble/modem/modem.mbn";
 
@@ -1063,9 +1066,11 @@ int initRmtfs() {
 }
 
 // ---- Modem QRTR + TX Queue ----
-struct TxPacket { uint32_t length; uint8_t *data; };
-TxPacket gTxQ[kTxQueueSlots];
-uint32_t gTxHead, gTxCount, gTxDropped;
+// Serialized by the modem worker. Keep 17 KiB packets off its stack.
+qrtr_state *gFlow;
+QcomSdx70TxQueue gTx;
+QcomSdx70TxEntry *gTxPool;
+uint32_t gTxCount, gTxDropped;
 uint32_t gRemoteNode = QCOM_QRTR_NODE_BROADCAST;
 bool gQrtrHelloSent, gQrtrHelloReceived;
 uint32_t gQrtrServices;
@@ -1076,40 +1081,44 @@ static void wr16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 static void wr32(uint8_t *p, uint32_t v) { wr16(p, v); wr16(p + 2, v >> 16); }
 static void wr64(uint8_t *p, uint64_t v) { wr32(p, (uint32_t)v); wr32(p + 4, (uint32_t)(v >> 32)); }
 
+int sendGlink(void *, uint32_t, uint32_t, uint32_t, const void *packet, uint32_t length) {
+    const int rc = qcom_glink_send(&gGlink, gIpcrtr, static_cast<const uint8_t *>(packet), length);
+    if (rc == QcomGlinkAgain || rc == QcomGlinkNotOpen) return QRTR_SEND_LINK_BUSY;
+    return rc == QcomGlinkOk ? 0 : QRTR_SEND_ERR;
+}
+
+void dropGlinkTx() {
+    gTxDropped += qcom_sdx70_txq_drain(&gTx);
+    gTxCount = 0;
+}
+
 void pumpGlinkTx() {
-    if (!gIpcrtr || !gIpcrtr->up) return;
-    while (gTxCount) {
-        TxPacket &p = gTxQ[gTxHead];
-        if (qcom_glink_send(&gGlink, gIpcrtr, p.data, p.length) != QcomGlinkOk) break;
-        IOFreeData(p.data, p.length);
-        p.data = nullptr;
-        gTxHead = (gTxHead + 1) % kTxQueueSlots;
-        gTxCount--;
-        native_modem_stats[12] = native_modem_stats[12] + 1;
+    if (!gIpcrtr || !gIpcrtr->up || !gTx.pool) return;
+    QcomSdx70TxDest skipped[QCOM_SDX70_TX_QUEUE_SLOTS];
+    uint32_t count = 0, pos = 0;
+    auto &p = gTxPool[QCOM_SDX70_TX_QUEUE_SLOTS];
+    while (qcom_sdx70_txq_pick_runnable(&gTx, gFlow, skipped, &count,
+                                        QCOM_SDX70_TX_QUEUE_SLOTS, &pos, &p)) {
+        const int rc = qrtr_send_from(gFlow, p.local, p.node, p.port, p.type, p.data, p.len);
+        if (rc == QRTR_SEND_LINK_BUSY) break;
+        if (rc == QRTR_SEND_FLOW_BLOCKED) {
+            qcom_sdx70_txq_dest_add(skipped, &count, QCOM_SDX70_TX_QUEUE_SLOTS, p.node, p.port);
+            continue;
+        }
+        qcom_sdx70_txq_remove_seq(&gTx, pos, p.seq);
+        if (rc) ++gTxDropped;
+        else native_modem_stats[12] = native_modem_stats[12] + 1;
     }
+    gTxCount = qcom_sdx70_txq_runnable_count(&gTx, gFlow);
 }
 
 int qrtrEmit(uint32_t type, uint32_t fromPort, uint32_t dstNode, uint32_t dstPort, const void *body, uint32_t length) {
-    const uint32_t padded = (length + 3u) & ~3u;
-    const uint32_t total = QCOM_QRTR_HEADER + padded;
-    if (total > kQrtrMaxPacket || gTxCount == kTxQueueSlots) { gTxDropped++; return -1; }
-    uint8_t *pkt = static_cast<uint8_t *>(IOMallocData(total));
-    if (!pkt) { gTxDropped++; return -1; }
-    wr32(pkt + 0, 1);
-    wr32(pkt + 4, type);
-    wr32(pkt + 8, kLocalNode);
-    wr32(pkt + 12, fromPort);
-    wr32(pkt + 16, 0);
-    wr32(pkt + 20, length);
-    wr32(pkt + 24, dstNode);
-    wr32(pkt + 28, dstPort);
-    if (length && body) memcpy(pkt + QCOM_QRTR_HEADER, body, length);
-    if (padded > length) bzero(pkt + QCOM_QRTR_HEADER + length, padded - length);
-    TxPacket &slot = gTxQ[(gTxHead + gTxCount) % kTxQueueSlots];
-    slot.data = pkt;
-    slot.length = total;
-    gTxCount++;
+    const int rc = qcom_sdx70_txq_enqueue(&gTx, type, fromPort, dstNode, dstPort,
+                                           static_cast<const uint8_t *>(body), length);
+    if (rc == QCOM_SDX70_TXQ_EMSGSIZE) { ++gTxDropped; return -EMSGSIZE; }
+    if (rc) return -EAGAIN;
     pumpGlinkTx();
+    if (gTxCount) wake(kEvSend);
     return 0;
 }
 
@@ -1120,19 +1129,23 @@ int qrtrCtrl(uint32_t cmd, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, u
     wr32(body + 8, w1);
     wr32(body + 12, w2);
     wr32(body + 16, w3);
-    return qrtrEmit(cmd, QCOM_QRTR_PORT_CTRL, dstNode, QCOM_QRTR_PORT_CTRL, body, sizeof body);
+    // DEL_CLIENT carries the released local port in both the header and payload.
+    const uint32_t source = cmd == QCOM_QRTR_DEL_CLIENT ? w1 : QCOM_QRTR_PORT_CTRL;
+    return qrtrEmit(cmd, source, dstNode, QCOM_QRTR_PORT_CTRL, body, sizeof body);
 }
 
 #include "MarbleModemTftp.inc"
 
-void basebandQrtrSend(uint32_t localPort, uint32_t node, uint32_t port, const void *message, uint32_t length) {
-    if (qrtrEmit(QCOM_QRTR_DATA, localPort, node, port, message, length))
-        native_xigua_rmtfs[8]=native_xigua_rmtfs[8]+1;
+int basebandQrtrSend(uint32_t localPort, uint32_t node, uint32_t port, const void *message, uint32_t length) {
+    const int rc = qrtrEmit(QCOM_QRTR_DATA, localPort, node, port, message, length);
+    if (rc) native_xigua_rmtfs[8]=native_xigua_rmtfs[8]+1;
+    return rc;
 }
 
-void basebandQrtrDelClient(uint32_t localPort) {
-    if (qrtrCtrl(QCOM_QRTR_DEL_CLIENT, kLocalNode, localPort, 0, 0, gRemoteNode))
-        native_xigua_rmtfs[9]=native_xigua_rmtfs[9]+1;
+int basebandQrtrDelClient(uint32_t localPort) {
+    const int rc = qrtrCtrl(QCOM_QRTR_DEL_CLIENT, kLocalNode, localPort, 0, 0, gRemoteNode);
+    if (rc) native_xigua_rmtfs[9]=native_xigua_rmtfs[9]+1;
+    return rc;
 }
 
 static const char *const kAudio[] = {"avs/audio", nullptr};
@@ -1646,6 +1659,12 @@ void onQrtrPacket(const uint8_t *packet, uint32_t length) {
     const uint32_t type = rd32(packet + 4), srcNode = rd32(packet + 8), srcPort = rd32(packet + 12);
     const uint32_t confirm = rd32(packet + 16), size = rd32(packet + 20), dstPort = rd32(packet + 28);
     if (size > length - QCOM_QRTR_HEADER) return;
+    // Keep board HELLO, service discovery and DATA dispatch single-owned.
+    if (type == QCOM_QRTR_RESUME_TX || type == QCOM_QRTR_DEL_CLIENT ||
+        type == QCOM_QRTR_DEL_SERVER || type == QCOM_QRTR_BYE) {
+        qrtr_receive(gFlow, packet, length);
+        pumpGlinkTx();
+    }
     const uint8_t *body = packet + QCOM_QRTR_HEADER;
     native_modem_stats[11] = native_modem_stats[11] + 1;
 
@@ -1761,7 +1780,7 @@ void onQrtrPacket(const uint8_t *packet, uint32_t length) {
 void ipcrtrState(void *, QcomGlinkChannel *, int up) {
     IOLog("MarbleModem GLINK IPCRTR up=%d\n", up);
     msReset();
-    if (!up) native_xigua_dcm[1]=0;
+    if (!up) { dropGlinkTx(); native_xigua_dcm[1]=0; }
     if (tftp && !up) { for (auto &s:tftp->transfer) s={}; native_xigua_tftp[3]=0; }
     if (ipaHostEnabled && !up) {
         native_ipa_notify[7]=0;
@@ -1775,6 +1794,8 @@ void ipcrtrState(void *, QcomGlinkChannel *, int up) {
     }
     for (auto &peer : radioPeers) peer = {0, 0, peer.txn, false};
     if (up) {
+        qrtr_init(gFlow, kLocalNode, sendGlink, nullptr, nullptr);
+        qcom_sdx70_txq_init(&gTx, gTxPool);
         gQrtrHelloSent = false;
         gQrtrHelloReceived = false;
         gRemoteNode = QCOM_QRTR_NODE_BROADCAST;
@@ -1862,7 +1883,9 @@ bool startGlink() {
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
     gIpcrtrStorage = static_cast<uint8_t *>(IOMallocData((vm_size_t)kIpcrtrIntentSize * kIpcrtrIntentCount));
-    if (!gIpcrtrStorage) { fail(StGlink, -12); return false; }
+    gTxPool = static_cast<QcomSdx70TxEntry *>(IOMallocData(sizeof(*gTxPool) * (QCOM_SDX70_TX_QUEUE_SLOTS + 1)));
+    gFlow = static_cast<qrtr_state *>(IOMallocData(sizeof(*gFlow)));
+    if (!gIpcrtrStorage || !gTxPool || !gFlow) { fail(StGlink, -12); return false; }
     const QcomGlinkClient client = {ipcrtrState, ipcrtrReceive};
     gIpcrtr = qcom_glink_channel(&gGlink, "IPCRTR", kIpcrtrIntentSize, kIpcrtrIntentCount, gIpcrtrStorage, &client, nullptr, 0);
     if (!gIpcrtr) { fail(StGlink, -5); return false; }
@@ -2239,13 +2262,13 @@ void modemThread(void *, wait_result_t) {
     unsigned seconds = 0, earlySamples = 0;
     uint64_t lastUim=lastReport;
     for (;;) {
-        const uint32_t bits = waitEvents(gBasebandConfigured ? 2 : 10);
+        const uint32_t bits = waitEvents(gBasebandConfigured ? (gTxCount ? 2 : 50) : 50);
         service(bits | (gTxCount ? kEvSend : 0));
         if (gSlave&kFatal) {
             msReset();
             reconcileControl();
             mwPoll();
-            if (gBasebandConfigured) coachz_baseband_poll();
+            dropGlinkTx();
             bbWatchStop();
             fail(StQrtr,-EIO);
             return;
@@ -2257,7 +2280,7 @@ void modemThread(void *, wait_result_t) {
         msPoll();
         if (!native_xigua_nas2[0]) nasPoll();
         mwPoll();
-        if (gBasebandConfigured && !gTxCount) coachz_baseband_poll();
+        if (gBasebandConfigured) coachz_baseband_poll();
         if (native_xigua_ims[0] && gTxCount<24) marbleIms::poll();
         uint64_t now = mach_absolute_time(), ns = 0;
         absolutetime_to_nanoseconds(now - lastReport, &ns);

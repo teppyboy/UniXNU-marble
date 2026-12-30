@@ -241,4 +241,5 @@ def prepare_cellular(out, voice_dir):
     slots = audio.stock(abi.Collection(abi.DEFAULT_KERNELCACHE), abi.derive_class)
     extra_units.extend((None, PKG/name) for name in ('MarbleModem.cpp', 'MarbleCodecDevice.cpp', 'MarbleIpaFirmware.c'))
     extra_units.append((None, bridge))
+    extra_units.append((None, bridge.parent.parent / 'transport' / 'MarbleSdxQrtr.c'))
     return extra_units, (qcom, slots), audio, abi

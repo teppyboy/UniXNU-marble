@@ -140,20 +140,22 @@ static int radioReport(bool asStatus=false,bool countSubscribers=false) {
 // routing. Reject a completed observation from a previous session or wake.
 static void observeRadio(const MarbleCellConfig &c, MarbleCellReport &r) {
     static pid_t child=0;
-    static uint32_t wake=0, generation=0;
+    static uint32_t wake=0, generation=0, rat=0;
+    static bool sampled=false;
     static int next=10;
     if (child) {
         int status=0;
         const pid_t rc=waitpid(child,&status,WNOHANG);
         if (!rc || (rc<0 && errno==EINTR)) return;
         child=0;
-        if (!r.config_error && wake==c.wake && generation==c.generation) {
+        if (!r.config_error && wake==c.wake && generation==c.generation && rat==c.rat) {
             const int code=(rc>0 && WIFEXITED(status))?WEXITSTATUS(status):-1;
             r.ct_services=r.ct_selected=r.ct_rat=-1;
             r.ct_status=EPROTO;
             if (code>=128 && code<208) {
                 r.ct_services=code&7; r.ct_selected=(code>>3)&1; r.ct_rat=(code>>4)&7;
                 r.ct_status=0;
+                sampled=true;
             }
             ++r.ct_samples;
             r.ct_at_read=r.reads; r.ct_wake=int(wake); r.ct_generation=int(generation);
@@ -161,9 +163,10 @@ static void observeRadio(const MarbleCellConfig &c, MarbleCellReport &r) {
         } else next=r.reads+2;
     }
     if (r.config_error || r.reads<next) return;
+    if (sampled && wake==c.wake && generation==c.generation && rat==c.rat) return;
     char path[]="/usr/libexec/marble-cellular",arg[]="--radio-status";
     char *args[]={path,arg,nullptr},*env[]={nullptr};
-    wake=c.wake; generation=c.generation;
+    wake=c.wake; generation=c.generation; rat=c.rat; sampled=false;
     pid_t pid=0;
     const int error=posix_spawn(&pid,path,nullptr,nullptr,args,env);
     if (!error) child=pid;

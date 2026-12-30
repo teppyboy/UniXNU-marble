@@ -1,0 +1,36 @@
+--- a/MarbleDataPort.h
++++ b/MarbleDataPort.h
+@@ -1,9 +1,9 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ #include "XiguaBasebandDataProfile.h"
+-// SM8550 IPA v5.5 APPS_WAN_CONS (GSI ch 1) is pipe 24 (pipe 23 is APPS_WAN_COAL_CONS).
++// SM7475 APPS_WAN_CONS is pipe 23.
+ // Embedded endpoint, interface, QMAP framing and MTU are the xigua profile.
+ #undef QCOM_BASEBAND_MODEM_TX_ENDPOINT
+-#define QCOM_BASEBAND_MODEM_TX_ENDPOINT 24u
++#define QCOM_BASEBAND_MODEM_TX_ENDPOINT 23u
+ #define QCOM_BASEBAND_WDA_READBACK 1
+ #include "coachz_bb_data.h"
+--- a/coachz_baseband.cpp
++++ b/coachz_baseband.cpp
+@@ -1467,7 +1467,7 @@
+   {
+     if (!IOService::start(provider)) return false;
+     setProperty("BasebandChipID", uint64_t(CBS_CHIP_ID), 32);
+-    setProperty("BasebandRadioType", "Mav25");
++    setProperty("BasebandRadioType", "Mav23");
+     setProperty("PCIDriverIsUp", kOSBooleanTrue);
+     return true;
+   }
+--- a/MarbleWdsOwner.inc
++++ b/MarbleWdsOwner.inc
+@@ -2,7 +2,7 @@
+ // One ordinary bearer follows the modem-confirmed default subscription.
+ // All session mutations are made by the MPSS worker under the bridge lock.
+ #include "../ims/QcomModemWdsSession.h"
+-#include "../ipa/QcomIpaWan.h"
++#include "MarbleWanRegisters.h"
+ #include "MarbleWdsStats.h"
+ extern "C" {
+ extern volatile int32_t native_xigua_wds[32],native_radio_status[4][8],native_xigua_uim[11],native_xigua_nas[16];

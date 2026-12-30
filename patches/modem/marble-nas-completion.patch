@@ -1,0 +1,80 @@
+--- a/MarbleNasState.inc
++++ b/MarbleNasState.inc
+@@ -372,15 +372,8 @@
+     for (auto &entry : state.relay) {
+         if (!entry.modem_txn) continue;
+         if (match_sub < 2 && entry.sub != match_sub) continue;
+-        const auto &client = bb_qmux.client[entry.slot];
+-        if (!mnRelayCurrent(entry)) { entry = {}; continue; }
+-        if (client.used && !closing && now - entry.sent_ms < kNasReadTimeout) continue;
+-        if (client.used) {
+-            const unsigned bytes = cbq_private_message(CBQ_QMI_RESPONSE, entry.host_txn, entry.message,
+-                                                       kNasService, client.cid, kNasInformationUnavailable, nullptr, 0,
+-                                                       bb_out, sizeof bb_out);
+-            if (bytes) bb_push(client.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, bytes);
+-        }
++        if (mnRelayCurrent(entry) && !closing && now - entry.sent_ms < kNasReadTimeout) continue;
++        mnRejectRelay(entry);
+         entry = {};
+     }
+ }
+@@ -802,10 +795,10 @@
+         for (auto &entry : bb_nas_state.relay) {
+             if (!entry.modem_txn || entry.sub != sub || entry.modem_txn != transaction || entry.message != message)
+                 continue;
+-            const auto &host = bb_qmux.client[entry.slot];
+-            if (mnRelayCurrent(entry) && host.used && host.service == kNasService && host.channel < CBQ_CHANNELS &&
++            if (mnRelayCurrent(entry) &&
+                 now - entry.sent_ms < kNasReadTimeout &&
+                 bytes <= sizeof bb_out - CBQ_HDR) {
++                const auto &host = bb_qmux.client[entry.slot];
+                 if (message == 0x44 || message == kNasGetOperatorName)
+                     printf("XIGUA NAS relay opname: sub=%u cid=%u msg=%x bytes=%u err=%u\n",
+                            sub, host.cid, message, bytes, cbd_error(sdu, bytes));
+@@ -817,7 +810,7 @@
+                 bb_push(host.channel ? CBH_QMUX2 : CBH_QMUX1, bb_out, CBQ_HDR + bytes);
+                 if (message == QmNasSystemInfo && !cbd_error(sdu, bytes))
+                     bb_nas_update_ims_pref(sub, sdu, bytes, now);
+-            }
++            } else mnRejectRelay(entry);
+             entry = {};
+             break;
+         }
+--- a/MarbleNasOwner.inc
++++ b/MarbleNasOwner.inc
+@@ -61,6 +61,16 @@
+     } else if (msg==0x6c && error) ++d[10];
+     else if (msg==QmNasBind && !error) ++d[11];
+ }
++// A subscription can move while the QMUX client is still waiting. Complete
++// its original transaction, but never send a response to a recycled port.
++static void mnRejectRelay(const NasRelay &entry) {
++    if (entry.slot>=bb_qmux.modem_slots || entry.generation!=bb_qmux.generation[entry.slot]) return;
++    const auto &c=bb_qmux.client[entry.slot];
++    if (!c.used || c.service!=kNasService || c.channel>=CBQ_CHANNELS) return;
++    const unsigned n=cbq_private_message(CBQ_QMI_RESPONSE,entry.host_txn,entry.message,kNasService,
++        c.cid,kNasInformationUnavailable,nullptr,0,bb_out,sizeof bb_out);
++    if (n) bb_push(c.channel?CBH_QMUX2:CBH_QMUX1,bb_out,n);
++}
+ static bool mnRelayCurrent(const NasRelay &e) {
+     return mnHostCurrent(e.slot) && e.generation==mnGeneration[e.slot] &&
+         bb_nas_state.hosts[e.slot].sub==e.sub;
+--- a/MarbleNasBridge.inc
++++ b/MarbleNasBridge.inc
+@@ -142,15 +142,10 @@
+ // A new bind selects another NAS owner. Requests this client sent before it
+ // still need their answer, or CommCenter's ATCS timer resets the baseband.
+ static void mnFinishRelays(unsigned slot) {
+-    const auto &c=bb_qmux.client[slot];
+     for (auto &e:bb_nas_state.relay) {
+         if (!e.modem_txn || e.slot!=slot) continue;
+-        const auto old=e;
++        mnRejectRelay(e);
+         e={};
+-        if (!mnRelayCurrent(old)) continue;
+-        const auto n=cbq_private_message(CBQ_QMI_RESPONSE,old.host_txn,old.message,kNasService,c.cid,
+-                                         kNasInformationUnavailable,nullptr,0,bb_out,sizeof bb_out);
+-        if (n) bb_push(c.channel?CBH_QMUX2:CBH_QMUX1,bb_out,n);
+     }
+ }
+ static uint64_t mnCookie(unsigned sub) {

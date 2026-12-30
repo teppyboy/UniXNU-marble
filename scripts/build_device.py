@@ -400,10 +400,15 @@ def resign_addon_binaries(files, info, pagesize):
                 added.add(bytes.fromhex(cdhash))
                 files[key] = (mode, (tmp / 'MarbleHaptics.driver/MarbleHaptics').read_bytes())
                 continue
-            if int(ps_m.group(1)) == pagesize:
+            if key != 'bin/marble-cellular' and int(ps_m.group(1)) == pagesize:
                 continue
             ent = subprocess.run(['codesign', '-d', '--xml', '--entitlements', '-', str(bin_path)],
                                  capture_output=True, check=True).stdout
+            if key == 'bin/marble-cellular':
+                subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang++', '-std=c++17', '-fobjc-arc',
+                                '-target', IOS_TARGET, '-Os', '-framework', 'Foundation',
+                                '-framework', 'SystemConfiguration', '-framework', 'CoreTelephony',
+                                DEVICE / 'package/MarbleCellularAgent.mm', '-o', bin_path], check=True)
             cmd = ['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize), '--identifier', id_m.group(1)]
             if ent.strip():
                 ent_path = tmp / (Path(key).name + '.entitlements.plist')
