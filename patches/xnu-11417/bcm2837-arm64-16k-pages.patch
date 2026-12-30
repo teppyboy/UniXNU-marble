@@ -2,7 +2,7 @@ diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
 index 1111111..2222222 100644
 --- a/pexpert/pexpert/arm64/BCM2837.h
 +++ b/pexpert/pexpert/arm64/BCM2837.h
-@@ -18,13 +18,19 @@
+@@ -18,12 +18,18 @@
  #define BCM2837
  #define ARM_ARCH_TIMER
  
