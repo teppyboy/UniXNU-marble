@@ -11,6 +11,7 @@ for name, modules in (
     ('transport', ['QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'QcomMdt']),
     ('qrtr', ['QcomQrtr']),
     ('battery', ['MarbleBattmgr']),
+    ('auth', ['MarbleBattmgr']),
 ):
     executable = out / name
     subprocess.run(['clang', '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',

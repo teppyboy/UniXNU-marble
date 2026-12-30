@@ -1,8 +1,19 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "MarbleBattmgr.h"
+#include "MarbleChargeAuth.inc"
+_Static_assert(BmFields <= 32, "battery validity mask");
 
 /* MiCode marble-s-oss drivers/power/supply/qti_battery_charger.c. */
 static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
+    /* XM properties, matched against marble vendor_dlkm (see MarbleChargeAuth.inc). */
+    [BmRealType] = {0x50, 0x07, 0},
+    [BmAuthentic] = {0x50, 0x03, 0},
+    [BmPdVerified] = {0x50, 0x15, 0},
+    [BmGaugeRemaining] = {0x50, 0x82, 0},
+    [BmGaugeFull] = {0x50, 0x83, 0},
+    [BmGaugeSoh] = {0x50, 0x84, 1},
+    [BmGaugeRsoc] = {0x50, 0x90, 0},
+    [BmGaugeFast] = {0x50, 0x87, 0},
     [BmStatus] = {MARBLE_BATTMGR_OP_BATTERY_GET, 0, 0},
     [BmPresent] = {MARBLE_BATTMGR_OP_BATTERY_GET, 2, 0},
     [BmCapacity] = {MARBLE_BATTMGR_OP_BATTERY_GET, 4, 0},
@@ -45,6 +56,7 @@ void marble_battmgr_init(MarbleBattmgr *b)
     b->last_timeout = -1;
     b->sdp_limit_ua = 500000;  /* Configured USB 2 SDP budget. */
     b->limit_port = -1;
+    b->blank_acked = b->blank_pending = 2; /* neither panel state known */
 }
 
 uint32_t marble_battmgr_enable_request(uint8_t out[MARBLE_BATTMGR_ENABLE_BYTES])
@@ -84,7 +96,10 @@ static void advance(MarbleBattmgr *b)
 
 void marble_battmgr_refresh(MarbleBattmgr *b, int slow)
 {
-    if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
+    if (b->cursor != NO_CYCLE) {
+        if (slow || !b->refresh_wanted) b->refresh_wanted = 1 + (slow != 0);
+        return;
+    }
     b->slow_due = slow || !(b->valid & (1u << BmFull));
     b->sample_only = 0;
     b->cycle_valid = 0;
@@ -113,10 +128,51 @@ void marble_battmgr_sample_power(MarbleBattmgr *b)
     b->in_flight = 0;
 }
 
+/* Stock marble qti_battery_charger_main.ko, xm_batt_update_work and
+ * notify_blankstate_changed_work. 0x59 reads the XM battery temperature
+ * in deci-C. It is not a capacity or a temperature override. */
+enum { XmUpdate = 0x59, XmBlank = 0x5a };
+void marble_battmgr_monitor(MarbleBattmgr *b, int blank)
+{
+    if (b->blank_pending != !!blank) b->blank_failures = 0;
+    b->blank_pending = !!blank;
+    b->monitor_due = 1;
+}
+
+int marble_battmgr_thermal_sample(const MarbleBattmgr *b, int standard, uint64_t age_ms)
+{
+    /* The standard reading may be cached until the next integer SOC change.
+     * Only a recent successful XM reading may tighten the existing caps. */
+    if (!b->monitor_updates || b->monitor_failures || age_ms > 30000 ||
+        b->monitor_temp < -400 || b->monitor_temp > 900) return standard;
+    const int xm = b->monitor_temp * 10;
+    return xm > standard ? xm : standard;
+}
+
+static void finish_monitor(MarbleBattmgr *b, int success, int32_t value)
+{
+    if (b->monitor_flight == XmBlank) {
+        if (success) {
+            b->blank_acked = b->blank_sent;
+            b->blank_updates++;
+            b->monitor_due = 1; /* read back after the final acknowledged edge */
+            b->blank_failures = 0;
+        } else {
+            b->blank_acked = 2;
+            if (b->blank_failures < 3) b->blank_failures++;
+        }
+    } else if (success) {
+        b->monitor_temp = value;
+        b->monitor_updates++;
+        b->monitor_failures = 0;
+    } else if (b->monitor_failures < 3) b->monitor_failures++;
+    b->monitor_flight = 0;
+}
+
 static void check_limit(MarbleBattmgr *b);
 uint32_t marble_battmgr_next(MarbleBattmgr *b, uint8_t out[MARBLE_BATTMGR_REQUEST_BYTES])
 {
-    if (b->in_flight || b->limit_in_flight) return 0;
+    if (b->in_flight || b->limit_in_flight || b->monitor_flight) return 0;
     if(b->limit_due)check_limit(b);
     if (b->limit_due) {
         header(out, MARBLE_BATTMGR_OP_USB_SET);
@@ -127,6 +183,21 @@ uint32_t marble_battmgr_next(MarbleBattmgr *b, uint8_t out[MARBLE_BATTMGR_REQUES
         b->limit_due = 0;
         b->limit_tries++;
         return MARBLE_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->monitor_due) {
+        /* Coalesce panel edges. A failed write waits for the next scheduled
+         * update, never a retry from the reply or a DSP notification. */
+        const int change = b->blank_pending != b->blank_acked && b->blank_failures < 3;
+        b->monitor_due = 0;
+        if (change || b->monitor_failures < 3) {
+            b->monitor_flight = change ? XmBlank : XmUpdate;
+            b->blank_sent = b->blank_pending;
+            header(out, change ? Set : Get);
+            put32(out + 12, 0);
+            put32(out + 16, b->monitor_flight);
+            put32(out + 20, change ? b->blank_sent : 0);
+            return MARBLE_BATTMGR_REQUEST_BYTES;
+        }
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
     header(out, kFields[b->cursor].opcode);
@@ -144,10 +215,10 @@ static uint32_t wanted_limit(const MarbleBattmgr *b, int port)
     if(b->source_known && b->source_firmware_owned)return 0;
     const int typec=b->source_known &&
         (b->source_limit_ua==1500000u || b->source_limit_ua==3000000u);
-    /* Explicit Type-C Rp current supersedes the legacy SDP class's500mA.
-     * Validate an initial1.5A step within the advertised1.5A/3A budget;
-     * firmware retains battery-current, thermal and hardware protections. */
+    /* Only request the standard 1.5 A step with explicit Type-C Rp and DSP
+     * compliance. A rounded current_max reading is not a valid SDP request. */
     const int compliant=(b->valid&(1u<<BmUsbTypecCompliant)) && b->value[BmUsbTypecCompliant]==1;
+    if (port != 1 && port != 3) return 0;
     if(typec && compliant && !b->source_voltage_fault)return 1500000u;
     uint32_t want=b->source_known && b->source_limit_ua && !typec?b->source_limit_ua:
         port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
@@ -222,6 +293,11 @@ static int finish(MarbleBattmgr *b)
 
 int marble_battmgr_timeout(MarbleBattmgr *b)
 {
+    if (b->monitor_flight) {
+        b->timeouts++;
+        finish_monitor(b, 0, 0);
+        return BmAnswer;
+    }
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return BmAnswer;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return BmAnswer;
     b->timeouts++;
@@ -246,6 +322,15 @@ int marble_battmgr_receive(MarbleBattmgr *b, const uint8_t *data, uint32_t lengt
         return BmEnabled;
     }
     if (type != MARBLE_BATTMGR_TYPE_REQUEST) {b->ignored++; return BmIgnored;}
+    if (b->monitor_flight) {
+        if (length != 24 || opcode != (b->monitor_flight == XmBlank ? Set : Get) ||
+            le32(data + 12) != b->monitor_flight) {b->ignored++; return BmIgnored;}
+        const int ok = le32(data + 20) == 0;
+        if (!ok) b->errors++;
+        b->responses++;
+        finish_monitor(b, ok, (int32_t)le32(data + 16));
+        return BmAnswer;
+    }
     if (opcode == MARBLE_BATTMGR_OP_USB_SET) {
         if (!b->limit_in_flight || length < 24 || le32(data + 12) != 5) {b->ignored++; return BmIgnored;}
         b->limit_result = (int32_t)le32(data + 20);
@@ -294,12 +379,14 @@ void marble_battmgr_snapshot(const MarbleBattmgr *b, MarbleBatterySnapshot *s)
     s->status_known = HAS(BmStatus);
     s->present = HAS(BmPresent) ? V(BmPresent) != 0 : HAS(BmCapacity);
     s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
-    const int percent = HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
-    s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-    s->charge_known = HAS(BmCapacity);
+    /* Stock battery_psy_get_prop divides by 100, without rounding up.
+     * Preserve the firmware's low-charge reserve and measured zero. */
+    s->charge_known = HAS(BmCapacity) && V(BmCapacity) >= 0 && V(BmCapacity) <= 10000;
+    s->percent = s->charge_known ? V(BmCapacity) / 100 : 0;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
-    s->charging = s->external && (status == 1 || (status == 0 && s->current_ma > 50));
+    s->current_ma = HAS(BmCurrent) ? -(V(BmCurrent) / 1000) : 0;
+    /* The DSP can report Charging even while a weak supply leaves the cell discharging. */
+    s->charging = s->external && HAS(BmCurrent) && (status == 1 || status == 0) && s->current_ma > 0;
     s->fully_charged = s->external && (status == 4);
     s->critical = s->present && !s->external && s->percent <= 2;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
@@ -319,7 +406,7 @@ void marble_battmgr_snapshot(const MarbleBattmgr *b, MarbleBatterySnapshot *s)
         s->adapter_mv = HAS(BmUsbVoltage) ? V(BmUsbVoltage) / 1000 : 0;
         s->adapter_ma = HAS(BmUsbCurrent) ? V(BmUsbCurrent) / 1000 : 0;
         if (s->adapter_mv < 0) s->adapter_mv = 0;
-        if (s->adapter_ma < 0) s->adapter_ma = -s->adapter_ma;
+        if (s->adapter_ma < 0) s->adapter_ma = 0;
         s->adapter_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000);
         if ((s->adapter_family == 0xe0004000u || s->adapter_family == 0xe0004007u) &&
             (s->adapter_mv >= 6000 || s->adapter_watts >= 10)) {

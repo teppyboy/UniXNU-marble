@@ -28,6 +28,7 @@ int main(void){
  b=make(500000,3000000);b.valid&=~(1u<<BmUsbMax);marble_battmgr_source_budget(&b,1,0,3000000);assert(request(&b)==1500000);
  b=make(500000,3000000);marble_battmgr_source_budget(&b,1,0,3000000);b.value[BmUsbMax]=1500000;assert(request(&b)==1500000);
  b=make(500000,3000000);marble_battmgr_source_budget(&b,1,0,3000000);marble_battmgr_source_budget(&b,1,1,0);assert(request(&b)==0);
+ b=make(100000,500000);b.value[BmUsbAdapter]=8;marble_battmgr_source_budget(&b,1,0,1500000);assert(request(&b)==0);
  b=make(3000000,3000000);marble_battmgr_source_budget(&b,1,0,500000);assert(request(&b)==500000);
  b=make(500000,3000000);marble_battmgr_source_budget(&b,1,0,3000000);b.value[BmUsbOnline]=0;assert(request(&b)==0);
  b=make(500000,3000000);marble_battmgr_source_budget(&b,1,0,3000000);assert(b.limit_tries==0);assert(request(&b)==1500000);assert(b.limit_tries==1);marble_battmgr_source_budget(&b,1,0,3000000);assert(b.limit_tries==1);
@@ -43,4 +44,4 @@ int main(void){
 (out/'test.c').write_text(s)
 subprocess.run(['xcrun','clang','-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(repo/'package'),str(out/'test.c'),str(repo/'package/MarbleBattmgr.c'),'-o',str(out/'test')],check=True)
 subprocess.run([str(out/'test')],check=True)
-print('PASS: actual USB_SET requests honor explicit Type-C advertisements with initial1.5A requests, retain legacy class bounds, preserve PD ownership, revoke stale queues, lower reduced budgets and retain retry bounds')
+print('PASS: actual USB_SET requests honor explicit Type-C advertisements with initial 1.5 A requests, retain legacy class bounds, preserve PD ownership, revoke stale queues, lower reduced budgets and retain retry bounds')

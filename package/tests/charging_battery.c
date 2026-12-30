@@ -18,11 +18,67 @@ static void cycle(MarbleBattmgr *b) {
         unsigned opcode=get(q+8),property=get(q+16);
         memcpy(r,q,12);put(r+12,property);put(r+20,0);
         if(opcode==0x30) {assert(property<22);put(r+16,(uint32_t)battery[property]);}
+        else if(opcode==0x50) {assert(property<=0x90);put(r+16,property==0x84?88:0);}
         else if(opcode==0x32) {assert(property<8 || property==12);put(r+16,(uint32_t)usb[property]);}
         else {assert(opcode==0x33 && property==5);assert(usb[0]);usb[5]=(int32_t)get(q+20);writes++;put(r+16,0);}
         assert(marble_battmgr_receive(b,r,24)!=BmIgnored);
     }
     assert(!"refresh did not terminate");
+}
+static void monitor_test(void) {
+    MarbleBattmgr b;
+    marble_battmgr_init(&b);
+    uint8_t q[24],r[24]={0};
+    put(r,32778);put(r+4,1);
+    marble_battmgr_monitor(&b,0);
+    marble_battmgr_refresh(&b,1);
+    assert(marble_battmgr_next(&b,q)==24 && get(q+8)==0x51 && get(q+16)==0x5a && get(q+20)==0);
+    assert(!marble_battmgr_next(&b,q));
+    // A screen edge and a battery notification can arrive during the write.
+    marble_battmgr_monitor(&b,1);
+    put(r+4,2);put(r+8,7);
+    assert(marble_battmgr_receive(&b,r,16)==BmNotified);
+    put(r+4,1);put(r+8,0x51);put(r+12,0x59);
+    assert(marble_battmgr_receive(&b,r,24)==BmIgnored);
+    put(r+12,0x5a);
+    assert(marble_battmgr_receive(&b,r,24)==BmAnswer);
+    assert(marble_battmgr_next(&b,q)==24 && get(q+16)==0x5a && get(q+20)==1);
+    assert(marble_battmgr_receive(&b,r,24)==BmAnswer);
+    assert(marble_battmgr_next(&b,q)==24 && get(q+8)==0x50 && get(q+16)==0x59 && !get(q+20));
+    put(r+8,0x50);put(r+12,0x59);put(r+16,403);
+    assert(marble_battmgr_receive(&b,r,24)==BmAnswer);
+    assert(b.blank_acked==1 && b.blank_updates==2 && b.monitor_updates==1 && b.monitor_temp==403);
+    cycle(&b);
+    assert(b.cycles_done==2 && !b.monitor_flight && !b.monitor_due);
+    assert(marble_battmgr_thermal_sample(&b,3900,15000)==4030);
+    assert(marble_battmgr_thermal_sample(&b,4100,15000)==4100);
+    assert(marble_battmgr_thermal_sample(&b,3900,30001)==3900);
+    b.monitor_temp=INT32_MAX;
+    assert(marble_battmgr_thermal_sample(&b,3900,1)==3900);
+    b.monitor_temp=403;
+    for(unsigned i=0;i<3;++i) {
+        marble_battmgr_monitor(&b,1);
+        assert(marble_battmgr_next(&b,q)==24 && get(q+16)==0x59);
+        assert(marble_battmgr_timeout(&b)==BmAnswer);
+        assert(marble_battmgr_thermal_sample(&b,3900,100)==3900);
+        assert(!marble_battmgr_next(&b,q));
+    }
+    marble_battmgr_monitor(&b,1);
+    assert(!marble_battmgr_next(&b,q));
+    marble_battmgr_monitor(&b,0);
+    assert(marble_battmgr_next(&b,q)==24 && get(q+16)==0x5a);
+    marble_battmgr_timeout(&b);
+    assert(!marble_battmgr_next(&b,q));
+    marble_battmgr_refresh(&b,0);
+    cycle(&b);
+    assert(b.cycles_done==3 && b.blank_acked==2);
+    MarbleBatterySnapshot s;
+    b.value[BmCapacity]=9399;marble_battmgr_snapshot(&b,&s);
+    assert(s.charge_known && s.percent==93);
+    b.value[BmCapacity]=0;marble_battmgr_snapshot(&b,&s);
+    assert(s.charge_known && !s.percent);
+    b.value[BmCapacity]=INT32_MAX;marble_battmgr_snapshot(&b,&s);
+    assert(!s.charge_known);
 }
 int main(void) {
     MarbleBattmgr b;MarbleBatterySnapshot s;uint8_t q[24],r[24]={0};
@@ -37,6 +93,8 @@ int main(void) {
     marble_battmgr_refresh(&b,0);cycle(&b);marble_battmgr_snapshot(&b,&s);
     assert(!s.external && !s.charging && s.current_ma==-620 && writes==1);
     usb[0]=1;battery[0]=1;marble_battmgr_refresh(&b,0);cycle(&b);assert(writes==2);
+    marble_battmgr_snapshot(&b,&s);assert(s.external && !s.charging && s.current_ma==-620);
+    assert(b.value[BmGaugeSoh]==88);
     usb[7]=2;usb[6]=2;usb[5]=100000;marble_battmgr_refresh(&b,0);cycle(&b);assert(writes==2);
     marble_battmgr_refresh(&b,0);assert(marble_battmgr_next(&b,q)==24);
     put(r,32778);put(r+4,1);put(r+8,0x30);put(r+12,99);assert(marble_battmgr_receive(&b,r,24)==BmIgnored);
@@ -49,6 +107,7 @@ int main(void) {
     put(r+8,7);put(r+4,1);assert(marble_battmgr_receive(&b,r,16)==BmIgnored);
     put(r+4,2);assert(marble_battmgr_receive(&b,r,12)==BmIgnored);assert(marble_battmgr_receive(&b,r,16)==BmNotified);
     cycle(&b);assert(b.notifications==1);
+    monitor_test();
     puts("battery protocol, units, current limits, disconnect, timeout: passed");
     return 0;
 }

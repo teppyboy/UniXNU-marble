@@ -22,6 +22,8 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <libkern/crypto/sha2.h>
+#include <sys/random.h>
 #include "QcomUcsi.h"
 #include "MarbleChargeSourcePolicy.h"
 extern "C" {
@@ -30,6 +32,7 @@ bool native_resident_usb_service_active(void);
 void native_marble_usb_vbus(int);
 #include "MarbleAdsp.h"
 #include "MarbleBattmgr.h"
+#include "MarbleChargeAuth.h"
 }
 
 extern "C" MarbleAdspChannel *marble_adsp_channel(const char *, uint32_t, uint32_t, int, const MarbleAdspClient *, void *) __attribute__((weak_import));
@@ -43,7 +46,25 @@ extern "C" {extern volatile int32_t native_battery_stats[16];}
 extern "C" {volatile int32_t native_battery_raw[10], native_charger_stats[16];}
 extern "C" {volatile uint32_t marble_charge_source_stats_v2[20];}
 
+extern "C" {
+volatile int32_t native_charger_auth_stats[32];
+volatile int32_t marble_charge_history[256][16];
+volatile uint32_t marble_charge_sequence;
+}
 namespace {
+// Same libkern hooks as UniXNU-fuxi 45cac2ea, ShengBattery.cpp.
+uint64_t chargeNowMs() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000; }
+void chargeRandom(void *bytes, uint32_t count) { read_random(bytes, count); }
+void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, uint32_t bytes, uint8_t digest[32]) {
+    uint8_t pad[64], inner[32];
+    SHA256_CTX sha;
+    for (unsigned i = 0; i < sizeof pad; ++i) pad[i] = (i < keyBytes ? key[i] : 0) ^ 0x36;
+    SHA256_Init(&sha); SHA256_Update(&sha, pad, sizeof pad); SHA256_Update(&sha, message, bytes); SHA256_Final(inner, &sha);
+    for (unsigned i = 0; i < sizeof pad; ++i) pad[i] ^= 0x36 ^ 0x5c;
+    SHA256_Init(&sha); SHA256_Update(&sha, pad, sizeof pad); SHA256_Update(&sha, inner, sizeof inner); SHA256_Final(digest, &sha);
+    bzero(pad, sizeof pad); bzero(inner, sizeof inner); bzero(&sha, sizeof sha);
+}
+const MarbleChargeCrypto kChargeCrypto = {chargeRandom, chargeHmac};
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 15000, kSlowEvery = 10, kRing = 16, kMessage = QCOM_UCSI_MAX_MESSAGE;
 uint32_t configuredSdpLimit() {
     // Resident mode keeps the firmware USB owner; XNU's device configuration
@@ -74,6 +95,7 @@ IOBufferMemoryDescriptor *gaugeMemory;
 IOSimpleLock *gaugeLock;
 IOInterruptEventSource *gaugeInbox;
 volatile uint32_t gaugeUsers, gaugeRefresh;
+uint32_t panelBlank, panelChanged;
 uint32_t gaugeProducer;
 clock_sec_t gaugeLastSecond;
 GaugeSample gaugeLatest;
@@ -82,14 +104,15 @@ int gaugeMajor = -1;
 void *gaugeNode;
 
 bool initializeGaugeMemory() {
-    gaugeLock = IOSimpleLockAlloc();
+    IOSimpleLock *lock = IOSimpleLockAlloc();
     gaugeMemory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
         kIODirectionInOut | kIOMemoryKernelUserShared, 4096, 4096);
-    if (!gaugeLock || !gaugeMemory) {
+    if (!lock || !gaugeMemory) {
         OSSafeReleaseNULL(gaugeMemory);
-        if (gaugeLock) { IOSimpleLockFree(gaugeLock); gaugeLock = nullptr; }
+        if (lock) IOSimpleLockFree(lock);
         return false;
     }
+    __atomic_store_n(&gaugeLock, lock, __ATOMIC_RELEASE);
     bzero(gaugeMemory->getBytesNoCopy(), 4096);
     static_cast<GaugeHeader *>(gaugeMemory->getBytesNoCopy())->format = 1;
     return true;
@@ -225,14 +248,35 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleHDQGasGaugeControlUserClient, IOUserClient)
 
+// The display thread only posts an edge. GLINK transactions stay serialized
+// on the battery work loop, including during a cable or authentication change.
+extern "C" void marble_battery_display_power(bool on) {
+    if (__atomic_exchange_n(&panelBlank, unsigned(!on), __ATOMIC_ACQ_REL) == unsigned(!on)) return;
+    __atomic_store_n(&panelChanged, 1u, __ATOMIC_RELEASE);
+    IOSimpleLock *lock = __atomic_load_n(&gaugeLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOSimpleLockLock(lock);
+    IOInterruptEventSource *source = gaugeInbox;
+    if (source) source->retain();
+    IOSimpleLockUnlock(lock);
+    if (source) {
+        source->interruptOccurred(nullptr, nullptr, 0);
+        source->release();
+    }
+}
+
 extern "C" uint32_t marble_slpi_stats[128];
 extern "C" char marble_slpi_channels[96];
 extern "C" volatile int32_t native_adsp_stats[16], native_qrtr_stats[16];
 extern "C" volatile int32_t native_slpi_stats[16], native_ssc_stats[16], native_ssc_samples[28];
 extern "C" int32_t native_slpi_survey[2][10];
 extern "C" char native_adsp_text[96], native_qrtr_text[96];
+extern "C" void marble_cpu_idle_snapshot(uint64_t *);
+extern "C" volatile uint32_t marble_pickup_stats[8];
 extern "C" void marble_sensor_hid_stats(unsigned *out) __attribute__((weak_import));
 extern "C" void marble_hud_report(char *, unsigned) __attribute__((weak_import));
+extern "C" void marble_vrr_report(char *, unsigned) __attribute__((weak_import));
+extern "C" void marble_cpu_report(char *, unsigned) __attribute__((weak_import));
 extern "C" bool native_gop_scanout_is_parked(void) __attribute__((weak_import));
 extern "C" volatile uint32_t marble_motion_panel[12] __attribute__((weak_import));
 class MarbleBattery : public IOPMPowerSource {
@@ -241,7 +285,30 @@ class MarbleBattery : public IOPMPowerSource {
     IOTimerEventSource *request = nullptr, *refresh = nullptr;
     IOTimerEventSource *gaugeTimer = nullptr;
     IOTimerEventSource *hudPowerTimer = nullptr;
-    IOTimerEventSource *ucsiTimer = nullptr;
+    IOTimerEventSource *ucsiTimer = nullptr, *authTimer = nullptr;
+    MarbleChargeAuth auth{};
+    uint32_t authGeneration = 0;
+    bool miPps = false;
+    uint64_t nextLimitMs = 0, monitorReadMs = 0;
+    uint32_t lastLimitUa = 0;
+    bool wallPd() const {
+        return ucsi.status_valid && ucsi.connected && !ucsi.power_dir &&
+               ucsi.power_op_mode == kUcsiPwrOpModePd && !native_runtime_usb_configured() &&
+               !(ucsi.usb && ucsi.partner == kUcsiPartnerDfp);
+    }
+    void observeCharge() {
+        const uint32_t required = (1u << BmUsbOnline) | (1u << BmRealType) | (1u << BmTemperature) |
+                                  (1u << BmPresent) | (1u << BmUsbAdapter);
+        const bool wall = wallPd() && (bm.completed_valid & required) == required &&
+            bm.value[BmUsbOnline] == 1 && bm.value[BmPresent] == 1 &&
+            bm.value[BmUsbAdapter] != 1 && bm.value[BmUsbAdapter] != 3 &&
+            bm.value[BmTemperature] >= 1000 && bm.value[BmTemperature] < 4000;
+        marble_charge_auth_observe(&auth, wall, wall ? bm.value[BmRealType] : 0, chargeNowMs());
+    }
+    static void authAction(OSObject *owner, IOTimerEventSource *) {
+        auto *self = OSDynamicCast(MarbleBattery, owner);
+        if (self && self->wasUp) self->pump();
+    }
     bool hudFastPoll = false;
     QcomUcsi ucsi = {};
     uint8_t ucsiOutput[QCOM_UCSI_MAX_MESSAGE];
@@ -282,7 +349,15 @@ class MarbleBattery : public IOPMPowerSource {
         else if (ucsi.state==kUcsiReady || ucsi.state==kUcsiFailed) ucsiTimer->cancelTimeout();
         publishCable();
         updateChargeSource();
-        if(bm.limit_due)pump();
+        if (authGeneration != ucsi.connection_generation || (auth.online && !wallPd())) {
+            authGeneration = ucsi.connection_generation;
+            nextLimitMs = 0;
+            lastLimitUa = 0;
+            marble_charge_auth_reconnect(&auth, chargeNowMs());
+            authTimer->cancelTimeout();
+            marble_battmgr_refresh(&bm, 0);
+        }
+        if (bm.limit_due || auth.closing || bm.cursor < BmFields) pump();
     }
     void updateChargeSource() {
         const uint32_t configured=configuredSdpLimit();
@@ -328,11 +403,39 @@ class MarbleBattery : public IOPMPowerSource {
     }
 
     void pump() {
+        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.monitor_flight) return;
         bm.sdp_limit_ua = configuredSdpLimit();
-        if (!bm.sdp_limit_ua && bm.limit_port == 1) bm.limit_due = 0;
-        uint8_t out[MARBLE_BATTMGR_REQUEST_BYTES];
-        const uint32_t n = marble_battmgr_next(&bm, out);
-        if (!n) return;
+        // Early boot notifications can arrive 15 ms apart. Don't spend all
+        // three attempts before the connector settles, or install a stale SDP
+        // vote during PPM_RESET. A downward correction never waits.
+        if ((!bm.sdp_limit_ua && bm.limit_port == 1) ||
+            (!ucsi.status_valid && ucsi.state != kUcsiFailed) ||
+            (bm.limit_due >= lastLimitUa && chargeNowMs() < nextLimitMs))
+            bm.limit_due = 0;
+        uint8_t out[MARBLE_CHARGE_REQUEST_BYTES];
+        uint32_t n = marble_battmgr_next(&bm, out);
+        if (!n) {
+            const uint64_t now = chargeNowMs();
+            if (auth.online && !wallPd()) marble_charge_auth_reconnect(&auth, now);
+            if (auth.state == ChargeHostRole && now >= auth.due_ms) {
+                ucsi_set_usb_host_attached(&ucsi, !wallPd());
+                auth.host_ready = ucsi_data_host(&ucsi);
+                if (!auth.host_ready) {
+                    const uint32_t bytes = ucsi_request_data_host(&ucsi, ucsiOutput);
+                    if (bytes) sendUcsi(bytes);
+                }
+            }
+            n = marble_charge_auth_next(&auth, now, out);
+            if (!n) {
+                const uint32_t ms = marble_charge_auth_wait_ms(&auth, now);
+                if (ms) authTimer->setTimeoutMS(ms);
+                return;
+            }
+        }
+        if (bm.limit_in_flight) {
+            lastLimitUa = bm.limit_in_flight;
+            nextLimitMs = chargeNowMs() + 2000;
+        }
         if (marble_adsp_send(channel, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
         request->setTimeoutMS(kRequestMs);
     }
@@ -393,7 +496,8 @@ class MarbleBattery : public IOPMPowerSource {
                 rootDomainAcConnected = (s.external != 0);
             }
         }
-        if (s.external_known && s.status_known) {
+        if (s.external_known && s.status_known && (!s.external || s.fully_charged ||
+                (bm.completed_valid & (1u << BmCurrent)))) {
             setIsCharging(s.charging);
             flag("FullyCharged", s.fully_charged);
         }
@@ -403,7 +507,7 @@ class MarbleBattery : public IOPMPowerSource {
         setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
         if (s.voltage_mv > 0) number("AppleRawBatteryVoltage", s.voltage_mv);
         setAmperage(s.current_ma);
-        if (s.cycles > 0) setCycleCount((unsigned)s.cycles);
+        if (s.cycles >= 0 && (bm.valid & (1u << BmCycles))) setCycleCount((unsigned)s.cycles);
         setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
         // Signed 64-bit OSNumber matches AppleSmartBattery so negative discharge
@@ -411,8 +515,54 @@ class MarbleBattery : public IOPMPowerSource {
         number("InstantAmperage", (int64_t)s.current_ma, 64);
         number("AverageCurrent", (int64_t)s.current_ma, 64);
         number("AbsoluteCapacity", s.percent);
+        number("AvgTimeToEmpty", s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff);
+        number("AvgTimeToFull", s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff);
+        number("BestAdapterIndex", s.external ? 0 : -1);
+        char statusText[320];
+        snprintf(statusText, sizeof(statusText),
+                 "enabled=%d type=%d gauge=%d pd_verified=%d fast=%d icl_ua=%d max_ua=%d request_ua=%u "
+                 "state=%u result=%d generation=%u errors=%u timeouts=%u valid=0x%x",
+                 int(miPps), bm.value[BmRealType], bm.value[BmAuthentic], bm.value[BmPdVerified],
+                 bm.value[BmGaugeFast], bm.value[BmUsbLimit], bm.value[BmUsbMax], lastLimitUa,
+                 auth.state, auth.result, auth.generation, auth.errors, auth.timeouts, bm.completed_valid);
+        setProperty("MarbleChargeStatus", statusText);
+        if ((bm.valid & (1u << BmGaugeSoh)) && bm.value[BmGaugeSoh] > 0 && bm.value[BmGaugeSoh] <= 100)
+            number("MaximumCapacityPercent", bm.value[BmGaugeSoh]);
+        // Keep the firmware UI SOC, raw gauge SOC and charge counter separate.
+        // A successful property read alone does not prove that FG has advanced.
+        number("MarblePanelBlankAck", bm.blank_acked);
+        number("MarblePanelUpdates", bm.blank_updates);
+        number("MarbleMonitorUpdates", bm.monitor_updates);
+        number("MarbleMonitorErrors", bm.blank_failures + bm.monitor_failures);
+        number("MarbleBatteryNotifications", bm.notifications);
+        if (bm.monitor_updates) number("MarbleMonitorDeciC", bm.monitor_temp, 64);
+        if (bm.completed_valid & (1u << BmCapacity)) number("MarbleCapacityCentiPct", bm.value[BmCapacity]);
+        if (bm.completed_valid & (1u << BmCharge)) number("MarbleChargeCounterMAh", bm.value[BmCharge]);
+        if (bm.completed_valid & (1u << BmGaugeRsoc)) number("MarbleGaugeRSOC", bm.value[BmGaugeRsoc]);
+        if (bm.completed_valid & (1u << BmGaugeRemaining)) number("MarbleGaugeRemainingUAh", bm.value[BmGaugeRemaining]);
+        if (bm.completed_valid & (1u << BmGaugeFull)) number("MarbleGaugeFullUAh", bm.value[BmGaugeFull]);
+        const uint32_t powerFields = (1u << BmUsbVoltage) | (1u << BmUsbCurrent) | (1u << BmUsbOnline) |
+                                     (1u << BmCurrent) | (1u << BmVoltage);
+        const bool fresh = (bm.completed_valid & powerFields) == powerFields;
+        flag("MarblePowerValid", fresh);
+        if (fresh) {
+            number("MarbleUSBInputMilliwatts", (int64_t)s.adapter_mv * s.adapter_ma / 1000);
+            number("MarbleBatteryMilliwatts", (int64_t)s.voltage_mv * s.current_ma / 1000, 64);
+        }
+        // Preserve wall samples across the cable change back to resident USB.
+        const uint32_t seq = marble_charge_sequence;
+        const int32_t row[] = {int32_t(chargeNowMs()), s.percent, s.temperature, s.voltage_mv, s.current_ma,
+            s.adapter_mv, s.adapter_ma, bm.value[BmUsbLimit], bm.value[BmRealType], bm.value[BmAuthentic],
+            bm.value[BmPdVerified], bm.value[BmGaugeFast], int32_t(auth.state), auth.result,
+            int32_t(ucsi.status), int32_t(bm.completed_valid)};
+        for (unsigned i = 0; i < 16; ++i) marble_charge_history[seq % 256][i] = row[i];
+        __atomic_store_n(&marble_charge_sequence, seq + 1, __ATOMIC_RELEASE);
         if (s.temperature_valid) number("Temperature", s.temperature);
-        if (bm.valid & (1u << BmCharge)) number("AppleRawCurrentCapacity", s.raw_mah);
+        if ((bm.completed_valid & (1u << BmGaugeRemaining)) && bm.value[BmGaugeRemaining] >= 0 &&
+            (bm.completed_valid & (1u << BmGaugeFull)) && bm.value[BmGaugeFull] > 0 &&
+            bm.value[BmGaugeRemaining] <= bm.value[BmGaugeFull])
+            number("AppleRawCurrentCapacity", bm.value[BmGaugeRemaining] / 1000);
+        else if (bm.completed_valid & (1u << BmCharge)) number("AppleRawCurrentCapacity", s.raw_mah);
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
         if (s.external_known) {
@@ -455,7 +605,9 @@ class MarbleBattery : public IOPMPowerSource {
             }
         }
         native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
-        native_battery_stats[4] = s.temperature;
+        const int thermal = marble_battmgr_thermal_sample(&bm, s.temperature, chargeNowMs() - monitorReadMs);
+        native_battery_stats[4] = thermal;
+        number("MarbleThermalCentiC", thermal, 64);
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
@@ -483,6 +635,13 @@ class MarbleBattery : public IOPMPowerSource {
                   s.percent,s.voltage_mv,s.current_ma,s.temperature,s.external,s.charging,bm.valid);
     }
     void counters() {
+        const int32_t info[] = {int32_t(auth.state), int32_t(auth.generation), auth.result, auth.last_result,
+            int32_t(auth.gauge_verified), int32_t(auth.adapter_verified), int32_t(auth.pending), int32_t(auth.reads),
+            int32_t(auth.writes), int32_t(auth.errors), int32_t(auth.timeouts), int32_t(auth.retries), auth.host_ready,
+            int32_t(auth.diagnostic_valid), bm.value[BmRealType], bm.value[BmAuthentic], bm.value[BmPdVerified],
+            bm.value[BmGaugeRemaining], bm.value[BmGaugeFull], bm.value[BmGaugeSoh], bm.value[BmGaugeRsoc],
+            bm.value[BmGaugeFast], int32_t(miPps), int32_t(bm.completed_valid)};
+        for (unsigned i = 0; i < sizeof(info)/sizeof(info[0]); ++i) native_charger_auth_stats[i] = info[i];
         native_battery_stats[6] = (int32_t)bm.cycles_done;
         native_battery_stats[7] = (int32_t)bm.responses;
         native_battery_stats[8] = (int32_t)(bm.timeouts | bm.errors << 16);
@@ -490,7 +649,7 @@ class MarbleBattery : public IOPMPowerSource {
         native_battery_stats[14] = (native_battery_stats[14] & 0xffff) | (int32_t)(bm.ignored << 16);
     }
     void handle(int result) {
-        if (result == BmCycleDone) publish();
+        if (result == BmCycleDone) {observeCharge(); publish();}
         pump();
         counters();
     }
@@ -501,6 +660,7 @@ class MarbleBattery : public IOPMPowerSource {
         if (__atomic_exchange_n(&self->channelChanged, 0u, __ATOMIC_ACQ_REL)) {
             const bool up = __atomic_load_n(&self->channelUp, __ATOMIC_ACQUIRE) != 0;
             if (up && !self->wasUp) {
+                marble_battmgr_monitor(&self->bm, __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE));
                 self->sendUcsi(ucsi_start(&self->ucsi,self->ucsiOutput));
                 native_battery_stats[0] = self->published ? 4 : 3;
                 uint8_t enable[MARBLE_BATTMGR_ENABLE_BYTES];
@@ -515,12 +675,26 @@ class MarbleBattery : public IOPMPowerSource {
                 IOSimpleLockLock(gaugeLock);
                 gaugeLatestValid = false;
                 IOSimpleLockUnlock(gaugeLock);
+                self->authTimer->cancelTimeout();
+                marble_charge_auth_init(&self->auth, self->miPps ? &kChargeCrypto : nullptr);
+                self->authGeneration = 0;
                 self->request->cancelTimeout();self->ucsiTimer->cancelTimeout();self->ucsi={};
                 self->gaugeTimer->cancelTimeout();
                 if (self->hudPowerTimer) self->hudPowerTimer->cancelTimeout();
                 marble_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
             }
             self->wasUp = up;
+        }
+        if (__atomic_exchange_n(&panelChanged, 0u, __ATOMIC_ACQ_REL) && self->wasUp) {
+            const bool blank = __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE) != 0;
+            marble_battmgr_monitor(&self->bm, blank);
+            // The periodic timer pauses in retained sleep. Publish one fresh
+            // snapshot on display wake, then resume the normal cadence.
+            if (!blank && self->published) {
+                marble_battmgr_refresh(&self->bm, 0);
+                self->refresh->setTimeoutMS(kRefreshMs);
+            }
+            self->pump();
         }
         if (__atomic_exchange_n(&gaugeRefresh, 0u, __ATOMIC_ACQ_REL) && self->wasUp) {
             if (__atomic_load_n(&gaugeUsers, __ATOMIC_ACQUIRE)) {
@@ -549,13 +723,20 @@ class MarbleBattery : public IOPMPowerSource {
                 self->sendUcsi(ucsi_receive(&self->ucsi,data,length,self->ucsiOutput));
                 continue;
             }
+            if (marble_charge_auth_receive(&self->auth, data, length, chargeNowMs())) {
+                self->request->cancelTimeout();
+                self->handle(BmAnswer);
+                continue;
+            }
             const bool currentRead = self->bm.in_flight && self->bm.cursor == BmCurrent;
             const bool hudSample = self->bm.sample_only == 2;
+            const uint32_t before = self->bm.monitor_updates;
             const int result = marble_battmgr_receive(&self->bm, data, length);
+            if (self->bm.monitor_updates != before) self->monitorReadMs = chargeNowMs();
             if (hudSample && result == BmSampleDone) {
                 // Fast HUD power path: refresh live mV/mA/USB telemetry without waking powerd.
                 if (self->bm.valid & (1u << BmVoltage)) native_battery_stats[2] = self->bm.value[BmVoltage] / 1000;
-                if (self->bm.valid & (1u << BmCurrent)) native_battery_stats[3] = -self->bm.value[BmCurrent] / 1000;
+                if (self->bm.valid & (1u << BmCurrent)) native_battery_stats[3] = -(self->bm.value[BmCurrent] / 1000);
                 if (self->bm.valid & (1u << BmUsbVoltage)) native_charger_stats[5] = self->bm.value[BmUsbVoltage];
                 if (self->bm.valid & (1u << BmUsbCurrent)) native_charger_stats[6] = self->bm.value[BmUsbCurrent];
             }
@@ -576,7 +757,10 @@ class MarbleBattery : public IOPMPowerSource {
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
         MarbleBattery *self = OSDynamicCast(MarbleBattery, owner);
         if (!self || !self->wasUp) return;
-        self->handle(marble_battmgr_timeout(&self->bm));
+        if (self->auth.pending) {
+            marble_charge_auth_timeout(&self->auth, chargeNowMs());
+            self->handle(BmAnswer);
+        } else self->handle(marble_battmgr_timeout(&self->bm));
     }
     static void gaugeAction(OSObject *owner, IOTimerEventSource *sender) {
         auto *self = OSDynamicCast(MarbleBattery, owner);
@@ -601,6 +785,8 @@ class MarbleBattery : public IOPMPowerSource {
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {
         MarbleBattery *self = OSDynamicCast(MarbleBattery, owner);
         if (!self || !self->wasUp) return;
+        // Reuse the refresh timer. Notifications must never rearm XM work.
+        marble_battmgr_monitor(&self->bm, __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE));
         marble_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
         sender->setTimeoutMS(kRefreshMs);
@@ -627,6 +813,12 @@ public:
         self->setProperty("NativeSlpiSurvey", native_slpi_survey, sizeof(native_slpi_survey));
         self->setProperty("NativeSscStats", ssc, sizeof(ssc));
         self->setProperty("NativeSscSamples", samples, sizeof(samples));
+        uint64_t idle[34];
+        marble_cpu_idle_snapshot(idle);
+        self->setProperty("MarbleCpuIdle", idle, sizeof(idle));
+        uint32_t pickup[8];
+        for (unsigned i=0;i<8;++i) pickup[i]=marble_pickup_stats[i];
+        self->setProperty("MarblePickup", pickup, sizeof(pickup));
         if (marble_sensor_hid_stats) {
             unsigned hid[32] = {};
             marble_sensor_hid_stats(hid);
@@ -646,6 +838,16 @@ public:
             char hudText[256] = {};
             marble_hud_report(hudText, sizeof(hudText));
             self->setProperty("MarbleHudStatus", hudText);
+        }
+        if (marble_vrr_report) {
+            char vrrText[256] = {};
+            marble_vrr_report(vrrText, sizeof(vrrText));
+            self->setProperty("MarbleVrrStatus", vrrText);
+        }
+        if (marble_cpu_report) {
+            char cpuText[256] = {};
+            marble_cpu_report(cpuText, sizeof(cpuText));
+            self->setProperty("MarbleCpuStatus", cpuText);
         }
         self->setProperty("GasGaugeDeviceReady", gaugeNode != nullptr);
         self->setProperty("GasGaugeSampleCount", gaugeProducer, 32);
@@ -671,7 +873,11 @@ public:
         return kIOReturnSuccess;
     }
     void free() override {
-        if (gaugeInbox == inbox) gaugeInbox = nullptr;
+        if (gaugeLock) {
+            IOSimpleLockLock(gaugeLock);
+            if (gaugeInbox == inbox) gaugeInbox = nullptr;
+            IOSimpleLockUnlock(gaugeLock);
+        }
         if (request) request->cancelTimeout();
         if (refresh) refresh->cancelTimeout();
         if (gaugeTimer) gaugeTimer->cancelTimeout();
@@ -683,9 +889,11 @@ public:
             if (refresh) loop->removeEventSource(refresh);
             if (gaugeTimer) loop->removeEventSource(gaugeTimer);
             if (hudPowerTimer) loop->removeEventSource(hudPowerTimer);
+            if (authTimer) loop->removeEventSource(authTimer);
             if (ucsiTimer) loop->removeEventSource(ucsiTimer);
         }
         OSSafeReleaseNULL(inbox); OSSafeReleaseNULL(request); OSSafeReleaseNULL(refresh); OSSafeReleaseNULL(loop);
+        OSSafeReleaseNULL(authTimer);
         OSSafeReleaseNULL(ucsiTimer);
         OSSafeReleaseNULL(hudPowerTimer);
         OSSafeReleaseNULL(gaugeTimer);
@@ -694,6 +902,9 @@ public:
     }
     bool startBattery() {
         if (!initializeGaugeMemory()) return false;
+        unsigned enable = 0;
+        miPps = PE_parse_boot_argn("mi-pps", &enable, sizeof(enable)) && enable == 1;
+        marble_charge_auth_init(&auth, miPps ? &kChargeCrypto : nullptr);
         marble_battmgr_init(&bm);
         bm.sdp_limit_ua = configuredSdpLimit();
         sdpLimit = bm.sdp_limit_ua;
@@ -703,10 +914,12 @@ public:
         request = IOTimerEventSource::timerEventSource(this, &MarbleBattery::requestAction);
         refresh = IOTimerEventSource::timerEventSource(this, &MarbleBattery::refreshAction);
         gaugeTimer = IOTimerEventSource::timerEventSource(this, &MarbleBattery::gaugeAction);
+        authTimer = IOTimerEventSource::timerEventSource(this, &MarbleBattery::authAction);
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &MarbleBattery::ucsiAction);
-        if (!loop || !ringLock || !inbox || !request || !refresh || !gaugeTimer || !ucsiTimer || loop->addEventSource(inbox) != kIOReturnSuccess ||
+        if (!loop || !ringLock || !inbox || !request || !refresh || !gaugeTimer || !ucsiTimer || !authTimer || loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
             loop->addEventSource(gaugeTimer) != kIOReturnSuccess ||
+            loop->addEventSource(authTimer) != kIOReturnSuccess ||
             loop->addEventSource(ucsiTimer) != kIOReturnSuccess)
             return false;
         unsigned hudArg = 0;
@@ -723,7 +936,9 @@ public:
         channel = marble_adsp_channel ? marble_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &client, this) : nullptr;
         if (!channel) return false;
         native_battery_stats[0] = 2;
+        IOSimpleLockLock(gaugeLock);
         gaugeInbox = inbox;
+        IOSimpleLockUnlock(gaugeLock);
         return true;
     }
 };

@@ -3,7 +3,7 @@
  * opcode); a property read is a request {battery 0, property, 0} answered by {property, value, result}; the DSP also sends notifications
  * when something changed. This is the message codec, the refresh cycle (one request in flight, the next one only when it is answered
  * or the owner's timer gives up on it) and the mapping to what iOS reads from a power source. No I/O, no waits: the owner sends the
- * bytes and feeds back what arrives. Charging itself stays with the DSP firmware; the one setting written here is the USB input current
+ * bytes and feeds back what arrives. Charging itself stays with the DSP firmware; the host reports panel state and sets the USB input current
  * limit on a computer's port, which the firmware keeps low until the host side asks for more (as a USB device stack does once the
  * port configured it). */
 #ifndef MARBLE_BATTMGR_H
@@ -29,7 +29,8 @@ enum {
     BmStatus, BmPresent, BmCapacity, BmVoltage, BmCurrent, BmTemperature, BmCharge,
     BmUsbOnline, BmUsbType, BmUsbVoltage, BmUsbCurrent, BmTimeToEmpty, BmTimeToFull,
     BmFull, BmDesign, BmCycles, BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType,
-    BmThermalLevel, BmChargeCurrent, BmUsbTypecCompliant, BmFields
+    BmThermalLevel, BmChargeCurrent, BmUsbTypecCompliant, BmRealType, BmAuthentic, BmPdVerified,
+    BmGaugeRemaining, BmGaugeFull, BmGaugeSoh, BmGaugeRsoc, BmGaugeFast, BmFields
 };
 
 typedef struct {
@@ -50,6 +51,11 @@ typedef struct {
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
     uint32_t source_known,source_firmware_owned,source_limit_ua;
+    /* Optional XM monitor commands share the ordinary request deadline. */
+    uint8_t blank_pending, blank_sent, blank_acked, monitor_due, monitor_flight;
+    uint8_t blank_failures, monitor_failures;
+    uint32_t blank_updates, monitor_updates;
+    int32_t monitor_temp;
     uint32_t source_voltage_fault, source_voltage_low_count;
 } MarbleBattmgr;
 
@@ -72,6 +78,9 @@ typedef struct {
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4, BmSampleDone = 5};
 
 void marble_battmgr_init(MarbleBattmgr *b);
+void marble_battmgr_monitor(MarbleBattmgr *b, int blank);
+/* Conservative CPU/GPU thermal input in centi-C, independent of charge policy. */
+int marble_battmgr_thermal_sample(const MarbleBattmgr *b, int standard, uint64_t age_ms);
 /* Negotiated source budget. Higher Type-C requests require firmware's
  * compliance flag; PD and source-role charging stay firmware-owned. */
 void marble_battmgr_source_budget(MarbleBattmgr *b,uint32_t known,uint32_t firmware_owned,uint32_t budget_ua);
