@@ -93,6 +93,18 @@ static void migrateSeedIdleFlags(void)
 - (void)_wakeScreenForTapToWake;
 @end
 
+// Both tap and lift must rearm the Cover Sheet idle timer. A direct
+// programmatic backlight transition leaves SBDashBoardScreenOff asserted.
+BOOL marbleWakeLockScreen(void)
+{
+    Class cls = objc_lookUpClass("SBLockScreenManager");
+    if (![cls respondsToSelector:@selector(sharedInstanceForMainDisplayIfExists)]) return NO;
+    id manager = [(Class<MarbleLockScreenManager>)cls sharedInstanceForMainDisplayIfExists];
+    if (![manager respondsToSelector:@selector(_wakeScreenForTapToWake)]) return NO;
+    [(id<MarbleLockScreenManager>)manager _wakeScreenForTapToWake];
+    return YES;
+}
+
 @protocol MarbleSpringBoardApplication
 + (id)sharedApplication;
 - (void)_simulateLockButtonPress;
@@ -108,11 +120,7 @@ static void sideButtonMessage(void *context, io_service_t service, natural_t mes
     (void)service;
     (void)argument;
     if (message == kMarbleDisplayWakeMessage) {
-        Class cls = objc_lookUpClass("SBLockScreenManager");
-        if (![cls respondsToSelector:@selector(sharedInstanceForMainDisplayIfExists)]) return;
-        id manager = [(Class<MarbleLockScreenManager>)cls sharedInstanceForMainDisplayIfExists];
-        if ([manager respondsToSelector:@selector(_wakeScreenForTapToWake)])
-            [(id<MarbleLockScreenManager>)manager _wakeScreenForTapToWake];
+        marbleWakeLockScreen();
     } else if (message == kMarbleDisplayLockMessage) {
         Class cls = objc_lookUpClass("SpringBoard");
         if (![cls respondsToSelector:@selector(sharedApplication)]) return;

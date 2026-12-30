@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #import <IOKit/IOKitLib.h>
 #include "MarbleBrightnessPolicy.h"
+#include "MarbleDisplayEvents.h"
 #include <mach/mach_time.h>
 static io_service_t motionService;
 static io_object_t motionInterest;
@@ -68,14 +69,7 @@ static unsigned motionRaise(void) {
     SEL isOn=sel_registerName("screenIsOn");
     if (signature(class_getInstanceMethod(object_getClass(bc),isOn),'B',0,"") &&
         ((BOOL(*)(id,SEL))objc_msgSend)(bc,isOn)) return 3;
-    SEL sel=sel_registerName("turnOnScreenFullyWithBacklightSource:");
-    Method m=class_getInstanceMethod(object_getClass(bc),sel);
-    if (signature(m,'v',1,"q") || signature(m,'v',1,"Q"))
-        ((void(*)(id,SEL,NSInteger))objc_msgSend)(bc,sel,1);
-    else if (signature(m,'v',1,"i") || signature(m,'v',1,"I"))
-        ((void(*)(id,SEL,int))objc_msgSend)(bc,sel,1);
-    else return 2;
-    return 0;
+    return marbleWakeLockScreen() ? 0 : 2;
 }
 // 24B119 DisplayModule uses these same BackBoardServices calls for its slider.
 // A transaction owns exactly one update. Do not change auto-brightness settings.
