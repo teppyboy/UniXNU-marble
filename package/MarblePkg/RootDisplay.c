@@ -250,6 +250,7 @@ STATIC BOOLEAN PanelRefresh(UINT32 Hz) {
    * asynchronous (0x10), so trigger DMA, commit timing, then await DMA done. */
   UINT32 Vfp=Hz==60?2416:Hz==90?812:Hz==120?16:0;
   if (!Vfp || mPanelAsleep) return FALSE;
+  if (Hz==mPanelHz) return TRUE;
   volatile UINT32 *Mdp=(VOID *)(UINTN)0xae00000,*Dsi=(VOID *)(UINTN)0xae94000;
   CONST UINT32 Intf=0x36000,Total=2400+12+4+Vfp;
   UINT32 Htotal=Mdp[(Intf+8)/4]>>16,OldPeriod=Mdp[(Intf+0xc)/4];

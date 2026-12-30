@@ -71,7 +71,7 @@ static uint64_t nativeCanvasSize;
 // [5] latch total (us, for the mean), [6] surfaces let go, [7] swaps that fell back to the copy, [8] flips back to the boot memory,
 // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
 // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
-extern "C" {volatile uint32_t native_legacy_direct[14];}
+extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint32_t native_legacy_hud_pacing[6];}
 // Number of owner-idle swaps accepted after the submission grace window.
 extern "C" {volatile uint32_t native_legacy_owner_idle_swaps; volatile uint32_t native_legacy_surf_fences[4]; volatile uint32_t native_legacy_ubwc_stats[6]; volatile uint64_t native_legacy_direct_pas[MarbleDisplay::slots];}
 extern "C" bool native_legacy_is_direct_surface_pa(uint64_t pa) {
@@ -94,6 +94,7 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __at
 extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
 extern "C" bool native_adreno_owner_fences(int32_t,uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *) __attribute__((weak_import));
+extern "C" bool native_adreno_surface_gen(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t *) __attribute__((weak_import));
 extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) __attribute__((weak_import));
 extern "C" void native_adreno_arm_display_watch(uint32_t,uint32_t,uint32_t,bool) __attribute__((weak_import));
 extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
@@ -235,7 +236,30 @@ extern volatile uint32_t marble_scanout_scaler[5], marble_display_transfers;
 extern volatile uint64_t native_gop_gpu_completions, native_gop_gpu_failures;
 extern unsigned marble_primary_ui_exit_count[2];
 extern volatile uint32_t native_adreno_method_stats[22][4];
+extern volatile uint64_t native_adreno_wait_outer[5] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_fence_wake[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_retire_unlocked[4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_job_time[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_long_jobs[8][8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_unstick[15] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_switch_count __attribute__((weak_import));
+extern volatile uint32_t native_adreno_switch_timeouts __attribute__((weak_import));
+extern volatile uint32_t native_adreno_preempt_nudges __attribute__((weak_import));
+extern volatile uint32_t native_adreno_stall_hang __attribute__((weak_import));
+extern volatile uint32_t native_adreno_stall[24] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_render_progress[6] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_recovery[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_bo_memory[8] __attribute__((weak_import));
+extern char native_adreno_ws_report[64] __attribute__((weak_import));
+extern char native_adreno_cs_report[64] __attribute__((weak_import));
+extern char native_adreno_cs_info[64] __attribute__((weak_import));
+extern char native_adreno_cs_hex[512] __attribute__((weak_import));
 extern uint64_t marbleLastTouch __attribute__((weak_import));
+unsigned native_marble_get_max_refresh_hz(void) __attribute__((weak_import));
+void native_legacy_refresh_changed(unsigned hz);
 }
 class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     OSDeclareDefaultStructors(NativeLegacyDisplay)
@@ -608,6 +632,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     friend void native_legacy_direct_snapshot(void);
     friend uint32_t native_legacy_console_handoff(void);
     friend void native_legacy_direct_resumed(void);
+    friend void native_legacy_refresh_changed(unsigned hz);
     bool submitDirect(DirectFrame frame, const OriginalLegacySwapRequest *request) {
         if(armed.valid())return false;
         // The IRQ enable and native_gop_direct_begin use the same scanout lock.
@@ -652,6 +677,110 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if (frame.slot >= 0) {
             ++native_legacy_direct[0];
             stat(9);
+            struct SeenSurfaceGen { uint64_t pa; uint64_t gen; };
+            static SeenSurfaceGen seenSurf[16] = {};
+            static unsigned seenCursor = 0;
+            static uint64_t lastGeomKey = 0, lastPrimaryGeomKey = 0, lastContentAbs = 0;
+            static uint32_t lastContentSubmits = 0;
+            auto markNewSurfaceGen = [](uint64_t pa, uint64_t gen) -> bool {
+                for (unsigned s = 0; s < 16; ++s) {
+                    if (seenSurf[s].pa == pa) {
+                        if (seenSurf[s].gen == gen) return false;
+                        seenSurf[s].gen = gen;
+                        return true;
+                    }
+                }
+                seenSurf[seenCursor & 15u] = {pa, gen};
+                ++seenCursor;
+                return true;
+            };
+            auto hashMix = [](uint64_t h, uint64_t v) -> uint64_t {
+                return (h ^ v) * 1099511628211ULL;
+            };
+            uint64_t geomKey = 14695981039346656037ULL;
+            uint64_t primaryGeomKey = 0, bestArea = 0;
+            int primaryIdx = -1;
+            bool anyGenSampled = false, anyGenNew = false, primaryGenNew = false;
+            auto checkPlane = [&](int slot, uint32_t fmt, uint32_t stride, const native_dpu::Geometry &g, int idx) {
+                uint64_t pk = 14695981039346656037ULL;
+                pk = hashMix(pk, (uint64_t(g.sx) << 32) | g.sy);
+                pk = hashMix(pk, (uint64_t(g.sw) << 32) | g.sh);
+                pk = hashMix(pk, (uint64_t(g.dx) << 32) | g.dy);
+                pk = hashMix(pk, (uint64_t(g.dw) << 32) | g.dh);
+                pk = hashMix(pk, (uint64_t(fmt) << 32) | stride);
+                geomKey = hashMix(geomKey, pk);
+                const uint64_t area = uint64_t(g.dw) * uint64_t(g.dh);
+                if (area >= bestArea) {
+                    bestArea = area;
+                    primaryGeomKey = pk;
+                    primaryIdx = idx;
+                    primaryGenNew = false;
+                }
+                if (&native_adreno_surface_gen && slot >= 0 && slot < int(kDirectSlots)) {
+                    const DirectSlot &ds = directSlots[slot];
+                    const bool comp = ds.iovaIsComp && ds.ubwcActive && ds.compDesc;
+                    const uint64_t fpa = comp ? ds.compFirstPa : ds.physical;
+                    const uint64_t mpa = comp ? ds.compMidPa : ds.midPa;
+                    const uint64_t lpa = comp ? ds.compLastPa : ds.lastPa;
+                    const uint64_t len = comp ? uint64_t(ds.compDesc->getLength())
+                                              : (ds.memory ? uint64_t(ds.memory->getLength()) : 0ULL);
+                    uint64_t gen = 0;
+                    if (fpa && len && native_adreno_surface_gen(fpa, mpa, lpa, len, &gen)) {
+                        anyGenSampled = true;
+                        const bool changed = markNewSurfaceGen(fpa, gen);
+                        if (changed) {
+                            anyGenNew = true;
+                            if (idx == primaryIdx) primaryGenNew = true;
+                        }
+                    }
+                }
+            };
+            if (frame.scene.active) {
+                geomKey = hashMix(geomKey, frame.scene.background);
+                for (unsigned i = 0; i < MarbleDisplay::layers; ++i) {
+                    const auto &p = frame.scene.plane[i];
+                    if (p.slot < 0) continue;
+                    checkPlane(p.slot, p.format, p.stride, p.geom, int(i));
+                }
+            } else {
+                native_dpu::Geometry g{};
+                g.sw = frame.width; g.sh = frame.height;
+                g.dw = frame.width; g.dh = frame.height;
+                checkPlane(frame.slot, 0u, frame.stride, g, 0);
+            }
+            const uint32_t curSubmits = native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
+            const bool geomChanged = (geomKey != lastGeomKey);
+            const bool primaryGeomChanged = (primaryGeomKey != lastPrimaryGeomKey);
+            const bool isNewContent = geomChanged || anyGenNew || (!anyGenSampled && curSubmits != lastContentSubmits);
+            if (!primaryGeomChanged && !primaryGenNew && anyGenSampled)
+                __atomic_add_fetch(&native_legacy_hud_pacing[5], 1u, __ATOMIC_RELAXED);
+            if (isNewContent) {
+                const uint64_t nowAbs = mach_absolute_time();
+                if (lastContentAbs && nowAbs > lastContentAbs) {
+                    uint64_t gapNs = 0;
+                    absolutetime_to_nanoseconds(nowAbs - lastContentAbs, &gapNs);
+                    const uint64_t gapUs = gapNs / 1000ULL;
+                    if (gapUs <= 2000000ULL) {
+                        const uint32_t g = uint32_t(gapUs);
+                        uint32_t prev = __atomic_load_n(&native_legacy_hud_pacing[1], __ATOMIC_RELAXED);
+                        while (g > prev && !__atomic_compare_exchange_n(&native_legacy_hud_pacing[1], &prev, g,
+                               true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                        const uint32_t missThreshUs = vsyncHz >= 100u ? 11500u : 19500u;
+                        const uint32_t jankThreshUs = vsyncHz >= 100u ? 17000u : 25000u;
+                        if (g >= missThreshUs)
+                            __atomic_add_fetch(&native_legacy_hud_pacing[4], 1u, __ATOMIC_RELAXED);
+                        if (g >= jankThreshUs)
+                            __atomic_add_fetch(&native_legacy_hud_pacing[3], 1u, __ATOMIC_RELAXED);
+                    }
+                }
+                lastContentAbs = nowAbs;
+                lastGeomKey = geomKey;
+                lastPrimaryGeomKey = primaryGeomKey;
+                lastContentSubmits = curSubmits;
+                __atomic_add_fetch(&native_legacy_hud_pacing[0], 1u, __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&native_legacy_hud_pacing[2], 1u, __ATOMIC_RELAXED);
+            }
         }
         if(gopHwVblank && !trackEdge)sheng_dpu_vblank_arm(true);
         if(gopVsyncPll && (frame.scene.active || frame.slot>=0))armLatchTimer(true);
@@ -1138,7 +1267,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(!sampled && fenceSurfMode) {
                 // Preserve the two producer targets while the GPU lock is held.
                 ++native_legacy_fence_fast[1];
-                fenceTimer->setTimeoutUS(200);
+                fenceTimer->setTimeoutUS(500);
                 return false;
             }
             if(sampled) {
@@ -1164,7 +1293,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                     if(r0Done && r1Done) {
                         traceGpuComplete=true;
                         if(!fenceSince)++native_legacy_surf_fences[2];
-                        else note(3,-1,request);
+                        else {
+                            note(3,-1,request);
+                            uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
+                            const uint32_t us=uint32_t(ns/1000);
+                            native_legacy_direct[10]=native_legacy_direct[10]+us;
+                            if(us>native_legacy_direct[11])native_legacy_direct[11]=us;
+                            if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;
+                        }
                         cancelFenceWait();
                         return true;
                     }
@@ -1238,9 +1374,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         } else {
             // Global retirement wakes the work loop early. The owner query
             // remains authoritative when unrelated work holds the other ring.
-            if(fenceWakeSource && known && fenceCaptured && fenceTarget)
+            const bool wakeArmed = fenceWakeSource && known && fenceCaptured && fenceTarget;
+            if(wakeArmed)
                 native_adreno_arm_display_watch(0,0,fenceTarget,false);
-            fenceTimer->setTimeoutUS(fenceSlow?8000:200);
+            fenceTimer->setTimeoutUS(wakeArmed ? 8000 : (fenceSlow?8000:200));
         }
         return false;
     }
@@ -1378,8 +1515,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             native_legacy_vsync_notify(this,now,cont>delay?cont-delay:cont,vsyncInterval);
             native_legacy_vsync_observed(1,vsyncHz);
             vsyncNext=now+vsyncInterval;
-            // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
-            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+            // Keep software timer strictly as a watchdog fallback while HW VBlank drives vsync.
+            uint64_t wd=0;nanoseconds_to_absolutetime(vsyncHz<=60u?35000000ull:25000000ull,&wd);
             vsyncTimer->wakeAtTime(now+wd);
 
         } else if(vsyncArmed && !vsyncWanted()) {
@@ -1396,7 +1533,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
         if(gopHwVblank) {
             sheng_dpu_vblank_arm(true);
-            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+            uint64_t wd=0;nanoseconds_to_absolutetime(vsyncHz<=60u?35000000ull:25000000ull,&wd);
             vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
         } else {
             vsyncTimer->wakeAtTime(vsyncNext);
@@ -1423,7 +1560,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
         native_legacy_vsync_observed(1,vsyncHz);
         if(gopHwVblank && !sheng_dpu_vblank_faulted()) {
-            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
+            uint64_t wd=0;nanoseconds_to_absolutetime(vsyncHz<=60u?35000000ull:25000000ull,&wd);
             vsyncNext=now+vsyncInterval;vsyncArmed=true;vsyncTimer->wakeAtTime(now+wd);
             return;
         }
@@ -1564,6 +1701,170 @@ public:
         self->setProperty("NativeUbwcFlips", native_legacy_ubwc_stats[0], 32);
         self->setProperty("NativeUbwcDataErr", native_legacy_ubwc_stats[2], 32);
         self->setProperty("NativeUbwcMetaErr", native_legacy_ubwc_stats[3], 32);
+        self->setProperty("NativeDisplayWaitCnt", native_legacy_direct[9], 32);
+        self->setProperty("NativeDisplayWaitSumUs", native_legacy_direct[10], 32);
+        self->setProperty("NativeDisplayWaitMaxUs", native_legacy_direct[11], 32);
+        self->setProperty("NativeDisplayWaitOver8ms", native_legacy_direct[13], 32);
+        self->setProperty("NativeLatchOver50ms", native_legacy_direct[3], 32);
+        self->setProperty("NativeLatchMaxUs", native_legacy_direct[4], 32);
+        self->setProperty("NativeLatchSumUs", native_legacy_direct[5], 32);
+        self->setProperty("NativeSwapDelayMaxUs", native_legacy_swapstat[13], 32);
+        self->setProperty("NativeSwapDelaySumUs", native_legacy_swapstat[14], 32);
+        self->setProperty("NativeSwapMaxDepth", native_legacy_swapstat[15], 32);
+        self->setProperty("NativeSwapKicks", native_legacy_swapstat[1], 32);
+        self->setProperty("NativeSwapBusyKicks", native_legacy_swapstat[2], 32);
+        self->setProperty("NativeSwapLatchBusy", native_legacy_swapstat[5], 32);
+        self->setProperty("NativeSurfFenceReset", native_legacy_surf_fences[3], 32);
+        self->setProperty("NativeSlotMaps", native_legacy_direct[1], 32);
+        self->setProperty("NativeSlotEvicts", native_legacy_direct[6], 32);
+        self->setProperty("NativeHudContent", native_legacy_hud_pacing[0], 32);
+        self->setProperty("NativeHudDup", native_legacy_hud_pacing[2], 32);
+        self->setProperty("NativeHudJank", native_legacy_hud_pacing[3], 32);
+        self->setProperty("NativeHudMiss", native_legacy_hud_pacing[4], 32);
+        self->setProperty("NativeHudPrimaryDup", native_legacy_hud_pacing[5], 32);
+        if (&native_adreno_wait_outer) {
+            self->setProperty("NativeWaitCalls", native_adreno_wait_outer[0], 64);
+            self->setProperty("NativeWaitSumUs", native_adreno_wait_outer[1], 64);
+            self->setProperty("NativeWaitPauses", native_adreno_wait_outer[2], 64);
+            self->setProperty("NativeWaitMaxUs", native_adreno_wait_outer[3], 64);
+            self->setProperty("NativeWaitLockFree", native_adreno_wait_outer[4], 64);
+        }
+        if (&native_adreno_fence_wake) {
+            self->setProperty("NativeFenceIrqs", native_adreno_fence_wake[0], 64);
+            self->setProperty("NativeFenceTsIrqs", native_adreno_fence_wake[1], 64);
+            self->setProperty("NativeFencePasses", native_adreno_fence_wake[2], 64);
+            self->setProperty("NativeFenceWoken", native_adreno_fence_wake[3], 64);
+            self->setProperty("NativeFenceSlept", native_adreno_fence_wake[4], 64);
+            self->setProperty("NativeFenceTimeouts", native_adreno_fence_wake[5], 64);
+        }
+        if (&native_adreno_retire_unlocked) {
+            self->setProperty("NativeRetireRuns", native_adreno_retire_unlocked[0], 64);
+            self->setProperty("NativeRetireAcquires", native_adreno_retire_unlocked[1], 64);
+            self->setProperty("NativeRetireSleeps", native_adreno_retire_unlocked[2], 64);
+            self->setProperty("NativeRetireInline", native_adreno_retire_unlocked[3], 64);
+        }
+        if (&native_adreno_job_time) {
+            self->setProperty("NativeJobTimed", native_adreno_job_time[0], 32);
+            self->setProperty("NativeJobOver8ms", native_adreno_job_time[2], 32);
+            self->setProperty("NativeJobOver16ms", native_adreno_job_time[3], 32);
+            self->setProperty("NativeJobOver33ms", native_adreno_job_time[4], 32);
+            self->setProperty("NativeJobOver100ms", native_adreno_job_time[5], 32);
+            self->setProperty("NativeJobMaxUs", native_adreno_job_time[6], 32);
+        }
+        if (&native_adreno_long_jobs) {
+            unsigned best = 0;
+            for (unsigned i = 1; i < 8; ++i)
+                if (native_adreno_long_jobs[i][1] > native_adreno_long_jobs[best][1]) best = i;
+            const uint64_t h = native_adreno_long_jobs[best][0];
+            const uint64_t o = native_adreno_long_jobs[best][3];
+            char lbuf[128];
+            snprintf(lbuf, sizeof(lbuf), "f=%u r=%u p=%d src=%u rep=%u us=%llu ib=%llu pid=%u lvl=%u wait=%llu",
+                     uint32_t(h), uint32_t((h >> 40) & 0xfu), int((h >> 44) & 0xffu) - 1,
+                     uint32_t((h >> 52) & 0xfu), uint32_t((h >> 56) & 0xfu),
+                     (unsigned long long)native_adreno_long_jobs[best][1],
+                     (unsigned long long)native_adreno_long_jobs[best][2],
+                     uint32_t(o), uint32_t((o >> 40) & 0xffffu),
+                     (unsigned long long)native_adreno_long_jobs[best][6]);
+            self->setProperty("NativeLongJob", lbuf);
+        }
+        {
+            char dbuf[160];
+            snprintf(dbuf, sizeof(dbuf), "sw=%u swto=%u nudge=%u hang=%u rec=%u/%u unstick=%u/%u/%u/%u lvl=%u bo=%u,%u,%u sf=%u,%u,%u,%u",
+                     &native_adreno_switch_count ? uint32_t(native_adreno_switch_count) : 0u,
+                     &native_adreno_switch_timeouts ? uint32_t(native_adreno_switch_timeouts) : 0u,
+                     &native_adreno_preempt_nudges ? uint32_t(native_adreno_preempt_nudges) : 0u,
+                     &native_adreno_stall_hang ? uint32_t(native_adreno_stall_hang) : 0u,
+                     &native_adreno_recovery ? uint32_t(native_adreno_recovery[0]) : 0u,
+                     &native_adreno_recovery ? uint32_t(native_adreno_recovery[1]) : 0u,
+                     &native_adreno_unstick ? uint32_t(native_adreno_unstick[0]) : 0u,
+                     &native_adreno_unstick ? uint32_t(native_adreno_unstick[4]) : 0u,
+                     &native_adreno_unstick ? uint32_t(native_adreno_unstick[8] + native_adreno_unstick[9] + native_adreno_unstick[10] + native_adreno_unstick[11]) : 0u,
+                     &native_adreno_unstick ? uint32_t(native_adreno_unstick[12]) : 0u,
+                     &native_gpu_dcvs ? uint32_t(native_gpu_dcvs[1]) : 0u,
+                     &native_adreno_bo_memory ? uint32_t(native_adreno_bo_memory[0]) : 0u,
+                     &native_adreno_bo_memory ? uint32_t(native_adreno_bo_memory[1]) : 0u,
+                     &native_adreno_bo_memory ? uint32_t(native_adreno_bo_memory[2]) : 0u,
+                     uint32_t(native_legacy_surf_fences[0]),
+                     uint32_t(native_legacy_surf_fences[1]),
+                     uint32_t(native_legacy_surf_fences[2]),
+                     uint32_t(native_legacy_surf_fences[3]));
+            self->setProperty("NativeGpuDiag", dbuf);
+        }
+        if (&native_adreno_stall) {
+            char hbuf[224];
+            snprintf(hbuf, sizeof(hbuf),
+                     "f=%u to=%u rbbm=%x,%x,%x,%x int=%x fault=%x is=%x prot=%x rw=%x/%x ib=%x,%x,%x,%x,%x,%x bv=%x,%x,%x,%x,%x,%x",
+                     uint32_t(native_adreno_stall[0]), uint32_t(native_adreno_stall[1]),
+                     uint32_t(native_adreno_stall[2]), uint32_t(native_adreno_stall[3]),
+                     uint32_t(native_adreno_stall[4]), uint32_t(native_adreno_stall[5]),
+                     uint32_t(native_adreno_stall[6]), uint32_t(native_adreno_stall[7]),
+                     uint32_t(native_adreno_stall[8]), uint32_t(native_adreno_stall[9]),
+                     uint32_t(native_adreno_stall[10]), uint32_t(native_adreno_stall[11]),
+                     uint32_t(native_adreno_stall[12]), uint32_t(native_adreno_stall[13]),
+                     uint32_t(native_adreno_stall[14]), uint32_t(native_adreno_stall[15]),
+                     uint32_t(native_adreno_stall[16]), uint32_t(native_adreno_stall[17]),
+                     uint32_t(native_adreno_stall[18]), uint32_t(native_adreno_stall[19]),
+                     uint32_t(native_adreno_stall[20]), uint32_t(native_adreno_stall[21]),
+                     uint32_t(native_adreno_stall[22]), uint32_t(native_adreno_stall[23]));
+            self->setProperty("NativeHangSnap", hbuf);
+        }
+        if (&native_adreno_recovery_fault) {
+            char fbuf[96];
+            snprintf(fbuf, sizeof(fbuf), "n=%u fsr=%x far=%x:%x fsynr=%x",
+                     uint32_t(native_adreno_recovery_fault[0]),
+                     uint32_t(native_adreno_recovery_fault[1]),
+                     uint32_t(native_adreno_recovery_fault[3]),
+                     uint32_t(native_adreno_recovery_fault[2]),
+                     uint32_t(native_adreno_recovery_fault[4]));
+            self->setProperty("NativeSmmuFault", fbuf);
+        }
+        if (&native_adreno_render_progress) {
+            char pbuf[96];
+            snprintf(pbuf, sizeof(pbuf), "f=%u pix=%u d=%u ok=%u okf=%u okd=%u",
+                     uint32_t(native_adreno_render_progress[0]),
+                     uint32_t(native_adreno_render_progress[1]),
+                     uint32_t(native_adreno_render_progress[2]),
+                     uint32_t(native_adreno_render_progress[3]),
+                     uint32_t(native_adreno_render_progress[4]),
+                     uint32_t(native_adreno_render_progress[5]));
+            self->setProperty("NativeRenderProg", pbuf);
+        }
+        if (&native_adreno_submit_us) {
+            char sbuf[128];
+            snprintf(sbuf, sizeof(sbuf), "n=%llu p1=%llu p2=%llu p3=%llu p4=%llu p5=%llu tot=%llu",
+                     (unsigned long long)native_adreno_submit_us[0],
+                     (unsigned long long)native_adreno_submit_us[1],
+                     (unsigned long long)native_adreno_submit_us[2],
+                     (unsigned long long)native_adreno_submit_us[3],
+                     (unsigned long long)native_adreno_submit_us[4],
+                     (unsigned long long)native_adreno_submit_us[5],
+                     (unsigned long long)native_adreno_submit_us[6]);
+            self->setProperty("NativeSubmitUs", sbuf);
+        }
+        if (&native_adreno_ws_report) {
+            char tmp[64];
+            memcpy(tmp, native_adreno_ws_report, 63);
+            tmp[63] = 0;
+            self->setProperty("NativeMetalWsReport", tmp);
+        }
+        if (&native_adreno_cs_report) {
+            char tmp[64];
+            memcpy(tmp, native_adreno_cs_report, 63);
+            tmp[63] = 0;
+            self->setProperty("NativeMetalCsReport", tmp);
+        }
+        if (&native_adreno_cs_info) {
+            char tmp[64];
+            memcpy(tmp, native_adreno_cs_info, 63);
+            tmp[63] = 0;
+            self->setProperty("NativeMetalCsInfo", tmp);
+        }
+        if (&native_adreno_cs_hex) {
+            char tmp[512];
+            memcpy(tmp, native_adreno_cs_hex, 511);
+            tmp[511] = 0;
+            self->setProperty("NativeMetalCsHex", tmp);
+        }
         return IOMobileFramebufferLegacy::serializeProperties(serializer);
     }
     void gpuCopied(uint64_t tag) {
@@ -1742,18 +2043,17 @@ public:
     // variable refresh, so sheng-vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
-        unsigned hz=native_legacy_refresh_hz();
+        unsigned hz=(&native_marble_get_max_refresh_hz && native_marble_get_max_refresh_hz())
+            ? native_marble_get_max_refresh_hz() : native_legacy_refresh_hz();
         if(hz<=60 || hz>240)return true;
-        unsigned locked=0;PE_parse_boot_argn("sheng-vsync-fixed",&locked,sizeof(locked));
         const uint64_t interval=(1ull<<32)/hz;
         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
         words[0]=interval;words[1]=machTime;
-        // The DPU continues scanning at the panel rate. The compositor can
-        // hold a frame for up to four scans, with no panel mode switch.
-        unsigned power=0;PE_parse_boot_argn("marble-power",&power,sizeof(power));
-        if(power==1 && hz==120 && !fixed) {
-            words[2]=interval*4;words[3]=machTime*4;
-        } else if(fixed || locked==1){words[2]=interval;words[3]=machTime;}
+        // Report a fixed min==max interval matching the panel's real scan rate so
+        // QuartzCore does not run its proprietary APT 30-120 Hz pacing machine against
+        // our discrete LTPS backend (which dropped frames to 37-55 Hz with supports-apt=1).
+        // MarbleVrr owns physical 60/90/120 Hz switching cleanly.
+        words[2]=interval;words[3]=machTime;
         native_legacy_vsync_observed(5,hz);
         return true;
     }
@@ -2237,6 +2537,37 @@ extern "C" void native_legacy_direct_snapshot(void) {
     };
     if(IOWorkLoop *loop=display->getWorkLoop())loop->runAction(capture,display);
     else capture(display,nullptr,nullptr,nullptr,nullptr);
+}
+extern "C" void native_legacy_refresh_changed(unsigned hz) {
+    NativeLegacyDisplay *display=gDirectDisplay;
+    if(!display || (hz!=60u && hz!=90u && hz!=120u))return;
+    auto update=[](OSObject *owner,void *arg,void *,void *,void *)->IOReturn {
+        auto *self=static_cast<NativeLegacyDisplay *>(owner);
+        const unsigned nextHz=unsigned(uintptr_t(arg));
+        const unsigned prevHz=self->vsyncHz;
+        self->vsyncHz=nextHz;
+        nanoseconds_to_absolutetime(1000000000ull/nextHz,&self->vsyncInterval);
+        nanoseconds_to_absolutetime(500000ull,&self->vsyncPllMaxSlew);
+        if(self->vsyncInterval && self->vsyncPllMaxSlew>self->vsyncInterval/4)
+            self->vsyncPllMaxSlew=self->vsyncInterval/4;
+        self->period.reset();
+        self->lastHardwareEdge=0;
+        self->vsyncPllAnchor=0;
+        if(nextHz>prevHz)self->lastVsyncSent=0;
+        self->latchCoarseWake=false;
+        self->vsyncNext=mach_absolute_time()+self->vsyncInterval;
+        native_legacy_vsync_observed(4,nextHz);
+        if(self->vsyncTimer && self->vsyncArmed && !native_gop_scanout_is_parked()) {
+            uint64_t wd=0;nanoseconds_to_absolutetime(nextHz<=60u?35000000ull:25000000ull,&wd);
+            if(self->gopHwVblank && !sheng_dpu_vblank_faulted())
+                self->vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
+            else self->vsyncTimer->wakeAtTime(self->vsyncNext);
+        }
+        return kIOReturnSuccess;
+    };
+    if(IOWorkLoop *loop=display->getWorkLoop())
+        loop->runAction(update,display,reinterpret_cast<void *>(uintptr_t(hz)));
+    else update(display,reinterpret_cast<void *>(uintptr_t(hz)),nullptr,nullptr,nullptr);
 }
 extern "C" void native_legacy_direct_resumed(void) {
     NativeLegacyDisplay *display=gDirectDisplay;

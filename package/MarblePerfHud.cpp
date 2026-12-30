@@ -25,10 +25,14 @@ extern volatile int32_t native_battery_stats[16];
 extern volatile int32_t native_charger_stats[16];
 extern volatile uint32_t marble_display_transfers;
 extern volatile uint32_t native_legacy_direct[14];
+extern volatile uint32_t native_legacy_hud_pacing[6];
+extern volatile uint32_t native_adreno_method_stats[22][4];
 extern volatile uint32_t marble_cpu_dvfs_diag[16];
 extern volatile uint32_t marble_cpu_thermal_diag[16];
 extern volatile uint64_t marble_gpu_idle_power[16];
 extern volatile uint32_t native_gpu_dcvs[15];
+extern volatile uint32_t marble_low_power_mode __attribute__((weak_import));
+extern volatile uint32_t marble_limit_frame_rate __attribute__((weak_import));
 }
 
 namespace {
@@ -65,9 +69,18 @@ volatile uint32_t gHudIova[2] = {0, 0};
 volatile uint32_t gHudFront = 0;
 volatile uint32_t gHudStage = 6;
 volatile uint32_t gHudUpdates = 0;
+volatile uint32_t gHudSkips = 0;
+volatile uint32_t gHudLastCtl = 0;
 volatile uint32_t gHudX = 24;
 volatile uint32_t gHudY = 172;
 volatile uint32_t gHudLastFps10 = 0;
+volatile uint32_t gHudLastLow10 = 0;
+volatile uint32_t gHudLastMaxGapUs = 0;
+volatile uint32_t gHudLastSubHz = 0;
+volatile uint32_t gHudLastDupHz = 0;
+volatile uint32_t gHudLastJank = 0;
+volatile uint32_t gHudLastMiss = 0;
+volatile uint32_t gHudLastPrimaryDup = 0;
 volatile uint32_t gHudLastVb10 = 0;
 volatile int32_t gHudLastBatMw = 0;
 volatile int32_t gHudLastUsbMw = 0;
@@ -257,7 +270,8 @@ static void drawCard(uint32_t *px) {
 }
 
 struct Telemetry {
-    uint32_t fps10, vb10, panelHz;
+    uint32_t fps10, low10, maxGapMs, subHz, vb10, panelHz;
+    uint8_t lpm, lim;
     int32_t batPct, batMv, batMa, batTempC10, batMw;
     bool external, charging, full;
     int32_t usbMv, usbMa, usbMw;
@@ -284,7 +298,10 @@ static void renderHud(uint32_t *px, const Telemetry &t) {
     const Color cCyan   = {96, 204, 255, 255};
 
     // Header row.
-    const Color fpsColor = t.fps10 == 0 ? cMuted : (t.fps10 >= 550 ? cGreen : (t.fps10 >= 300 ? cAmber : cRed));
+    const uint32_t greenFps = t.panelHz >= 100u ? 900u : 520u;
+    const uint32_t amberFps = t.panelHz >= 100u ? 550u : 350u;
+    const Color fpsColor = t.fps10 == 0 ? cMuted : (t.fps10 >= greenFps ? cGreen : (t.fps10 >= amberFps ? cAmber : cRed));
+    const Color lowColor = t.low10 == 0 ? cMuted : (t.low10 >= greenFps ? cGreen : (t.low10 >= amberFps ? cAmber : cRed));
     drawDot(px, 24, 21, 5, t.charging ? cGreen : (t.external ? cCyan : cAmber));
     drawText(px, 36, 14, "MARBLE HUD", cWhite);
 
@@ -301,12 +318,26 @@ static void renderHud(uint32_t *px, const Telemetry &t) {
     if (fill > 0) fillRect(px, bx + 2, by + 2, fill, bh - 4, batBar);
 
     char line[48];
-    // Row 1: Global FPS / VBlank / Panel refresh.
+    // Row 1: Real content FPS, rolling 1.2s worst-gap LOW FPS, GPU submit rate, panel Hz, max gap ms.
     drawText(px, 18, 46, "FPS", cMuted);
-    snprintf(line, sizeof(line), "%3u.%u", t.fps10 / 10u, t.fps10 % 10u);
-    drawText(px, 66, 46, line, fpsColor);
-    snprintf(line, sizeof(line), "VB %3u.%u  PNL %3uHZ", t.vb10 / 10u, t.vb10 % 10u, t.panelHz);
-    drawText(px, 156, 46, line, cCyan);
+    snprintf(line, sizeof(line), "%3u", (t.fps10 + 5u) / 10u);
+    drawText(px, 58, 46, line, fpsColor);
+    drawText(px, 104, 46, "LOW", cMuted);
+    snprintf(line, sizeof(line), "%3u", (t.low10 + 5u) / 10u);
+    drawText(px, 144, 46, line, lowColor);
+    drawText(px, 190, 46, "SUB", cMuted);
+    snprintf(line, sizeof(line), "%3u", t.subHz > 999u ? 999u : t.subHz);
+    drawText(px, 230, 46, line, cWhite);
+    snprintf(line, sizeof(line), "%3uHZ", t.panelHz);
+    drawText(px, 280, 46, line, cCyan);
+    if (t.lpm || t.lim) {
+        const char *tag = (t.lpm && t.lim) ? "CAP" : (t.lpm ? "LPM" : "LIM");
+        drawText(px, 354, 46, tag, t.lpm ? cAmber : cCyan);
+    }
+    snprintf(line, sizeof(line), "%3uM", t.maxGapMs > 999u ? 999u : t.maxGapMs);
+    const uint32_t gapRed = t.panelHz >= 100u ? 17u : 25u;
+    const uint32_t gapAmber = t.panelHz >= 100u ? 12u : 20u;
+    drawText(px, 444, 46, line, t.maxGapMs >= gapRed ? cRed : (t.maxGapMs >= gapAmber ? cAmber : cMuted));
 
     // Row 2: System draw & battery net power.
     drawText(px, 18, 70, "SYS", cMuted);
@@ -479,8 +510,12 @@ static void hudWorker(void *, wait_result_t) {
           gHudX, gHudY, kHudWidth, kHudHeight, gHudIova[0], gHudIova[1]);
 
     uint64_t prevTime = mach_absolute_time();
-    uint32_t prevFrames = native_legacy_direct[0] + marble_display_transfers;
+    uint32_t prevContent = __atomic_load_n(&native_legacy_hud_pacing[0], __ATOMIC_RELAXED);
+    uint32_t prevDup = __atomic_load_n(&native_legacy_hud_pacing[2], __ATOMIC_RELAXED);
+    uint32_t prevSubs = native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
     uint64_t prevVblank = native_marble_vblank_count();
+    uint32_t gapRing[6] = {};
+    unsigned gapIdx = 0;
     Telemetry prevTel{};
     bool hasPrevTel = false;
 
@@ -496,9 +531,14 @@ static void hudWorker(void *, wait_result_t) {
         if (wasParked) {
             wasParked = false;
             prevTime = mach_absolute_time();
-            prevFrames = native_legacy_direct[0] + marble_display_transfers;
+            prevContent = __atomic_load_n(&native_legacy_hud_pacing[0], __ATOMIC_RELAXED);
+            prevDup = __atomic_load_n(&native_legacy_hud_pacing[2], __ATOMIC_RELAXED);
+            prevSubs = native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
             prevVblank = native_marble_vblank_count();
+            __atomic_exchange_n(&native_legacy_hud_pacing[1], 0u, __ATOMIC_ACQ_REL);
+            for (unsigned i = 0; i < 6; ++i) gapRing[i] = 0;
             hasPrevTel = false;
+            __atomic_store_n(&gHudAttached, false, __ATOMIC_RELEASE);
             continue;
         }
 
@@ -520,15 +560,39 @@ static void hudWorker(void *, wait_result_t) {
         uint64_t dtNs = 0;
         absolutetime_to_nanoseconds(now - prevTime, &dtNs);
         if (dtNs < 50000000ULL) dtNs = 50000000ULL;
-        const uint32_t curFrames = native_legacy_direct[0] + marble_display_transfers;
+        const uint32_t curContent = __atomic_load_n(&native_legacy_hud_pacing[0], __ATOMIC_RELAXED);
+        const uint32_t curDup = __atomic_load_n(&native_legacy_hud_pacing[2], __ATOMIC_RELAXED);
+        const uint32_t curJank = __atomic_load_n(&native_legacy_hud_pacing[3], __ATOMIC_RELAXED);
+        const uint32_t curMiss = __atomic_load_n(&native_legacy_hud_pacing[4], __ATOMIC_RELAXED);
+        const uint32_t curPrimaryDup = __atomic_load_n(&native_legacy_hud_pacing[5], __ATOMIC_RELAXED);
+        const uint32_t curGapUs = __atomic_exchange_n(&native_legacy_hud_pacing[1], 0u, __ATOMIC_ACQ_REL);
+        const uint32_t curSubs = native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
         const uint64_t curVblank = native_marble_vblank_count();
 
+        gapRing[gapIdx] = curGapUs;
+        gapIdx = (gapIdx + 1u) % 6u;
+        uint32_t worstGapUs = 0;
+        for (unsigned i = 0; i < 6; ++i)
+            if (gapRing[i] > worstGapUs) worstGapUs = gapRing[i];
+
         Telemetry t{};
-        t.fps10 = uint32_t((uint64_t(curFrames - prevFrames) * 10000000000ULL) / dtNs);
+        t.fps10 = uint32_t((uint64_t(curContent - prevContent) * 10000000000ULL) / dtNs);
+        t.subHz = uint32_t((uint64_t(curSubs - prevSubs) * 1000000000ULL) / dtNs);
         t.vb10 = uint32_t(((curVblank - prevVblank) * 10000000000ULL) / dtNs);
         t.panelHz = native_legacy_refresh_hz();
+        t.maxGapMs = worstGapUs / 1000u;
+        if (worstGapUs >= 1000u) {
+            const uint32_t low = uint32_t(10000000ULL / uint64_t(worstGapUs));
+            const uint32_t cap = t.panelHz ? (t.panelHz * 10u) : 1200u;
+            t.low10 = low > cap ? cap : low;
+        }
+        const uint32_t dupHz = uint32_t((uint64_t(curDup - prevDup) * 1000000000ULL) / dtNs);
+        t.lpm = (&marble_low_power_mode && __atomic_load_n(&marble_low_power_mode, __ATOMIC_RELAXED)) ? 1u : 0u;
+        t.lim = (&marble_limit_frame_rate && __atomic_load_n(&marble_limit_frame_rate, __ATOMIC_RELAXED)) ? 1u : 0u;
         prevTime = now;
-        prevFrames = curFrames;
+        prevContent = curContent;
+        prevDup = curDup;
+        prevSubs = curSubs;
         prevVblank = curVblank;
 
         t.batPct = native_battery_stats[1];
@@ -545,7 +609,7 @@ static void hudWorker(void *, wait_result_t) {
             const int32_t uv = native_charger_stats[5];
             const int32_t ua = native_charger_stats[6];
             t.usbMv = uv > 0 ? uv / 1000 : 0;
-            t.usbMa = ua >= 0 ? ua / 1000 : -ua / 1000;
+            t.usbMa = ua > 0 ? ua / 1000 : 0;
             t.usbMw = int32_t((int64_t(t.usbMv) * int64_t(t.usbMa)) / 1000LL);
         }
         t.sysMw = t.usbMw - t.batMw;
@@ -569,6 +633,13 @@ static void hudWorker(void *, wait_result_t) {
         t.ddrC = (ddrMc > 0 && ddrMc < 150000) ? ddrMc / 1000 : 0;
 
         __atomic_store_n(&gHudLastFps10, t.fps10, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHudLastLow10, t.low10, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHudLastMaxGapUs, worstGapUs, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHudLastSubHz, t.subHz, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHudLastDupHz, dupHz, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHudLastJank, curJank, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHudLastMiss, curMiss, __ATOMIC_RELAXED);
+        __atomic_store_n(&gHudLastPrimaryDup, curPrimaryDup, __ATOMIC_RELAXED);
         __atomic_store_n(&gHudLastVb10, t.vb10, __ATOMIC_RELAXED);
         __atomic_store_n(&gHudLastBatMw, t.batMw, __ATOMIC_RELAXED);
         __atomic_store_n(&gHudLastUsbMw, t.usbMw, __ATOMIC_RELAXED);
@@ -577,21 +648,25 @@ static void hudWorker(void *, wait_result_t) {
         const bool needDraw = !hasPrevTel || !__atomic_load_n(&gHudAttached, __ATOMIC_ACQUIRE) ||
                               memcmp(&t, &prevTel, sizeof(t)) != 0;
         if (!needDraw) continue;
-        prevTel = t;
-        hasPrevTel = true;
 
         const uint32_t back = gHudFront ^ 1u;
         renderHud(reinterpret_cast<uint32_t *>(gHudBuf[back]), t);
         cleanRange(gHudBuf[back], kHudBufBytes);
 
         if (native_gop_scanout_is_parked()) continue;
-        if (!native_gop_direct_begin()) continue;
+        if (!native_gop_direct_begin()) {
+            __atomic_add_fetch(&gHudSkips, 1u, __ATOMIC_RELAXED);
+            continue;
+        }
+        bool committed = false;
         volatile uint32_t *mdp = native_marble_hud_mdp();
         if (mdp && !native_gop_scanout_is_parked()) {
             volatile uint32_t *ctl = mdp + kCtlBase;
             const uint32_t pending = ctl[0x18 / 4];
-            if (!(pending & (kDma0FlushBit | MarbleDisplay::flushMask))) {
-                const bool attached = __atomic_load_n(&gHudAttached, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gHudLastCtl, pending, __ATOMIC_RELAXED);
+            const bool attached = __atomic_load_n(&gHudAttached, __ATOMIC_ACQUIRE);
+            const uint32_t waitMask = attached ? kDma0FlushBit : (kDma0FlushBit | MarbleDisplay::flushMask);
+            if (!(pending & waitMask)) {
                 if (!attached) {
                     uint32_t stages = ctl[0x00 / 4];
                     uint32_t ext = ctl[0x40 / 4];
@@ -608,14 +683,21 @@ static void hudWorker(void *, wait_result_t) {
                 } else {
                     mdp[kPipeDma0 + 0x14 / 4] = gHudIova[back];
                     __asm__ volatile("dsb sy" ::: "memory");
-                    ctl[0x18 / 4] = kDma0FlushBit;
+                    ctl[0x18 / 4] = kDma0FlushBit | kCtlFlushBit;
                 }
                 __asm__ volatile("dsb sy" ::: "memory");
                 __atomic_store_n(&gHudFront, back, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&gHudUpdates, 1u, __ATOMIC_RELAXED);
+                committed = true;
+            } else {
+                __atomic_add_fetch(&gHudSkips, 1u, __ATOMIC_RELAXED);
             }
         }
         native_gop_direct_end();
+        if (committed) {
+            prevTel = t;
+            hasPrevTel = true;
+        }
     }
     thread_terminate(current_thread());
 }
@@ -672,8 +754,10 @@ extern "C" void native_marble_hud_start(void) {
 extern "C" void marble_hud_report(char *out, unsigned cap) {
     if (!out || !cap) return;
     snprintf(out, cap,
-             "enabled=%u state=%d attached=%u stage=%u pos=%u,%u iova=%x updates=%u fsr=%x fps10=%u vb10=%u sys_mw=%d bat_mw=%d usb_mw=%d",
+             "enabled=%u state=%d attached=%u stage=%u pos=%u,%u iova=%x updates=%u skips=%u ctl=%x fsr=%x fps10=%u low10=%u gap_ms=%u sub_hz=%u dup_hz=%u jank=%u miss=%u pdup=%u vb10=%u sys_mw=%d bat_mw=%d usb_mw=%d",
              gHudEnabled ? 1u : 0u, int(gHudState), gHudAttached ? 1u : 0u,
-             gHudStage, gHudX, gHudY, gHudIova[gHudFront], gHudUpdates, gHudFaultFsr,
-             gHudLastFps10, gHudLastVb10, gHudLastSysMw, gHudLastBatMw, gHudLastUsbMw);
+             gHudStage, gHudX, gHudY, gHudIova[gHudFront], gHudUpdates, gHudSkips, gHudLastCtl, gHudFaultFsr,
+             gHudLastFps10, gHudLastLow10, gHudLastMaxGapUs / 1000u, gHudLastSubHz, gHudLastDupHz, gHudLastJank,
+             gHudLastMiss, gHudLastPrimaryDup,
+             gHudLastVb10, gHudLastSysMw, gHudLastBatMw, gHudLastUsbMw);
 }

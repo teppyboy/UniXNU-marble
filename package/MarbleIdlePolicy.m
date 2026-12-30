@@ -6,6 +6,8 @@
 #include <objc/message.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOKitKeys.h>
+#include <dlfcn.h>
+#include <notify.h>
 #include "MarbleDisplayEvents.h"
 #include <stdlib.h>
 #include <string.h>
@@ -162,6 +164,153 @@ static void observeSideButton(void)
     sideButtonMatched(NULL, sideButtonMatches);
 }
 
+static void setBacklightNumberProperty(CFStringRef key, int32_t value)
+{
+    typedef kern_return_t (*SetPropFn)(io_registry_entry_t, CFStringRef, CFTypeRef);
+    static SetPropFn setPropFn;
+    static bool lookedUp;
+    if (!lookedUp) {
+        lookedUp = true;
+        setPropFn = (SetPropFn)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
+    }
+    if (!setPropFn) return;
+    io_service_t backlight = IOServiceGetMatchingService(kIOMainPortDefault,
+        IOServiceNameMatching("AppleARMBacklight"));
+    if (backlight == IO_OBJECT_NULL) return;
+    CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &value);
+    if (num) {
+        setPropFn(backlight, key, num);
+        CFRelease(num);
+    }
+    IOObjectRelease(backlight);
+}
+
+@protocol MarbleAXSettings
++ (id)sharedInstance;
+- (BOOL)shouldLimitDisplayRefreshRate;
+- (void)registerUpdateBlock:(void (^)(void))block forRetrieveSelector:(SEL)selector withListener:(id)listener;
+@end
+
+static id getAXSettingsInstance(void)
+{
+    Class cls = objc_lookUpClass("AXSettings");
+    if (!cls) {
+        dlopen("/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities", RTLD_LAZY);
+        cls = objc_lookUpClass("AXSettings");
+    }
+    if (!cls || ![cls respondsToSelector:@selector(sharedInstance)]) return nil;
+    return [(Class<MarbleAXSettings>)cls sharedInstance];
+}
+
+static bool readLimitFrameRatePref(void)
+{
+    id ax = getAXSettingsInstance();
+    if (ax && [ax respondsToSelector:@selector(shouldLimitDisplayRefreshRate)]) {
+        return [(id<MarbleAXSettings>)ax shouldLimitDisplayRefreshRate] != NO;
+    }
+    Boolean valid = false;
+    static const CFStringRef kDomains[] = {
+        CFSTR("com.apple.Accessibility"),
+        CFSTR("com.apple.accessibility"),
+    };
+    static const CFStringRef kKeys[] = {
+        CFSTR("LimitDisplayRefreshRate"),
+        CFSTR("LimitFrameRate"),
+        CFSTR("LimitFrameRateEnabled"),
+        CFSTR("Prefers60Hz"),
+    };
+    for (unsigned d = 0; d < 2; ++d) {
+        CFPreferencesAppSynchronize(kDomains[d]);
+        for (unsigned k = 0; k < sizeof(kKeys) / sizeof(kKeys[0]); ++k) {
+            Boolean on = CFPreferencesGetAppBooleanValue(kKeys[k], kDomains[d], &valid);
+            if (valid) return on != false;
+        }
+    }
+    return false;
+}
+
+static void syncPowerAndRefreshCaps(void)
+{
+    static int lastLpm = -1;
+    static int lastLim = -1;
+    static int reportedPerseus = 0;
+    if (!reportedPerseus) {
+        reportedPerseus = 1;
+        typedef Boolean (*MgBoolFn)(CFStringRef);
+        MgBoolFn mgBool = (MgBoolFn)dlsym(RTLD_DEFAULT, "MGGetBoolAnswer");
+        if (mgBool) {
+            setBacklightNumberProperty(CFSTR("MarbleSupportsPerseus"),
+                mgBool(CFSTR("SupportsPerseus")) ? 1 : 0);
+        }
+    }
+    int lpm = [NSProcessInfo processInfo].lowPowerModeEnabled ? 1 : 0;
+    int lim = readLimitFrameRatePref() ? 1 : 0;
+    if (lpm != lastLpm) {
+        lastLpm = lpm;
+        setBacklightNumberProperty(CFSTR("MarbleLowPowerMode"), lpm);
+    }
+    if (lim != lastLim) {
+        lastLim = lim;
+        setBacklightNumberProperty(CFSTR("MarbleLimitFrameRate"), lim);
+    }
+}
+
+static void darwinCapChanged(CFNotificationCenterRef center, void *observer,
+    CFStringRef name, const void *object, CFDictionaryRef userInfo)
+{
+    (void)center; (void)observer; (void)name; (void)object; (void)userInfo;
+    dispatch_async(dispatch_get_main_queue(), ^{ syncPowerAndRefreshCaps(); });
+}
+
+static NSObject *axLimitListener;
+
+static void observePowerAndRefreshCaps(void)
+{
+    static bool installed;
+    if (installed) return;
+    installed = true;
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+        object:nil queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *note) {
+            (void)note;
+            syncPowerAndRefreshCaps();
+        }];
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+        object:nil queue:[NSOperationQueue mainQueue]
+        usingBlock:^(NSNotification *note) {
+            (void)note;
+            syncPowerAndRefreshCaps();
+        }];
+    int lpmToken = 0;
+    notify_register_dispatch("com.apple.system.lowpowermode", &lpmToken,
+        dispatch_get_main_queue(), ^(int token) {
+            (void)token;
+            syncPowerAndRefreshCaps();
+        });
+    id ax = getAXSettingsInstance();
+    if (ax && [ax respondsToSelector:@selector(registerUpdateBlock:forRetrieveSelector:withListener:)]) {
+        if (!axLimitListener) axLimitListener = [[NSObject alloc] init];
+        [(id<MarbleAXSettings>)ax registerUpdateBlock:^{
+            dispatch_async(dispatch_get_main_queue(), ^{ syncPowerAndRefreshCaps(); });
+        } forRetrieveSelector:@selector(shouldLimitDisplayRefreshRate) withListener:axLimitListener];
+    }
+    static const CFStringRef kDarwinNames[] = {
+        CFSTR("com.apple.accessibility.limitframerate.changed"),
+        CFSTR("com.apple.Accessibility.LimitFrameRate.changed"),
+        CFSTR("kAXSReduceMotionPreferenceChangedNotification"),
+    };
+    CFNotificationCenterRef darwin = CFNotificationCenterGetDarwinNotifyCenter();
+    if (darwin) {
+        for (unsigned i = 0; i < 3; ++i) {
+            CFNotificationCenterAddObserver(darwin, NULL, darwinCapChanged,
+                kDarwinNames[i], NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        }
+    }
+    syncPowerAndRefreshCaps();
+}
+
 static void installIdlePolicy(void *context)
 {
     (void)context;
@@ -174,6 +323,8 @@ static void installIdlePolicy(void *context)
         applicationActiveObserver = nil;
     }
     observeSideButton();
+    observePowerAndRefreshCaps();
+    syncPowerAndRefreshCaps();
     migrateSeedIdleFlags();
     if (!isCellularServiceDisabled()) return;
     Class coordinator = objc_lookUpClass("SBIdleTimerGlobalCoordinator");
@@ -197,6 +348,7 @@ __attribute__((constructor)) static void initializePhysicalIdlePolicy(void)
         // Side-button notifications are independent of the idle-timer hooks.
         // Subscribe before the first lock rather than waiting for UI activity.
         observeSideButton();
+        observePowerAndRefreshCaps();
         // Install after the UI is active. Loading this dylib while dyld is
         // preparing SpringBoard must leave its initial lock and display policy intact.
         applicationActiveObserver = [[[NSNotificationCenter defaultCenter]

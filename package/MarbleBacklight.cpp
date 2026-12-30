@@ -19,6 +19,9 @@
 #include <sys/proc.h>
 
 extern "C" {
+extern volatile uint32_t marble_low_power_mode __attribute__((weak_import));
+void native_marble_set_low_power_mode(bool) __attribute__((weak_import));
+void native_marble_set_limit_frame_rate(bool) __attribute__((weak_import));
 extern kmod_info_t g_kernel_kmod_info;
 bool native_marble_panel_control_available(void);
 IOReturn native_marble_panel_set_brightness(uint32_t);
@@ -92,14 +95,19 @@ class MarbleBacklight : public IOService {
         return status;
     }
     IOReturn writeLevel(uint32_t next) {
-        if (level==next) return kIOReturnSuccess;
-        const IOReturn status=native_marble_panel_set_brightness(next);
+        uint32_t applied=next;
+        if (next>=kMin && &marble_low_power_mode &&
+            __atomic_load_n(&marble_low_power_mode,__ATOMIC_RELAXED)) {
+            applied=clamp((uint64_t(next)*4u+2u)/5u); // 80% brightness cap in Low Power Mode
+        }
+        if (level==applied) return kIOReturnSuccess;
+        const IOReturn status=native_marble_panel_set_brightness(applied);
         marble_backlight_stats[3]=status;
         if (status==kIOReturnSuccess) {
-            level=next;
-            marble_backlight_stats[2]=next;
+            level=applied;
+            marble_backlight_stats[2]=applied;
             ++marble_backlight_stats[4];
-            publishLevel(next);
+            publishLevel(applied);
         }
         return status;
     }
@@ -336,6 +344,26 @@ public:
             return kIOReturnSuccess;
         }
 #endif
+        if (auto *lpm=OSDynamicCast(OSNumber,properties->getObject("MarbleLowPowerMode"))) {
+            const bool on=lpm->unsigned32BitValue()!=0;
+            if (&native_marble_set_low_power_mode) native_marble_set_low_power_mode(on);
+            setProperty("MarbleLowPowerMode",on);
+            if (!asleep && !offRequested && timer) {
+                __atomic_store_n(&pendingBrightness,(1ULL<<63)|(300ULL<<32)|resumeLevel,__ATOMIC_RELEASE);
+                timer->setTimeoutUS(1);
+            }
+            return kIOReturnSuccess;
+        }
+        if (auto *lim=OSDynamicCast(OSNumber,properties->getObject("MarbleLimitFrameRate"))) {
+            const bool on=lim->unsigned32BitValue()!=0;
+            if (&native_marble_set_limit_frame_rate) native_marble_set_limit_frame_rate(on);
+            setProperty("MarbleLimitFrameRate",on);
+            return kIOReturnSuccess;
+        }
+        if (auto *sp=OSDynamicCast(OSNumber,properties->getObject("MarbleSupportsPerseus"))) {
+            setProperty("MarbleSupportsPerseus",sp->unsigned32BitValue()!=0);
+            return kIOReturnSuccess;
+        }
         uint32_t target,raw,kind;bool off=false;
         if (auto *number=OSDynamicCast(OSNumber,properties->getObject("brightness-nits"))) {
             const int32_t fixed=int32_t(number->unsigned32BitValue());

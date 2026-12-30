@@ -66,6 +66,7 @@ BOOT_UNITS = (
     'package/MarbleVideoCc.c',
     'package/MarbleVideoFirmware.c',
     'package/MarbleVideoToolbox.cpp',
+    'package/MarbleVrr.cpp',
     'package/MarbleWifi.cpp',
     'package/MarbleWifiFirmware.c',
     'package/MarbleWifiNet.cpp',
