@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -80,3 +81,79 @@ class StagingTests(unittest.TestCase):
         self.assertFalse(leaf.is_symlink())
         self.assertTrue(target.exists())
         self.assertEqual(self.inventory.read_text(), '[]\n')
+
+    def test_symlinked_destination_directory_rejected_for_file(self):
+        source = self.root / 'shared/sources/demo'
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (source / 'dir').mkdir()
+        (source / 'dir/file.txt').write_text('source')
+        (outside / 'file.txt').write_text('outside')
+        link = self.dest / 'dir'
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, re.escape(str(link))):
+            sources.copy_sources(source, self.dest)
+        self.assertEqual((outside / 'file.txt').read_text(), 'outside')
+        self.assertTrue(link.is_symlink())
+
+    def test_symlinked_destination_directory_rejected_for_source_symlink(self):
+        source = self.root / 'shared/sources/demo'
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (source / 'dir').mkdir()
+        (source / 'target').write_text('target')
+        (source / 'dir/link').symlink_to(source / 'target')
+        victim = outside / 'link'
+        victim.write_text('outside')
+        link = self.dest / 'dir'
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, re.escape(str(link))):
+            sources.copy_sources(source, self.dest)
+        self.assertEqual(victim.read_text(), 'outside')
+        self.assertTrue(link.is_symlink())
+
+    def test_nested_symlinked_destination_directory_rejected(self):
+        source = self.root / 'shared/sources/demo'
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (source / 'deep/branch').mkdir(parents=True)
+        (source / 'deep/branch/file.txt').write_text('source')
+        (self.dest / 'deep').mkdir()
+        link = self.dest / 'deep/branch'
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, re.escape(str(link))):
+            sources.copy_sources(source, self.dest)
+        self.assertFalse((outside / 'file.txt').exists())
+        self.assertTrue(link.is_symlink())
+
+    def test_validation_precedes_destination_mutation(self):
+        source = self.root / 'shared/sources/demo'
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (source / 'target').write_text('target')
+        (source / 'keep-link').symlink_to(source / 'target')
+        (source / 'new.txt').write_text('new')
+        (source / 'dir').mkdir()
+        (source / 'dir/file.txt').write_text('source')
+        existing = self.dest / 'keep-link'
+        existing.write_text('existing')
+        link = self.dest / 'dir'
+        link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, re.escape(str(link))):
+            sources.copy_sources(source, self.dest)
+        self.assertEqual(existing.read_text(), 'existing')
+        self.assertFalse((self.dest / 'new.txt').exists())
+        self.assertFalse((outside / 'file.txt').exists())
+
+    def test_source_symlinks_stage_and_restage(self):
+        source = self.root / 'shared/sources/demo'
+        (source / 'real').mkdir()
+        (source / 'real/file.txt').write_text('data')
+        (source / 'linkdir').symlink_to('real', target_is_directory=True)
+        (source / 'file-link.txt').symlink_to('real/file.txt')
+        for _ in range(2):
+            sources.copy_sources(source, self.dest)
+            self.assertTrue((self.dest / 'linkdir').is_symlink())
+            self.assertEqual((self.dest / 'linkdir').readlink(), Path('real'))
+            self.assertTrue((self.dest / 'file-link.txt').is_symlink())
+            self.assertEqual((self.dest / 'real/file.txt').read_text(), 'data')

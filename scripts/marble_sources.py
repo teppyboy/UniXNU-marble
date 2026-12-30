@@ -26,13 +26,28 @@ def copy_source_file(source, destination):
     return str(destination)
 
 
+def _check_destination_parents(source, destination, entries):
+    if destination.is_symlink():
+        raise RuntimeError(f'{destination}: staging destination is a symlink')
+    for entry in entries:
+        relative = entry.relative_to(source)
+        for parent in relative.parents:
+            path = destination / parent
+            if path.is_symlink():
+                raise RuntimeError(f'{path}: symlink in staging destination parent of {relative}')
+        if entry.is_dir() and not entry.is_symlink() and (destination / relative).is_symlink():
+            raise RuntimeError(f'{destination / relative}: staging destination directory is a symlink')
+
+
 def copy_sources(source, destination, excluded=()):
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve():
         return destination
     if not source.is_dir():
         raise FileNotFoundError(source)
-    for entry in source.rglob('*'):
+    entries = list(source.rglob('*'))
+    _check_destination_parents(source, destination, entries)
+    for entry in entries:
         if entry.is_symlink():
             target = destination / entry.relative_to(source)
             if target.is_symlink() or target.is_file():
