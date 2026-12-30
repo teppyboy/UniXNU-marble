@@ -1081,12 +1081,44 @@ static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient 
         if(busy || mach_absolute_time()>=deadline)return kIOReturnTimeout;
     }
 }
+extern "C" char native_adreno_ws_report[64] = {};
+extern "C" char native_adreno_cs_report[64] = {};
+extern "C" char native_adreno_cs_info[64] = {};
+extern "C" char native_adreno_cs_hex[512] = {};
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
 {
     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
         const NativeAdrenoAbiMetadata *meta=static_cast<const NativeAdrenoAbiMetadata *>(input);
         /* The raw test's line and the Turnip phase's line ("T ..." result or "W ..." watchdog sample) are kept apart, so neither hides the other. */
+        const bool cs_diag=meta->bytes>=2 && meta->text[0]=='C' && meta->text[1]==' ';
+        if(cs_diag) {
+            uint32_t cn=meta->bytes<63?meta->bytes:63;
+            memcpy(native_adreno_cs_report,meta->text,cn);
+            native_adreno_cs_report[cn]=0;
+        }
+        if(meta->bytes>=2 && meta->text[0]=='I' && meta->text[1]==' ') {
+            uint32_t in=meta->bytes<63?meta->bytes:63;
+            memcpy(native_adreno_cs_info,meta->text,in);
+            native_adreno_cs_info[in]=0;
+        }
+        if(meta->bytes>=3 && meta->text[0]=='H' && meta->text[1]>='0' && meta->text[1]<='9' && meta->text[2]==' ') {
+            uint32_t slot=uint32_t(meta->text[1]-'0');
+            if(slot==0) memset(native_adreno_cs_hex,0,sizeof(native_adreno_cs_hex));
+            uint32_t off=slot*48u;
+            uint32_t dn=meta->bytes>3u?(meta->bytes-3u):0u;
+            if(off<sizeof(native_adreno_cs_hex)-1u) {
+                uint32_t max_n=sizeof(native_adreno_cs_hex)-1u-off;
+                if(dn>max_n) dn=max_n;
+                if(dn>48u) dn=48u;
+                memcpy(native_adreno_cs_hex+off,meta->text+3,dn);
+            }
+        }
         const bool turnip=meta->bytes>=2 && (meta->text[0]=='T' || meta->text[0]=='W') && meta->text[1]==' ';
+        if(turnip) {
+            uint32_t wn=meta->bytes<63?meta->bytes:63;
+            memcpy(native_adreno_ws_report,meta->text,wn);
+            native_adreno_ws_report[wn]=0;
+        }
         char *line=turnip?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;
         uint32_t n=meta->bytes<sizeof(native_adreno_metal_diag.report)-1?meta->bytes:uint32_t(sizeof(native_adreno_metal_diag.report)-1);
         memset(line,0,sizeof(native_adreno_metal_diag.report));
@@ -2062,6 +2094,16 @@ extern "C" bool native_adreno_surface_fence(uint64_t first_pa,uint64_t mid_pa,ui
     info->detail_state=known?2u:3u;
     IOLockUnlock(g.lock);
     return known;
+}
+extern "C" bool native_adreno_surface_gen(uint64_t first_pa,uint64_t mid_pa,uint64_t last_pa,uint64_t byte_len,uint64_t *gen_out)
+{
+    if(gen_out)*gen_out=0;
+    if(!g.published || !g.submit || !gen_out)return false;
+    if(!IOLockTryLock(g.lock))return false;
+    const uint64_t gen=g.submit->querySurfaceGen(first_pa,mid_pa,last_pa,byte_len);
+    IOLockUnlock(g.lock);
+    *gen_out=gen;
+    return gen!=0;
 }
 extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t *recovery_epoch)
 {

@@ -864,21 +864,23 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
     if(status)return poison();
     if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();
     vm->obs3AuditComplete(job.manifest,job.is_ws);
-    if(__builtin_expect(native_adreno_diag!=0 || native_adreno_tl_cap!=0,0)) {
+    if(__builtin_expect(native_adreno_diag!=0 || native_adreno_tl_cap!=0 || job.submit_us!=0,0)) {
         uint64_t start=0,end=0;
         NativeAdrenoRing *r=ringOfFence(job.fence);
         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
-        gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
-        if(native_adreno_diag)noteJobTime(job,stamped,start,end);
-        if(native_adreno_tl_cap) {
-            const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];
-            slot[0]=(uint64_t)job.fence|(uint64_t)job.count<<32|(uint64_t)stamped<<58;slot[1]=job.submit_us;
-            slot[2]=start;slot[3]=end;slot[4]=(uint64_t)job.level|(uint64_t)(uint32_t)job.owner<<32;
-            slot[5]=clock_now_?clock_now_(clock_cookie_):0;
-            slot[6]=(uint64_t)job.ring|(uint64_t)uint8_t(job.priority+1)<<4|(uint64_t)job.role<<8|(uint64_t)job.loaded<<16|
-                (uint64_t)job.flight<<20|(uint64_t)job.replays<<24;
-            slot[7]=job.replay_us;
-            native_adreno_tl_count=n+1;
+        noteJobTime(job,stamped,start,end);
+        if(__builtin_expect(native_adreno_diag!=0 || native_adreno_tl_cap!=0,0)) {
+            gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
+            if(native_adreno_tl_cap) {
+                const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];
+                slot[0]=(uint64_t)job.fence|(uint64_t)job.count<<32|(uint64_t)stamped<<58;slot[1]=job.submit_us;
+                slot[2]=start;slot[3]=end;slot[4]=(uint64_t)job.level|(uint64_t)(uint32_t)job.owner<<32;
+                slot[5]=clock_now_?clock_now_(clock_cookie_):0;
+                slot[6]=(uint64_t)job.ring|(uint64_t)uint8_t(job.priority+1)<<4|(uint64_t)job.role<<8|(uint64_t)job.loaded<<16|
+                    (uint64_t)job.flight<<20|(uint64_t)job.replays<<24;
+                slot[7]=job.replay_us;
+                native_adreno_tl_count=n+1;
+            }
         }
     }
     job.reset();return kIOReturnSuccess;

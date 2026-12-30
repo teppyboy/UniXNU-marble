@@ -628,6 +628,158 @@ static CFDictionaryRef marbleMGCopyMultipleAnswers(CFArrayRef keys, CFDictionary
 
 MARBLE_DYLD_INTERPOSE(marbleMGCopyAnswer, MGCopyAnswer)
 MARBLE_DYLD_INTERPOSE(marbleMGCopyMultipleAnswers, MGCopyMultipleAnswers)
+
+// Drain offloaded NativeMetal rt-submit work before any backboardd IOMobileFramebuffer
+// external method enters the kernel, keeping DPU scanout and GPU submissions ordered
+// without relying on macOS beginExternalUpdate:/finishExternalUpdate: callbacks.
+static _Atomic(void (*)(void)) gMarbleWsSubmitDrain = NULL;
+static _Atomic(uint32_t) gMarbleFbConns[8];
+static _Atomic(uint32_t) gMarbleNonFbConns[16];
+static _Atomic(uint32_t) gMarbleFbDbgMask = 0;
+
+static bool marbleIsBackboardd(void)
+{
+    static int sIsBb = -1;
+    if (__builtin_expect(sIsBb < 0, 0)) {
+        const char *prog = getprogname();
+        sIsBb = (prog && strcmp(prog, "backboardd") == 0) ? 1 : 0;
+    }
+    return sIsBb == 1;
+}
+
+__attribute__((visibility("default")))
+void marble_register_ws_submit_drain(void (*fn)(void))
+{
+    __c11_atomic_store(&gMarbleWsSubmitDrain, fn, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("default")))
+uint32_t marble_ws_fb_dbg_mask(void)
+{
+    return __c11_atomic_load(&gMarbleFbDbgMask, __ATOMIC_RELAXED);
+}
+
+static inline bool marblePortInTable(_Atomic(uint32_t) *table, unsigned count, uint32_t port)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        if (__c11_atomic_load(&table[i], __ATOMIC_RELAXED) == port) return true;
+    }
+    return false;
+}
+
+static inline void marblePortAdd(_Atomic(uint32_t) *table, unsigned count, uint32_t port)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t empty = 0;
+        if (__c11_atomic_load(&table[i], __ATOMIC_RELAXED) == port) return;
+        if (__c11_atomic_compare_exchange_strong(&table[i], &empty, port,
+                                                 __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static inline void marblePortRemove(_Atomic(uint32_t) *table, unsigned count, uint32_t port)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t cur = port;
+        __c11_atomic_compare_exchange_strong(&table[i], &cur, 0,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+}
+
+static inline void marbleMaybeDrainFb(mach_port_t conn)
+{
+    if (__builtin_expect(conn != MACH_PORT_NULL && marbleIsBackboardd(), 0)) {
+        uint32_t port = (uint32_t)conn;
+        bool isFb = marblePortInTable(gMarbleFbConns, 8, port);
+        if (!isFb) {
+            if (marblePortInTable(gMarbleNonFbConns, 16, port)) return;
+            io_service_t svc = IO_OBJECT_NULL;
+            if (IOConnectGetService(conn, &svc) == KERN_SUCCESS && svc != IO_OBJECT_NULL) {
+                if (IOObjectConformsTo(svc, "IOMobileFramebuffer") ||
+                    IOObjectConformsTo(svc, "NativeLegacyDisplay")) {
+                    marblePortAdd(gMarbleFbConns, 8, port);
+                    __c11_atomic_fetch_or(&gMarbleFbDbgMask, 0x20u, __ATOMIC_RELAXED);
+                    isFb = true;
+                } else {
+                    marblePortAdd(gMarbleNonFbConns, 16, port);
+                }
+                IOObjectRelease(svc);
+            }
+        }
+        if (isFb) {
+            void (*drain)(void) = __c11_atomic_load(&gMarbleWsSubmitDrain, __ATOMIC_ACQUIRE);
+            if (drain) drain();
+        }
+    }
+}
+
+static kern_return_t marbleIOServiceOpen(io_service_t service, task_port_t owningTask,
+                                         uint32_t type, io_connect_t *connect)
+{
+    kern_return_t kr = IOServiceOpen(service, owningTask, type, connect);
+    if (marbleIsBackboardd()) {
+        __c11_atomic_fetch_or(&gMarbleFbDbgMask, 0x1u, __ATOMIC_RELAXED);
+        if (kr == KERN_SUCCESS && connect && *connect != MACH_PORT_NULL) {
+            uint32_t port = (uint32_t)*connect;
+            if (IOObjectConformsTo(service, "IOMobileFramebuffer") ||
+                IOObjectConformsTo(service, "NativeLegacyDisplay")) {
+                __c11_atomic_fetch_or(&gMarbleFbDbgMask, 0x2u, __ATOMIC_RELAXED);
+                marblePortRemove(gMarbleNonFbConns, 16, port);
+                marblePortAdd(gMarbleFbConns, 8, port);
+            }
+        }
+    }
+    return kr;
+}
+
+static kern_return_t marbleIOServiceClose(io_connect_t connect)
+{
+    if (connect != MACH_PORT_NULL && marbleIsBackboardd()) {
+        uint32_t port = (uint32_t)connect;
+        marblePortRemove(gMarbleFbConns, 8, port);
+        marblePortRemove(gMarbleNonFbConns, 16, port);
+    }
+    return IOServiceClose(connect);
+}
+
+static kern_return_t marbleIOConnectCallMethod(mach_port_t connection, uint32_t selector,
+                                               const uint64_t *input, uint32_t inputCnt,
+                                               const void *inputStruct, size_t inputStructCnt,
+                                               uint64_t *output, uint32_t *outputCnt,
+                                               void *outputStruct, size_t *outputStructCnt)
+{
+    if (marbleIsBackboardd()) __c11_atomic_fetch_or(&gMarbleFbDbgMask, 0x4u, __ATOMIC_RELAXED);
+    marbleMaybeDrainFb(connection);
+    return IOConnectCallMethod(connection, selector, input, inputCnt, inputStruct, inputStructCnt,
+                               output, outputCnt, outputStruct, outputStructCnt);
+}
+
+static kern_return_t marbleIOConnectCallStructMethod(mach_port_t connection, uint32_t selector,
+                                                     const void *inputStruct, size_t inputStructCnt,
+                                                     void *outputStruct, size_t *outputStructCnt)
+{
+    if (marbleIsBackboardd()) __c11_atomic_fetch_or(&gMarbleFbDbgMask, 0x8u, __ATOMIC_RELAXED);
+    marbleMaybeDrainFb(connection);
+    return IOConnectCallStructMethod(connection, selector, inputStruct, inputStructCnt,
+                                     outputStruct, outputStructCnt);
+}
+
+static kern_return_t marbleIOConnectCallScalarMethod(mach_port_t connection, uint32_t selector,
+                                                     const uint64_t *input, uint32_t inputCnt,
+                                                     uint64_t *output, uint32_t *outputCnt)
+{
+    if (marbleIsBackboardd()) __c11_atomic_fetch_or(&gMarbleFbDbgMask, 0x10u, __ATOMIC_RELAXED);
+    marbleMaybeDrainFb(connection);
+    return IOConnectCallScalarMethod(connection, selector, input, inputCnt, output, outputCnt);
+}
+
+MARBLE_DYLD_INTERPOSE(marbleIOServiceOpen, IOServiceOpen)
+MARBLE_DYLD_INTERPOSE(marbleIOServiceClose, IOServiceClose)
+MARBLE_DYLD_INTERPOSE(marbleIOConnectCallMethod, IOConnectCallMethod)
+MARBLE_DYLD_INTERPOSE(marbleIOConnectCallStructMethod, IOConnectCallStructMethod)
+MARBLE_DYLD_INTERPOSE(marbleIOConnectCallScalarMethod, IOConnectCallScalarMethod)
 #endif
 
 __attribute__((constructor)) static void initialize(void)

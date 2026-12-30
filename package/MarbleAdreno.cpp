@@ -34,6 +34,7 @@ extern "C" IOService *native_adreno_accelerator_allocate(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
 extern "C" bool native_adreno_preempt_irq(void);
+extern "C" void native_adreno_gpu_interrupt(uint32_t);
 extern "C" int native_marble_gmu_write(uint32_t, uint32_t);
 extern "C" int native_marble_gmu_read(uint32_t, uint32_t *);
 extern "C" int get_preemption_level(void);
@@ -195,7 +196,10 @@ class CommandProcessor {
     static void interrupt(void *cookie) {
         auto *self = static_cast<CommandProcessor *>(cookie);
         const uint32_t status = self->read(GEN7_RBBM_INT_0_STATUS);
-        if (status) self->write(GEN7_RBBM_INT_CLEAR_CMD, status);
+        if (status) {
+            self->write(GEN7_RBBM_INT_CLEAR_CMD, status);
+            native_adreno_gpu_interrupt(status);
+        }
         ++self->interrupts;
         marble_gpu_irq[0] = self->interrupts;
         marble_gpu_irq[1] |= status;
