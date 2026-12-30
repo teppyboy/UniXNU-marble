@@ -352,9 +352,11 @@ static void ssc_send_queries(void)
             } else { native_ssc_stats[5]++; break; }
         }
         if (gCapture && sensor->attr && !sensor->requested) {
+            const int on = __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE);
+            if (i == 1 && !on) continue; // Display-on sync starts a late gyro.
             int n = i < 2
                 ? marble_ssc_encode_enable_batched(sensor->suid,
-                    __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE) ? 100000u : 250000u,
+                    on ? 100000u : 250000u,
                     ++gSscTxn, packet, sizeof packet)
                 : marble_ssc_encode_enable(sensor->suid, i >= 2, ++gSscTxn, packet, sizeof packet);
             if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; break; }
@@ -373,21 +375,25 @@ void marble_ssc_sync_display(void)
 {
     if (!gCapture || !peer_port) return;
     const int want = __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE);
-    if (want == gAppliedDisplayOn) return;
+    const int pendingGyro = want && gSensors[1].attr && !gSensors[1].requested;
+    const int changed = want != gAppliedDisplayOn;
+    if (!changed && !pendingGyro) return;
     uint8_t packet[256];
     int ok = 1;
     // Accel (index 0): 250 ms batching while screen off, 100 ms while screen on to avoid 100+ Hz wake storms.
-    if (gSensors[0].requested && (gSensors[0].suid.low || gSensors[0].suid.high)) {
+    if (changed && gSensors[0].requested && (gSensors[0].suid.low || gSensors[0].suid.high)) {
         int n = marble_ssc_encode_enable_batched(gSensors[0].suid, want ? 100000u : 250000u, ++gSscTxn, packet, sizeof packet);
         if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; ok = 0; }
     }
     // Gyroscope (index 1): disabled during screen-off, 100 ms batched while screen on.
-    if (gSensors[1].requested && (gSensors[1].suid.low || gSensors[1].suid.high)) {
+    if ((pendingGyro || gSensors[1].requested) && (gSensors[1].suid.low || gSensors[1].suid.high)) {
         int n = want
             ? marble_ssc_encode_enable_batched(gSensors[1].suid, 100000u, ++gSscTxn, packet, sizeof packet)
             : marble_ssc_encode_disable(gSensors[1].suid, ++gSscTxn, packet, sizeof packet);
         if (n <= 0 || ssc_send(packet, (size_t)n)) { native_ssc_stats[5]++; ok = 0; }
+        else if (pendingGyro) gSensors[1].requested = 1;
     }
+    if (!changed) return;
 #if MARBLE_ALS_PROBE || MARBLE_ALS_BRIDGE
     for (unsigned i = 0; i < kAuxLights; ++i) {
         struct SensorQuery *q = &gLightAux[i];

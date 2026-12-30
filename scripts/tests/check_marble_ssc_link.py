@@ -147,6 +147,7 @@ MarbleAdspChannel *marble_slpi_channel(const char *name,uint32_t size,uint32_t c
 int marble_adsp_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
     (void)c; (void)bytes; (void)len; return 0;
 }
+static unsigned gyro_test, gyro_attrs, gyro_enables;
 int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
     const uint8_t *p = bytes;
     assert(c && len >= 32 && len <= 512);
@@ -193,12 +194,21 @@ int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
         assert(pb && size >= 35 && pb[22] == 0x15);
         uint32_t id;
         memcpy(&id, pb+23, 4);
+        if (gyro_test) {
+            static const uint8_t gyro[] = {9,3,0,0,0,0,0,0,0,17,4,0,0,0,0,0,0,0};
+            if (!memcmp(pb+4, gyro, sizeof gyro)) {
+                if (id == MARBLE_SSC_MSG_ATTR_REQ) ++gyro_attrs;
+                else if (id == MARBLE_SSC_MSG_ENABLE_CONT) ++gyro_enables;
+                else assert(id == MARBLE_SSC_MSG_DISABLE && gyro_test == 1);
+                if (gyro_test == 1 || id != MARBLE_SSC_MSG_ENABLE_CONT) return 0;
+            } else return 0;
+        }
         if (id == 513) {
             static const uint8_t rate[] = {0x22, 7, 0x12, 5, 13, 0, 0, 0x20, 0x41};
             const uint8_t *expected = rate;
 #if MARBLE_ALS_BRIDGE
             static const uint8_t slow[] = {0x22, 7, 0x12, 5, 13, 0, 0, 0xa0, 0x40};
-            if (continuous == 2 || continuous == 3) expected = slow;
+            if (!gyro_test && (continuous == 2 || continuous == 3)) expected = slow;
 #endif
             if (expected == rate) {
                 // The display-on motion streams batch and flush every 100000 us.
@@ -322,6 +332,29 @@ source += r'''
     RX(pd_up); assert(ack==1 && marble_slpi_pd_status()==0x531fff04);
     RX(pd_gone); assert((marble_slpi_pd_status()&255)==0);
     puts("PASS SLPI PDR instance, source, transaction, path, DOWN/UP, ACK and removal");
+    extern void marble_ssc_sync_display(void);
+    unsigned violations = 0;
+    for (unsigned cycle = 0; cycle < 2; ++cycle) {
+        gyro_test = 1;
+        gyro_attrs = gyro_enables = 0;
+        marble_ssc_display_power(0);
+        if (cycle) { channel.state(link_ctx,1); RX(hello); }
+        RX(available);
+        marble_ssc_sync_display();
+        RX(gyro_found); RX(gyro_found);
+        marble_ssc_sync_display();
+        assert(gyro_attrs == 1);
+        unsigned off = gyro_enables;
+        gyro_test = 2;
+        marble_ssc_display_power(1);
+        marble_ssc_sync_display();
+        marble_ssc_sync_display();
+        unsigned on = gyro_enables - off;
+        fprintf(stderr, "gyro cycle=%u off=%u on=%u\n", cycle, off, on);
+        violations += off != 0 || on != 1;
+        channel.state(link_ctx,0);
+    }
+    assert(!violations);
     int64_t milli;
     assert(!marble_ssc_f32_bits_to_milli(0,&milli) && !milli);
     assert(!marble_ssc_f32_bits_to_milli(0x80000000,&milli) && !milli);
