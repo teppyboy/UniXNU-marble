@@ -395,7 +395,7 @@ void marble_ssc_sync_display(void)
         struct SensorQuery *q = &gSensors[i];
         if (q->requested) {
             if (q->displayOn == want) continue;
-        } else if (i != 1 || !want || !q->attr) continue;
+        } else if (!q->attr || (i == 1 && !want)) continue;
         uint8_t packet[256];
         int n = i == 1 && !want
             ? marble_ssc_encode_disable(q->suid, ++gSscTxn, packet, sizeof packet)

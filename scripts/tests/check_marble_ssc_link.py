@@ -149,6 +149,7 @@ int marble_adsp_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
 }
 static unsigned gyro_test, gyro_attrs, gyro_enables;
 static unsigned reconcile, refuse_disable, accel_fast, accel_slow, gyro_off, light_on;
+static unsigned now_ms, room_at_ms, accel_attempts, accel_attrs;
 int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
     const uint8_t *p = bytes;
     assert(c && len >= 32 && len <= 512);
@@ -196,6 +197,7 @@ int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
         uint32_t id;
         memcpy(&id, pb+23, 4);
         if (reconcile) {
+            if (id == MARBLE_SSC_MSG_ATTR_REQ && pb[5] == 1) ++accel_attrs;
             if (id == MARBLE_SSC_MSG_DISABLE && pb[5] == 3) {
                 if (refuse_disable) { refuse_disable = 0; return -1; }
                 ++gyro_off;
@@ -204,6 +206,8 @@ int marble_slpi_send(MarbleAdspChannel *c,const void *bytes,uint32_t len) {
             } else if (id == MARBLE_SSC_MSG_ENABLE_CONT && pb[5] == 1) {
                 static const uint8_t fast[] = {0xa0,0x8d,6}, slow[] = {0x90,0xa1,15};
                 assert(size == 52 && !memcmp(pb+38, pb+42, 3));
+                ++accel_attempts;
+                if (now_ms < room_at_ms) return -1;
                 if (!memcmp(pb+38, fast, 3)) ++accel_fast;
                 else { assert(!memcmp(pb+38, slow, 3)); ++accel_slow; }
             } else if (id == MARBLE_SSC_MSG_ENABLE_CONT && pb[5] == 91) {
@@ -415,6 +419,25 @@ source += r'''
     fprintf(stderr, "late ALS off=%u on=%u\n", light_off, light_on-light_off);
     violations += light_off != 0 || light_on-light_off != 1;
 #endif
+    // Pending sends give the owner a 1 s service tick. No RX after discovery.
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        channel.state(link_ctx,0);
+        marble_ssc_display_power(1);
+        now_ms = accel_attempts = accel_attrs = accel_fast = accel_slow = 0;
+        room_at_ms = scenario == 2 ? UINT32_MAX : 1000;
+        channel.state(link_ctx,1); RX(hello); RX(available); RX(lookup);
+        assert(accel_attrs == 1 && accel_attempts == 1 && !accel_fast && !accel_slow);
+        if (scenario == 1) marble_ssc_display_power(0);
+        unsigned before = wakes;
+        for (now_ms = 1000; now_ms <= 4000; now_ms += 1000) {
+            marble_ssc_sync_display();
+            assert(wakes == before && accel_attrs == 1);
+            violations += accel_attempts != (scenario == 2 ? 1 + now_ms / 1000 : 2)
+                       || accel_fast != (scenario == 0) || accel_slow != (scenario == 1);
+        }
+        fprintf(stderr, "initial accel room_ms=%u attempts=%u fast=%u slow=%u\n",
+                room_at_ms, accel_attempts, accel_fast, accel_slow);
+    }
     assert(!violations);
     int64_t milli;
     assert(!marble_ssc_f32_bits_to_milli(0,&milli) && !milli);
