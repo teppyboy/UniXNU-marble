@@ -273,10 +273,6 @@ def sign_binary(target: Path, identifier: str, pagesize: int = PAGE_SIZE, entitl
     return match.group(1)
 
 
-def sign_4k(target: Path, identifier: str) -> str:
-    return sign_binary(target, identifier, pagesize=4096)
-
-
 def build_plugin(out_dir):
     sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
     out_dir.mkdir(parents=True, exist_ok=True)

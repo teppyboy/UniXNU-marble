@@ -295,14 +295,6 @@ def vtable_entries(collection, address_point):
 # ---------------------------------------------------------------------------
 
 
-def _exec_set(collection, member):
-    out = set()
-    for lo, hi in collection.exec_ranges(member):
-        out.add(lo)
-        out.add(hi)
-    return out
-
-
 def _in_exec(collection, member, va):
     for lo, hi in collection.exec_ranges(member):
         if lo <= va < hi:
