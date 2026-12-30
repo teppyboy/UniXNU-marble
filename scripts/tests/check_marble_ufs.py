@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Host verification for marble's UFS transport headers, alignment planner, range lock, buffer pool, and write cache."""
-from pathlib import Path
 import subprocess
-import tomllib
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from marble_workspace import BUILD
 
 repo = Path(__file__).resolve().parents[2]
-out = repo.parents[1] / 'outputs/UniXNU_marble/build/host-tests/marble-ufs'
+out = BUILD / 'host-tests/marble-ufs'
 out.mkdir(parents=True, exist_ok=True)
 ufs_tests = repo / 'shared/sources/ShengUfs/tests'
 

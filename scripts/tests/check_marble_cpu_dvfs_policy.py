@@ -1,8 +1,12 @@
-from pathlib import Path
 import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from marble_workspace import BUILD
 
 repo = Path(__file__).resolve().parents[2]
-out = repo.parents[1] / 'outputs/UniXNU_marble/build/host-tests/cpu-dvfs-policy'
+out = BUILD / 'host-tests/cpu-dvfs-policy'
 out.mkdir(parents=True, exist_ok=True)
 
 source = r'''#include "MarbleCpuIdlePolicy.h"

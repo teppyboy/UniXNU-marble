@@ -1,6 +1,13 @@
-from pathlib import Path
 import subprocess
-repo=Path(__file__).resolve().parents[2];out=repo.parents[1]/'outputs/UniXNU_marble/build/host-tests/gpu-idle-policy';out.mkdir(parents=True,exist_ok=True)
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from marble_workspace import BUILD
+
+repo = Path(__file__).resolve().parents[2]
+out = BUILD / 'host-tests/gpu-idle-policy'
+out.mkdir(parents=True, exist_ok=True)
 source=r'''#include "MarbleGpuIdlePolicy.h"
 #include <cassert>
 int main(){
@@ -30,7 +37,8 @@ int main(){
  for(unsigned n=0;n<100000;++n){assert(p.change(true,ok)==0);assert(p.lowConfirmed());assert(p.change(false,ok)==0);assert(!p.needsRestore());}
  assert(calls==200000);
 }
-''';(out/'test.cpp').write_text(source)
+'''
+(out/'test.cpp').write_text(source)
 subprocess.run(['xcrun','clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-I',str(repo/'package'),str(out/'test.cpp'),'-o',str(out/'test')],check=True)
 subprocess.run([str(out/'test')],check=True)
 print('PASS: 256 acknowledgement-failure sequences and100000 sleep/wake cycles; unacknowledged high votes block dispatch and failed idle votes disable further drops')

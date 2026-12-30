@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stage marble firmware sources and connect the local build tools."""
-from pathlib import Path
 
-from marble_sources import DEVICE, copy_sources
+from marble_sources import copy_sources
+from marble_workspace import DEVICE, ROOT, WORKSPACE
 
 
 def link(path, target):
@@ -12,10 +12,9 @@ def link(path, target):
 
 
 def prepare():
-    workspace = DEVICE.parents[1]
     platform = DEVICE / 'firmware'
-    tools = workspace / 'tools/marble-build'
-    tree = workspace / 'outputs/UniXNU_marble/firmware/tree'
+    tools = WORKSPACE / 'tools/marble-build'
+    tree = ROOT / 'firmware/tree'
     copy_sources(platform / 'source', tree)
     for name in ('bin', 'venv'):
         link(platform / name, tools / name)
