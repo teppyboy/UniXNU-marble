@@ -2,22 +2,53 @@
 """Save Android boot/GPT backups and calculate the marble UFS allocation."""
 import argparse
 import json
-from pathlib import Path
 import shlex
 import struct
 import subprocess
 import uuid
 import zlib
+from pathlib import Path
+
+from marble_workspace import read_json
+
+MIB = 1 << 20
+
+
+def minimum_bytes(storage, system):
+    """Lower bound only: the actual KernelSeed depends on the build."""
+    cursor = MIB
+    for name in ('OS', 'Cryptex1,SystemOS'):
+        image = system['images'][name]
+        packed = image['bytes'] - image['zero_extent']['length']
+        cursor += packed + (-packed % MIB)
+    # Firmware plus the 1 MiB mailbox rounds to at least 2 MiB before UFS clearance.
+    return (cursor + 2*MIB + 4*MIB + storage['data_logical_bytes']
+            + storage['userdata_tail_reserve_bytes'])
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--cache', required=True, type=Path)
+    parser.add_argument('--serial', required=True)
+    parser.add_argument('--size-gib', type=int, required=True)
+    args = parser.parse_args(argv)
+    if not args.serial.strip():
+        parser.error('--serial must not be blank')
+    if args.size_gib <= 0:
+        parser.error('--size-gib must be positive')
+    profiles = Path(__file__).resolve().parents[1] / 'profiles'
+    minimum = minimum_bytes(read_json(profiles / 'storage.json'),
+                            read_json(profiles / 'system.json'))
+    if args.size_gib * 1024**3 < minimum:
+        parser.error(f'--size-gib is below the profile lower bound ({minimum} bytes); '
+                     'actual KernelSeed size may require additional space')
+    return args
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cache',required=True,type=Path)
-    parser.add_argument('--serial',default='556fdfe')
-    parser.add_argument('--size-gib',type=int,default=32)
-    args=parser.parse_args();cache=args.cache.resolve();cache.mkdir(parents=True,exist_ok=True)
-    if args.size_gib <= 0:
-        parser.error('--size-gib must be positive')
+    args = parse_args()
+    cache = args.cache.resolve()
+    cache.mkdir(parents=True, exist_ok=True)
     linker=Path(__file__).resolve().parents[1]/'firmware/bin/ld.lld'
     subprocess.run(['clang','--target=aarch64-linux-gnu','-O2','-ffreestanding','-fno-stack-protector',
                     '-nostdlib','-static','-fuse-ld='+str(linker),str(Path(__file__).with_name('f2fs_resize.c')),
@@ -77,9 +108,12 @@ def main():
         size=struct.unpack_from('<I',data,at+12)[0];struct.pack_into('<I',data,at+16,zlib.crc32(data[at:at+size]))
     primary[8192:16384]=entries;backup[:8192]=entries
     (cache/'sda_gpt_primary_new.bin').write_bytes(primary);(cache/'sda_gpt_backup_new.bin').write_bytes(backup)
-    plan=dict(f2fs_old_blocks=old_blocks,f2fs_request_blocks=request,f2fs_new_blocks=actual,
-              userdata_first=first,userdata_old_last=userdata_old_last,userdata_new_last=new_first-1,
-              unixnu_first=new_first,unixnu_last=last,unixnu_bytes=(last-new_first+1)*4096,gpt_backup_lba=backup_lba)
+    plan = {
+        'f2fs_old_blocks': old_blocks, 'f2fs_request_blocks': request, 'f2fs_new_blocks': actual,
+        'userdata_first': first, 'userdata_old_last': userdata_old_last, 'userdata_new_last': new_first - 1,
+        'unixnu_first': new_first, 'unixnu_last': last, 'unixnu_bytes': (last - new_first + 1) * 4096,
+        'gpt_backup_lba': backup_lba,
+    }
     (cache/'storage_plan.json').write_text(json.dumps(plan,indent=2)+'\n')
     print(plan)
 
