@@ -4,13 +4,15 @@ import argparse
 import fcntl
 import hashlib
 import json
-from pathlib import Path
 import struct
 import tempfile
 from datetime import datetime
+from pathlib import Path
+
+from capture_resident import capture_processes, kernel_symbols
+from marble_workspace import BUILD
 from root_control import RootUsb
 from root_ui import memory_for
-from capture_resident import kernel_symbols, capture_processes
 
 DEVICE = Path(__file__).resolve().parents[1]
 RUNTIME_FIELDS = ('ready', 'opens', 'writes', 'frames', 'loud_frames', 'queued_segments', 'consumed_segments',
@@ -26,20 +28,21 @@ def decode_audio_route_snapshots(words, count):
         row = words[(n % 64) * 128:(n % 64 + 1) * 128]
         if len(row) != 128 or row[0] != n * 2 + 2:
             continue
-        snapshot = dict(sequence=n + 1, host_time=row[1] | row[2] << 32, pid=row[3],
-            speaker_starts=row[4], speaker_stops=row[5], speaker_users=row[6], start_error=signed(row[7]),
-            default_output_status=signed(row[8]), default_output=row[9], plugin_status=signed(row[10]), plugin=row[11],
-            serialization_status=signed(row[12]), serialization_present=row[13], category_status=signed(row[14]),
-            category=row[15], mode_status=signed(row[16]), mode=row[17], active_ports_status=signed(row[18]),
-            active_output_ports=row[19], connected_ports_status=signed(row[20]), connected_output_ports=row[21],
-            active_port_types=row[22:24], devices={})
+        devices = {}
+        snapshot = {'sequence': n + 1, 'host_time': row[1] | row[2] << 32, 'pid': row[3],
+            'speaker_starts': row[4], 'speaker_stops': row[5], 'speaker_users': row[6], 'start_error': signed(row[7]),
+            'default_output_status': signed(row[8]), 'default_output': row[9], 'plugin_status': signed(row[10]), 'plugin': row[11],
+            'serialization_status': signed(row[12]), 'serialization_present': row[13], 'category_status': signed(row[14]),
+            'category': row[15], 'mode_status': signed(row[16]), 'mode': row[17], 'active_ports_status': signed(row[18]),
+            'active_output_ports': row[19], 'connected_ports_status': signed(row[20]), 'connected_output_ports': row[21],
+            'active_port_types': row[22:24], 'devices': devices}
         for i, name in enumerate(names):
             d = row[32 + i * 16:48 + i * 16]
-            snapshot['devices'][name] = dict(lookup_status=signed(d[0]), device=d[1], alive_status=signed(d[2]),
-                alive=d[3], running_status=signed(d[4]), running=d[5], hog_status=signed(d[6]), hog_pid=signed(d[7]),
-                output_streams_status=signed(d[8]), output_streams=d[9], output_activity_status=signed(d[10]),
-                output_activity_bits=d[11], input_streams_status=signed(d[12]), input_streams=d[13],
-                input_activity_status=signed(d[14]), input_activity_bits=d[15])
+            devices[name] = {'lookup_status': signed(d[0]), 'device': d[1], 'alive_status': signed(d[2]),
+                'alive': d[3], 'running_status': signed(d[4]), 'running': d[5], 'hog_status': signed(d[6]), 'hog_pid': signed(d[7]),
+                'output_streams_status': signed(d[8]), 'output_streams': d[9], 'output_activity_status': signed(d[10]),
+                'output_activity_bits': d[11], 'input_streams_status': signed(d[12]), 'input_streams': d[13],
+                'input_activity_status': signed(d[14]), 'input_activity_bits': d[15]}
         result.append(snapshot)
     return result
 
@@ -47,6 +50,8 @@ def plugin_state(memory, symbols, layout, process, binary_path, probe=False):
     from kc_image import Image
     binary = Image(binary_path.read_bytes())
     command = binary.command(0x1b)
+    if command is None or command[1] != 24 or command[0] + 24 > len(binary.data):
+        raise ValueError('Missing or invalid LC_UUID')
     uuid = binary.data[command[0] + 8:command[0] + 24]
     read64 = lambda address: int.from_bytes(memory.read(address, 8), 'little')
     task = int(process['address'], 16) + read64(symbols['_proc_struct_size'])
@@ -59,7 +64,7 @@ def plugin_state(memory, symbols, layout, process, binary_path, probe=False):
     entry, seen, address = read64(vm_map + 24), set(), None
     while entry and entry != vm_map + 16 and entry not in seen and len(seen) < 20000:
         seen.add(entry)
-        previous, following, start, end = struct.unpack('<4Q', memory.read(entry, 32))
+        _previous, following, start, end = struct.unpack('<4Q', memory.read(entry, 32))
         if start < 0x180000000 and end - start >= 4096:
             try:
                 page = read(start, 4096)
@@ -133,12 +138,16 @@ def plugin_state(memory, symbols, layout, process, binary_path, probe=False):
     return result
 
 
+def decode_runtime(values):
+    return dict(zip(RUNTIME_FIELDS, values[:len(RUNTIME_FIELDS)], strict=True))
+
+
 def decode_audio_probe(p):
     signed = lambda value: value - (1 << 32) if value & 0x80000000 else value
     pins = ('gpio121_sck', 'gpio122_data0', 'gpio123_ws', 'gpio124_data1')
     result = {'signal_samples': p[12], 'silence_samples': p[13],
-        'signal_transitions': dict(zip(pins, p[0:4])), 'silence_transitions': dict(zip(pins, p[4:8])),
-        'signal_high_samples': dict(zip(pins, p[8:12]))}
+        'signal_transitions': dict(zip(pins, p[0:4], strict=True)), 'silence_transitions': dict(zip(pins, p[4:8], strict=True)),
+        'signal_high_samples': dict(zip(pins, p[8:12], strict=True))}
     for amp in range(2):
         a = p[16 + amp * 24:40 + amp * 24]
         result[f'amp{amp}'] = {'signal_polls': a[0], 'silence_polls': a[1],
@@ -153,7 +162,7 @@ def decode_audio_probe(p):
 def capture(kernel, output, plugin=None, probe=None):
     output.mkdir(parents=True, exist_ok=True)
     symbols = kernel_symbols(kernel, DEVICE / 'shared/sources/XnuPrelink')
-    report = {'captured_at': datetime.now().astimezone().isoformat(), 'kernel': str(kernel),
+    report: dict[str, object] = {'captured_at': datetime.now().astimezone().isoformat(), 'kernel': str(kernel),
         'kernel_sha256': hashlib.sha256(kernel.read_bytes()).hexdigest()}
     with (Path(tempfile.gettempdir()) / 'marble-rootstage-observer.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -170,19 +179,19 @@ def capture(kernel, output, plugin=None, probe=None):
                 if name in symbols:
                     values = list(struct.unpack('<' + 'I' * count, memory.read(symbols[name], count * 4)))
                     report[name] = values[0] if count == 1 else values
-            if '_marble_audio_probe' in report:
-                report['audio_probe'] = decode_audio_probe(report['_marble_audio_probe'])
-            if '_marble_haptics_runtime_stats' in report:
-                report['runtime'] = dict(zip(RUNTIME_FIELDS, report['_marble_haptics_runtime_stats']))
+                    if name == '_marble_audio_probe':
+                        report['audio_probe'] = decode_audio_probe(values)
+                    if name == '_marble_haptics_runtime_stats':
+                        report['runtime'] = decode_runtime(values)
             address, = struct.unpack('<Q', memory.read(symbols['_msgbufp'], 8))
-            magic, size, cursor, reader, data = struct.unpack('<4IQ', memory.read(address, 24))
+            magic, size, cursor, _reader, data = struct.unpack('<4IQ', memory.read(address, 24))
             if magic != 0x063061 or not 0 < size <= 1048576: raise ValueError('Invalid kernel message buffer')
             ring = memory.read(data, size)
             log = (ring[cursor:] + ring[:cursor]).lstrip(b'\0')
             (output / 'kernel.log').write_bytes(log)
             (output / 'haptics.log').write_text('\n'.join(line[:2000] for line in log.decode(errors='replace').splitlines()
                 if any(word in line.lower() for word in ('haptic', 'actuator', 'virtualaudio', 'audiomxd')))+'\n')
-            layout = json.loads((DEVICE.parents[1] / 'outputs/UniXNU_marble/build/kernel/kernel.layout.json').read_text())
+            layout = json.loads((BUILD / 'kernel/kernel.layout.json').read_text())
             processes = capture_processes(memory, symbols, layout['proc'])
             (output / 'processes.json').write_text(json.dumps(processes, indent=2)+'\n')
             report['audio_processes'] = [p for p in processes if any(word in p['name'].lower()
@@ -191,13 +200,13 @@ def capture(kernel, output, plugin=None, probe=None):
             if plugin and audio:
                 try:
                     report['plugin'] = plugin_state(memory, symbols, layout, audio, plugin)
-                except (ValueError, IOError) as error:
+                except (OSError, ValueError) as error:
                     report['plugin_error'] = str(error)
             probe_process = next((p for p in processes if p['name'].startswith('marble-haptics-p')), None)
             if probe and probe_process:
                 try:
                     report['probe'] = plugin_state(memory, symbols, layout, probe_process, probe, True)
-                except (ValueError, IOError) as error:
+                except (OSError, ValueError) as error:
                     report['probe_error'] = str(error)
         finally: channel.close()
     (output / 'haptics.json').write_text(json.dumps(report, indent=2)+'\n')
