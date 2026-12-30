@@ -62,8 +62,7 @@ class BluetoothProfile(unittest.TestCase):
                              'btqca', 'qbt_core', 'qbt_geni', 'qbt_linux', 'qbt_transport'})
 
     def test_jobs(self):
-        with patch.dict(sys.modules, {'kernel_toolchain': object()}):
-            import build_device as build
+        import build_device as build
         def jobs(labels):
             return {'LaunchDaemons': {f'/System/Library/LaunchDaemons/{name}.plist': {'Label': name} for name in labels}}
         data = plistlib.dumps(jobs(['org.unixnu.' + name for name in ('marble.cellular', 'marble.register-webkit', 'marble.debug', 'wifi.supplicant')]))

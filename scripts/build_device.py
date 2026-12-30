@@ -1,6 +1,4 @@
 """Build the marble kernel, complete runtime and RootStage image."""
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 import hashlib
 import json
 import os
@@ -11,11 +9,29 @@ import shutil
 import struct
 import subprocess
 import sys
-from target import (BUILD, DEVICE, INPUTS, KERNEL, OS_VOLUME, OUTPUT, SDK,
-                    SYSTEM, WORKSPACE, IOS_TARGET, PAGE_SIZE, XNU_16K_DIR, boot_runtime_script, digest, save)
-import marble_bluetooth as bt
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import build_board as board
 import kernel_toolchain as k
+import marble_bluetooth as bt
+from target import (
+    BUILD,
+    DEVICE,
+    INPUTS,
+    IOS_TARGET,
+    KERNEL,
+    OS_VOLUME,
+    OUTPUT,
+    PAGE_SIZE,
+    SDK,
+    SYSTEM,
+    WORKSPACE,
+    XNU_16K_DIR,
+    boot_runtime_script,
+    digest,
+    save,
+)
 
 base = INPUTS / 'runtime'
 work = BUILD / 'kernel'
@@ -46,8 +62,15 @@ def poster_provider_table():
     (work / 'MarblePosterProviders.inc').write_text('\n'.join(records) + '\n')
 
 
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        raise json.JSONDecodeError(f'{path}: {exc.msg}', exc.doc, exc.pos) from exc
+
+
 def stock_bindings(abi, family):
-    record = json.loads((abi.RECORDS / (family + '.json')).read_text())
+    record = _read_json(abi.RECORDS / (family + '.json'))
     if record['kernelcache_sha256'] != KERNEL['kernel']['prelink']['kernelcache_sha256']:
         raise ValueError(f'{family} bindings refer to a different kernel collection')
     folder = work / family
@@ -87,6 +110,7 @@ def kernel_build(bluetooth=False):
     voice_dir = os.environ.get('MARBLE_VOICE_DIR', WORKSPACE / 'cache/marble-voice-local/packs')
     extra_units, cellular, audio_mod, abi_mod = board.prepare_cellular(work, voice_dir)
     units.extend(extra_units)
+    board.check_units(units)
     with ThreadPoolExecutor(max_workers=8) as pool:
         objects = list(pool.map(lambda u: board.compile_unit(u, cellular, incremental=True, bluetooth=bluetooth), units))
     functions, data = audio_mod.bindings(work, work / 'MarbleCodecDevice.o', cellular[1])
@@ -100,22 +124,24 @@ def kernel_build(bluetooth=False):
                      for s in ('MarbleRootDisk', 'MarbleUfs')]
     storage_units.append((board.STORAGE / 'IOBlockStorageDevice.command.json',
                           SDK / 'marble-storage/generated/IOBlockStorageDevice.cpp'))
+    board.check_units(storage_units)
     with ThreadPoolExecutor(max_workers=8) as pool:
         storage_objs = list(pool.map(lambda u: board.compile_unit(u, cellular, incremental=True), storage_units))
     board.archive_replace(work / 'libMarbleStorage.a', storage_objs)
     gpu_sources = board.gpu_sources(board.PKG, board.SRC, board.SRC, work / 'NativeAdrenoAccelerator.cpp')
-    gpu_records = [SDK / 'marble-gpu/obj' / (s.stem + '.command.json') for s in gpu_sources]
+    gpu_units = [(k.gpu_record(source), source) for source in gpu_sources]
+    board.check_units(gpu_units)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        gpu_objs = list(pool.map(lambda r: k.compile_source(r, incremental=True), gpu_records))
+        gpu_objs = list(pool.map(lambda u: k.compile_source(*u, incremental=True), gpu_units))
     gpu_objs.extend(stock_bindings(abi_mod, 'marble-gpu'))
     board.archive_replace(work / 'libMarbleGpu.a', gpu_objs)
-    arm_cpu_obj = k.compile_source(board.BOOT / 'MarbleCpu.command.json',
+    arm_cpu_obj = k.compile_source(k.unit_record(board.BOOT / 'MarbleCpu.command.json', 'ArmCpu'),
                                    board.PKG / 'runtime/ArmCpu27.cpp', incremental=True)
     board.archive_replace(work / 'libArmCpu.a', [arm_cpu_obj])
     patched_dt = work / 'ArmDTPlatform.cpp'
     shutil.copyfile(board.SRC / 'ArmDTPlatform/ArmDTPlatform.cpp', patched_dt)
     subprocess.run(['patch', '-s', '-p0', str(patched_dt), str(DEVICE / 'patches/board/ArmDTPlatform.patch')], check=True)
-    arm_dt_obj = k.compile_source(board.BOOT / 'MarbleCpu.command.json',
+    arm_dt_obj = k.compile_source(k.unit_record(board.BOOT / 'MarbleCpu.command.json', 'ArmDTPlatform'),
                                   patched_dt, incremental=False)
     board.archive_replace(work / 'libArmDTPlatform.a', [arm_dt_obj])
     core_archive = XNU_16K_DIR / 'obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.link/mach.release.bcm2837.a'
@@ -145,9 +171,9 @@ def finish_kernel(fileset):
     swap.STUB_VA = stub['va']
     if swap.STUB_VA % 4 or len(swap._emit_stub()) > stub['size']:
         raise ValueError('Invalid SwapEnd adapter reservation')
-    meta = json.loads(fileset.with_suffix('.json').read_text())
+    meta = _read_json(fileset.with_suffix('.json'))
     meta['swap_end'] = swap.patch_swap_end(fileset)
-    meta['dyld_pins'] = dict(skipped=True, reason='XNU_NATIVE_CS_HASH_CACHE=0')
+    meta['dyld_pins'] = {'skipped': True, 'reason': 'XNU_NATIVE_CS_HASH_CACHE=0'}
     old = b'/private/var/db/.marble-ls-bindfs-v4\0'
     fileset.write_bytes(fileset.read_bytes().replace(old,old.replace(b'v4',b'v9')))
     meta.update(ls_marker='v9',candidate_sha256=digest(fileset))
@@ -185,7 +211,7 @@ def register_posters(cache, files):
                 info['EXAppExtensionAttributes']['EXExtensionPointIdentifier'] != 'com.apple.posterkit.provider'):
             raise ValueError(f'Invalid poster provider: {source}')
         target = '/System/Library/ExtensionKit/Extensions/' + source.name
-        extensions[target] = dict(_executablePath=target + '/' + exe, _infoPlist=info)
+        extensions[target] = {'_executablePath': target + '/' + exe, '_infoPlist': info}
         registered[name] = parent
         if files is None:
             continue
@@ -237,7 +263,7 @@ def configure_jobs(data, bluetooth=False):
 
 def install_wallpapers(files, info):
     from prepare_wallpaper import wallpaper_resources
-    identity = json.loads((DEVICE / 'profiles/wallpaper.json').read_text())
+    identity = _read_json(DEVICE / 'profiles/wallpaper.json')
     resources, report = wallpaper_resources(system, identity, BUILD / 'wallpaper-cache')
     for key in list(files):
         if key.startswith(('wallpaper/', 'wp-local/')):
@@ -269,7 +295,6 @@ def install_wallpapers(files, info):
 
 def resign_addon_binaries(files, info, pagesize):
     """Re-sign non-Apple Mach-O binaries inside runtime.gpuaddon at pagesize and update retired/added CDHashes."""
-    stock_hal = 'haptics-hal/'
     keep_hal = 'haptics-hal/MarbleHaptics.driver/MarbleHaptics'
     bundle_prefix = 'addons/NativeAdrenoMetal.bundle/'
     rebuilt_skip = {
@@ -295,9 +320,9 @@ def resign_addon_binaries(files, info, pagesize):
             bin_path.chmod(mode or 0o755)
             old_info = subprocess.run(['codesign', '--display', '--verbose=4', str(bin_path)],
                                       capture_output=True, text=True, check=True).stderr
-            old_hash_m = re.search(r'^CDHash=([0-9a-f]{40})$', old_info, re.M)
-            id_m = re.search(r'^Identifier=(.+)$', old_info, re.M)
-            ps_m = re.search(r'^Page size=(\d+)$', old_info, re.M)
+            old_hash_m = re.search(r'^CDHash=([0-9a-f]{40})$', old_info, re.MULTILINE)
+            id_m = re.search(r'^Identifier=(.+)$', old_info, re.MULTILINE)
+            ps_m = re.search(r'^Page size=(\d+)$', old_info, re.MULTILINE)
             if not old_hash_m or not id_m or not ps_m:
                 raise RuntimeError(f'Missing codesign metadata for {key}:\n{old_info}')
             if key == keep_hal:
@@ -324,9 +349,12 @@ def resign_addon_binaries(files, info, pagesize):
             subprocess.run(['codesign', '--verify', '--strict', str(bin_path)], check=True)
             new_info = subprocess.run(['codesign', '--display', '--verbose=4', str(bin_path)],
                                       capture_output=True, text=True, check=True).stderr
-            if not re.search(rf'^Page size={pagesize}$', new_info, re.M):
+            if not re.search(rf'^Page size={pagesize}$', new_info, re.MULTILINE):
                 raise RuntimeError(f'Expected Page size={pagesize} after resigning {key}')
-            new_hash = re.search(r'^CDHash=([0-9a-f]{40})$', new_info, re.M).group(1)
+            new_hash_m = re.search(r'^CDHash=([0-9a-f]{40})$', new_info, re.MULTILINE)
+            if not new_hash_m:
+                raise RuntimeError(f'Missing or invalid CDHash after resigning {key}')
+            new_hash = new_hash_m.group(1)
             retired.add(bytes.fromhex(old_hash_m.group(1)))
             added.add(bytes.fromhex(new_hash))
             files[key] = (mode, bin_path.read_bytes())
@@ -335,8 +363,8 @@ def resign_addon_binaries(files, info, pagesize):
 
 
 def runtime_build(compiler, bluetooth=False):
-    from prepare_phone_resources import unpack_addon
     from marble_native_metal import NM_REPO, build_plugin, pack_addon, sign_binary
+    from prepare_phone_resources import unpack_addon
     runtime.mkdir(parents=True, exist_ok=True)
     files = unpack_addon(base/'runtime.gpuaddon')
     bt.remove_audio_plugin(files)
@@ -361,7 +389,7 @@ def runtime_build(compiler, bluetooth=False):
     for key in list(files):
         if key.startswith(('event-timing/', 'haptics-tunings/')):
             del files[key]
-    info = json.loads((base/'report.json').read_text())
+    info = _read_json(base / 'report.json')
     resigned_retired, resigned_added = resign_addon_binaries(files, info, PAGE_SIZE)
     install_wallpapers(files, info)
     for key in list(files):
@@ -402,7 +430,7 @@ def runtime_build(compiler, bluetooth=False):
                 dst.chmod(files[key][0])
             files.pop(key)
     seed = runtime/'air-cache-system.nmpack'
-    seed_report = json.loads(seed.with_suffix('.json').read_text())
+    seed_report = _read_json(seed.with_suffix('.json'))
     if (seed_report.get('native_msaa') is not False or seed_report['build'] != SYSTEM['build']
             or seed_report.get('volume_uuid') != SYSTEM['images']['OS']['volume_uuid']
             or digest(seed) != seed_report['sha256'] or
@@ -423,9 +451,9 @@ def runtime_build(compiler, bluetooth=False):
                     DEVICE/'package/runtime/MarblePowerThreads.c','-o',exe],check=True)
     identity = sign_binary(exe,'org.unixnu.marble.power-threads', pagesize=PAGE_SIZE)
     nm_rev = subprocess.check_output(['git', '-C', NM_REPO, 'rev-parse', '--short', 'HEAD'], text=True).strip()
-    save(nm_bundle/'gpu-build.json', dict(build=SYSTEM['build'], driver='NativeAdrenoMetalV2',
-                                          native_metal_commit=nm_rev, abi='submit-manifest',
-                                          zero_vulkan=True, phone_ui_cdhash=ui_hash))
+    save(nm_bundle/'gpu-build.json', {'build': SYSTEM['build'], 'driver': 'NativeAdrenoMetalV2',
+                                          'native_metal_commit': nm_rev, 'abi': 'submit-manifest',
+                                          'zero_vulkan': True, 'phone_ui_cdhash': ui_hash})
     nm_cdhash = sign_binary(nm_bundle, 'org.blu-sharky.NativeAdrenoMetal', pagesize=PAGE_SIZE)
     for path in sorted(nm_bundle.rglob('*')):
         if path.is_file():
@@ -445,8 +473,8 @@ def runtime_build(compiler, bluetooth=False):
     subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE),
                     '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.wifi.launchd-cache',
                     '--detached', sig_path, path], check=True)
-    sig = dict(cdhash=boot['verified_cdhash'](path, sig_path),
-               detached_signature_sha256=digest(sig_path))
+    sig = {'cdhash': boot['verified_cdhash'](path, sig_path),
+               'detached_signature_sha256': digest(sig_path)}
     for item in (path, sig_path):
         files['xpc/'+item.name] = (0o644,item.read_bytes())
     retired = {bytes.fromhex(info['launchd_signature']['cdhash']),

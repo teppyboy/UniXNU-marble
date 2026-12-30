@@ -1,15 +1,16 @@
 """Build the marble board sources with the kernel SDK and ABI bindings."""
-from concurrent.futures import ThreadPoolExecutor
 import json
-import os
-import sys
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import kernel_toolchain as k
-from target import SDK as ROOT, DEVICE, BUILD, SYSTEM
-from marble_gpu_sources import gpu_sources
-from marble_panel_commands import generate
+import marble_gpu_sources
+import marble_panel_commands
+from target import BUILD, DEVICE, SYSTEM
+from target import SDK as ROOT
+
+gpu_sources = marble_gpu_sources.gpu_sources
+generate = marble_panel_commands.generate
 
 OUT = BUILD/'kernel'
 PKG = DEVICE/'package'
@@ -25,20 +26,36 @@ INCLUDES = [PKG/'MarblePkg/Include', SRC/'ArmSmmu4K', SRC/'Ath12kWifi/include',
             SRC/'QcomGeniSpi', IRIS/'include', IRIS/'shim', IRIS/'kernel', LINUX]
 
 
+def check_units(units):
+    seen = set()
+    for record, override in units:
+        source, obj = k.unit_paths(k.read_record(record) if override is None else None, override)
+        key = obj.name.casefold()
+        if key in seen:
+            raise ValueError(f'Duplicate kernel output: {source.stem}')
+        seen.add(key)
+
+
 def board_sources():
     for record in sorted(BOOT.glob('*.command.json')):
-        old = Path(json.loads(record.read_text())['source'])
+        try:
+            recipe = json.loads(record.read_text().strip().removesuffix(','))
+            old = Path(recipe.get('file') or recipe['source'])
+        except (OSError, ValueError, KeyError, AttributeError, TypeError) as exc:
+            raise ValueError(f'Invalid boot record: {record}') from exc
+        if old.stem in ('ArmCpu', 'ArmDTPlatform'):
+            continue
         group = old.parent.name
         source = PKG/old.name
         if group == 'generated':
             source = OUT/old.name
         elif group == 'audio':
             source = PKG/group/old.name
-        elif group != 'marble':
+        elif group not in ('marble', 'package'):
             source = SRC/group/old.name
         if old.stem == 'NativeLegacyDisplayHelpers':
             source = PKG/old.name
-            yield record, source
+            yield k.unit_record(record, source.stem), source
             continue
         if old.stem == 'MarbleCpuPowerProfile':
             source = PKG/'MarbleCpuSleep.c'
@@ -48,7 +65,7 @@ def board_sources():
             source = PKG/'runtime/MarbleUiPolicy27.c'
         elif group.endswith(('-runtime', '-display', '-ioav')) or old.stem in ('MarbleSurfaceClock', 'MarbleSystemOS', 'MarbleUiPolicy'):
             continue
-        yield record, source
+        yield k.unit_record(record, source.stem), source
     for name in ('MarblePerfHud.cpp', 'MarbleSsc.c', 'MarbleVideoCc.c', 'MarbleAppsSmmu.c', 'MarbleVideoFirmware.c',
                  'MarbleVideo.cpp', 'MarbleVideoToolbox.cpp'):
         yield None, PKG/name
@@ -63,6 +80,7 @@ def compile_unit(pair, cellular, incremental=False, bluetooth=False):
     record, source = pair
     if not record:
         record = BOOT/('MarbleMetal.command.json' if source.suffix == '.c' else 'MarbleDisplay.command.json')
+    record = k.unit_record(record, source.stem)
     flags = ['-I'+str(folder) for folder in INCLUDES] + ['-I'+str(OUT)]
     if source.stem in ('MarbleBacklight', 'MarbleQrtr', 'MarbleAdsp', 'MarbleSsc', 'NativeHomeInput', 'MarbleHid18'):
         flags += ['-DMARBLE_ALS_BRIDGE=1']
@@ -93,7 +111,10 @@ def archive_replace(target, objects):
     if not objects:
         return
     if target.is_file():
-        members = set(subprocess.check_output(['ar', 't', target], text=True).splitlines())
+        names = subprocess.check_output(['ar', 't', target], text=True).splitlines()
+        members = set(names)
+        if len(members) != len(names):
+            raise ValueError(f'Duplicate archive member in {target}')
         stale = []
         for obj in objects:
             name = Path(obj).name
@@ -106,15 +127,17 @@ def archive_replace(target, objects):
 
 
 def prepare_cellular(out, voice_dir):
-    import build_ioaudio as audio
     import audio_abi as abi
+    import build_ioaudio as audio
     from marble_xigua import prepare_bridge, qcom_source
+
     qcom = qcom_source()
     extra_units = []
     bridge = prepare_bridge(qcom, out)
     from prepare_marble_voice import header
     voice = Path(voice_dir).resolve()
-    from prepare_marble_speaker import speaker_header, feedback_header
+    from prepare_marble_speaker import feedback_header, speaker_header
+
     speaker_header(voice.parent/'vendor_acdb', out/'MarbleSpeakerInputs.inc')
     feedback_header(voice.parent/'vendor_acdb', out/'MarbleFeedbackInputs.inc')
     inc = out/'MarbleVoiceInputs.inc'
