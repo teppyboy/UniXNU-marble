@@ -248,7 +248,17 @@ static void testConcurrentRangePoolAndFlush() {
   // Each worker owns its own 512B sector inside block 0 and verifies its sector is never clobbered
   // by concurrent partial-block RMW from sibling threads!
   MemStore store(32);
-  std::atomic<unsigned> concurrentReaders{0}, maxReaders{0};
+  // The write-first workers below can run serially. Force two overlapping reads here.
+  const unsigned reader = rangeLock.acquire(rangeOps, 0, 0, false);
+  std::thread otherReader([&]() {
+    const unsigned other = rangeLock.acquire(rangeOps, 0, 0, false);
+    assert(other != reader && rangeLock.active == 2);
+    rangeLock.release(rangeOps, other);
+  });
+  otherReader.join();
+  rangeLock.release(rangeOps, reader);
+  assert(rangeLock.active == 0 && rangeLock.peak == 2);
+
   std::vector<std::thread> threads;
 
   for (unsigned tid = 0; tid < 8; ++tid) {
@@ -272,14 +282,10 @@ static void testConcurrentRangePoolAndFlush() {
 
         // Immediately verify our own sector back under a shared read range.
         tok = rangeLock.acquire(rangeOps, 0, 0, false);
-        const unsigned cur = concurrentReaders.fetch_add(1) + 1;
-        unsigned prev = maxReaders.load();
-        while (cur > prev && !maxReaders.compare_exchange_weak(prev, cur)) {}
         stage = pool.take(poolOps);
         VecBuf rb{rd};
         assert(marbleAlignedStoreIO(store, rb, stage, kStageBytes, false, false, off, 512) == 512);
         pool.give(poolOps, stage);
-        concurrentReaders.fetch_sub(1);
         rangeLock.release(rangeOps, tok);
         for (uint8_t b : rd) assert(b == tag);
 
@@ -316,7 +322,7 @@ subprocess.run([
     '-I', str(repo / 'package'),
     str(out / 'marble_storage_core_test.cpp'), '-o', str(out / 'marble_storage_core_test')
 ], check=True)
-subprocess.run([str(out / 'marble_storage_core_test')], check=True)
+subprocess.run([str(out / 'marble_storage_core_test')], check=True, timeout=60)
 
 # Static contract checks against production driver files.
 ufs_src = (repo / 'package/MarbleUfs.cpp').read_text()
