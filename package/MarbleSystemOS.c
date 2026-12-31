@@ -32,10 +32,8 @@ extern volatile int native_bindfs_boot_mount;
 __attribute__((used)) const unsigned int native_ios18_ce_page_shift = 14;
 __attribute__((used)) const unsigned int native_ios27_ce_page_shift = 14;
 int native_marble_prepare_systemos(proc_t, user_addr_t, user_addr_t *);
-int native_marble_bindfs_allowed(void);
 void native_marble_storage_register_data(mount_t);
 void native_marble_storage_getattr(mount_t, struct vfs_attr *, vfs_context_t);
-static int bootBindMount;
 static mount_t marble_capacity_data_mount;
 /* calls, aliases, errors, raw system bytes, Data total/available, exposed total, Data free. */
 __attribute__((used)) volatile uint64_t marble_storage_capacity[8];
@@ -161,11 +159,6 @@ void native_marble_ui_exit(proc_t process, const char *name, uint32_t reason_nam
            record->pid, record->reason_namespace, record->reason_code, pc);
 }
 
-int native_marble_bindfs_allowed(void)
-{
-    return (bootBindMount || native_bindfs_boot_mount) && proc_selfpid() == 1;
-}
-
 static int preparePreboot(proc_t process, user_addr_t scratch)
 {
     static const char *const paths[] = {
@@ -184,9 +177,9 @@ static int preparePreboot(proc_t process, user_addr_t scratch)
     if ((error = copyout("bindfs", request.type, 7)) ||
         (error = copyout("/private/preboot", request.path, 17)) ||
         (error = copyout(paths[0], request.data, strlen(paths[0]) + 1))) return error;
-    bootBindMount = 1;
+    native_bindfs_boot_mount = 1;
     error = mount(process, &request, &result);
-    bootBindMount = 0;
+    native_bindfs_boot_mount = 0;
     printf("MarbleStorage: preboot bind mount returned %d\n", error);
     return error;
 }
@@ -200,9 +193,9 @@ static int bindCryptex(proc_t process, user_addr_t scratch, const char *source, 
     if ((error = copyout("bindfs", request.type, 7)) ||
         (error = copyout(target, request.path, strlen(target) + 1)) ||
         (error = copyout(source, request.data, strlen(source) + 1))) return error;
-    bootBindMount = 1;
+    native_bindfs_boot_mount = 1;
     error = mount(process, &request, &result);
-    bootBindMount = 0;
+    native_bindfs_boot_mount = 0;
     printf("MarbleStorage: cryptex bind %s returned %d\n", target, error);
     return error;
 }
@@ -235,9 +228,9 @@ static void publishSystemApps(proc_t process, user_addr_t scratch, vnode_t stage
     int32_t result = 0;
     if (!error) {
         native_bindfs_boot_lowerrootvp = staged_root;
-        bootBindMount = 1;
+        native_bindfs_boot_mount = 1;
         error = mount(process, &request, &result);
-        bootBindMount = 0;
+        native_bindfs_boot_mount = 0;
         native_bindfs_boot_lowerrootvp = NULLVP;
     }
     if (staged_root && vnode_getwithref(staged_root) == 0) {
