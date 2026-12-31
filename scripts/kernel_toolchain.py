@@ -103,6 +103,7 @@ def validate_native(args, source, output, cwd):
         '-ferror-limit=10000', '-fno-builtin', '-fno-common', '-ftrivial-auto-var-init=zero',
         '-fsigned-bitfields', '-fmerge-all-constants', '-fc++-static-destructors=none', '-mno-implicit-sme',
         '-momit-leaf-frame-pointer', '-fno-strict-aliasing', '-mkernel', '-O2', '-Oz', '-mlinker-version=1166.2',
+        '-flto=full',
     }
     target = '--target=' + IOS_TARGET
     minimum = '-mios-version-min=' + DEPLOYMENT_TARGET
@@ -351,7 +352,7 @@ def archive_members(archive):
             if line.strip() and not line.strip().startswith('__.SYMDEF')]
 
 
-def link(families=('marble-gpu', 'marble-boot'), core=None):
+def link(families=('marble-gpu', 'marble-boot'), core=None, extra_archives=()):
     def saved(ext):
         return LINK/(NAME + '.' + ext)
     flags, archives = link_inputs((BASE/'.LDFLAGS').read_text().strip('\0\n'), saved('linkarchives').read_text())
@@ -380,6 +381,11 @@ def link(families=('marble-gpu', 'marble-boot'), core=None):
     missing = [family for family in families if family not in mapped]
     if missing:
         raise ValueError('Link archives omit board families: ' + ', '.join(missing))
+    for extra in extra_archives:
+        path = Path(extra)
+        if not path.is_file():
+            raise ValueError(f'Link archive absent: {path}')
+        archives.append(str(path))
     # Give ld the arm64e.kernel subtype before it opens the archives.
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64e', '-mkernel', '-xc',
                     '-c', '/dev/null', '-o', OUT/'abi.o'], check=True)

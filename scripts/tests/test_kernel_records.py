@@ -215,6 +215,19 @@ class Records(unittest.TestCase):
                      if any('swap_end' in str(arg) for arg in call.args[0]))))
         self.assertIn('-Wl,-exported_symbols_list,' + str(sdk / 'board-release.exports'), final)
 
+        wifi = self.root / 'wifi.a'
+        wifi.write_bytes(b'archive')
+        with patch.object(k, 'archive_members', return_value=['justlto.o', 'a.o']), \
+                patch.object(k.subprocess, 'run', return_value=ok) as run:
+            k.link(('marble-gpu', 'marble-boot'), core, extra_archives=(wifi,))
+        command = next(call.args[0] for call in run.call_args_list
+                       if any('swap_end' in str(arg) for arg in call.args[0]))
+        self.assertEqual(command[-3:], [str(wifi), '-o', out / 'kernel.unstripped'])
+        self.assertIn('-Wl,-force_load,' + str(core), command)
+        with patch.object(k, 'archive_members', return_value=['justlto.o', 'a.o']), \
+                self.assertRaisesRegex(ValueError, 'Link archive absent'):
+            k.link(('marble-gpu', 'marble-boot'), core, extra_archives=(self.root / 'missing.a',))
+
     def test_invalid(self):
         for change in ({'arguments': [str(self.root/'clang'), *self.args[1:]]}, {'directory': '.'},
                        {'output': 'wrong'}, {'arguments': self.args[:-6]}, {'file': 'wrong'}):
