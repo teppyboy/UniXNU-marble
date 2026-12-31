@@ -20,6 +20,29 @@ def startup_patches():
             for p in entries((BOARD / 'patches/xnu-12377/series').read_text())]
 
 
+def board_patches():
+    """Board changes the linked kernel carries beyond the upstream series.
+
+    webkit-gpu-page-size stays out: it skips a MACF check. The TrustCache and firehose
+    headers come from the pinned Apple sources that build_xnu_objects.sh extracts.
+    """
+    return [
+        'patches/xnu-11417/release-msgbuf-size.patch',
+        'patches/xnu-11417/marble-storage-capacity.patch',
+        'patches/xnu-11417/native-union-statfs-fsid.patch',
+        'patches/xnu-11417/swap-early-retry-and-budget.patch',
+        'patches/xnu-11417/marble-retained-sleep.patch',
+        'patches/xnu-11417/native-rtc.patch',
+        'shared/source/patches/xnu-12377/zzx-pmap-batch-flush-non-cacheable.patch',
+        'patches/xnu-11417/marble-edge-prime-cpu.patch',
+        'patches/xnu-11417/sheng-cpu-idle.patch',
+        'patches/xnu-11417/audiomxd-rt-computation-19m.patch',
+        'patches/xnu-11417/early-video-console.patch',
+        'patches/xnu-11417/native-pac-el0.patch',
+        'patches/xnu-11417/vm-shared-region-trace-none.patch',
+    ]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, usage='%(prog)s UNIXNU APPLE [-- COMMAND ...]')
     parser.add_argument('unixnu')
@@ -45,9 +68,10 @@ def main():
     patches.extend(['patches/xnu-12377/marble-startup.patch',
                     'patches/xnu-11417/fractional-mhz-microtime.patch'])
     patches.extend(startup)
+    patches.extend(board_patches())
     board = {'shared/source/patches/xnu/sheng-platform-power.patch',
              'patches/xnu-12377/marble-startup.patch',
-             'patches/xnu-11417/fractional-mhz-microtime.patch', *startup}
+             'patches/xnu-11417/fractional-mhz-microtime.patch', *startup, *board_patches()}
     with tempfile.TemporaryDirectory() as work:
         with tempfile.TemporaryFile() as archive:
             subprocess.run(['git', '-C', args.apple, 'archive', X], stdout=archive, check=True)

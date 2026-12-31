@@ -88,6 +88,25 @@ class SourceTests(unittest.TestCase):
                        'native_marble_cellular_text_fixup', 'cs_text_fixup'):
             self.assertNotIn(banned, text)
 
+    def test_board_patches(self):
+        paths = replay_marble.board_patches()
+        self.assertEqual(len(set(paths)), len(paths))
+        for path in paths:
+            self.assertTrue((ROOT / path).is_file(), path)
+        text = ''.join((ROOT / path).read_text() for path in paths)
+        for banned in ('mac_system_check_sysctlbyname', 'native_root_block_authorized',
+                       'native_marble_bindfs_allowed', 'BINDFS_ENTITLEMENT',
+                       'allow_engineering_caches', 'appsync', 'native_metal_cache_path',
+                       'native_marble_cellular_text_fixup', 'cs_text_fixup',
+                       'vt_kobj_grant', 'owner-dataprotect',
+                       'native_marble_ui_dyld_policy', 'skip-launch-constraints'):
+            self.assertNotIn(banned, text)
+        for required in ('patches/xnu-11417/native-rtc.patch',
+                         'patches/xnu-11417/marble-retained-sleep.patch',
+                         'patches/xnu-11417/native-pac-el0.patch',
+                         'patches/xnu-11417/sheng-cpu-idle.patch'):
+            self.assertIn(required, paths)
+
     def test_feeds(self):
         for source in tomllib.loads((ROOT / 'feeds.toml').read_text())['source']:
             self.assertTrue((ROOT / source['local']).is_dir(), source)

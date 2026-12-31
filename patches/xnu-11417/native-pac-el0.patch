@@ -1,6 +1,8 @@
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 51ab98c..c35a0ae 100644
 --- a/osfmk/arm64/locore.s
 +++ b/osfmk/arm64/locore.s
-@@ -375,6 +375,21 @@
+@@ -497,6 +497,21 @@ Lskip_stack_check_\@:
  	/* FALLTHROUGH */
  .endmacro
  
@@ -22,7 +24,7 @@
  #if __ARM_KERNEL_PROTECT__
  	.section __DATA_CONST,__const
  	.align 3
-@@ -453,24 +468,28 @@
+@@ -575,24 +590,28 @@ Lel1_sp1_serror_vector:
  	.align 7
  Lel0_synchronous_vector_64:
  	MAP_KERNEL
@@ -51,9 +53,9 @@
  	BRANCH_TO_KVA_VECTOR el0_serror_vector_64_long, 11
  
  	/* Fill out the rest of the page */
-@@ -1619,6 +1638,26 @@
- #endif  /* defined(ERET_IS_NOT_CONTEXT_SYNCHRONIZING) && !__ARM_KERNEL_PROTECT__ */
- 	strb	wzr, [x1, CPU_SYNC_ON_CSWITCH]
+@@ -2099,6 +2118,26 @@ Lskip_user_jop_keys_off:
+ Lskip_eret_isb:
+ #endif /* ERET_NEEDS_ISB */
  
 +#if HAS_NATIVE_PAC
 +	/* Match XNU's user JOP policy after authenticating the saved kernel state. */
