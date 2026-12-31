@@ -622,7 +622,7 @@ def board_services(files):
         mac = subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()
         hal = out/'hal'
         hal.mkdir()
-        bundle = compile_driver(hal, sdk, mac).parent
+        bundle = compile_driver(hal, Path(sdk), Path(mac)).parent
         for path in sorted(bundle.rglob('*')):
             if path.is_file():
                 mode = 0o755 if path.name == 'MarbleHaptics' else 0o644

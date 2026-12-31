@@ -135,6 +135,33 @@ class UnsignedRuntime(unittest.TestCase):
             self.assertFalse(any('codesign' in str(call) for call in run.call_args_list))
 
 
+class BoardServices(unittest.TestCase):
+    def test_haptics_driver_compiles_from_sdk_paths(self):
+        with tempfile.TemporaryDirectory() as root:
+            def agent(out):
+                (out / 'marble-cellular').write_bytes(MACHO)
+                return out / 'marble-cellular'
+
+            def supplicant(component, out):
+                for key in ('bin/unixnu-wpa_supplicant', 'etc/wifi/wpa_supplicant.conf',
+                            'daemons/org.unixnu.wifi.supplicant.plist'):
+                    (out / key).parent.mkdir(parents=True, exist_ok=True)
+                    (out / key).write_bytes(plistlib.dumps({'Label': 'org.unixnu.wifi.supplicant'}))
+
+            def clang(command, **kwargs):
+                Path(command[command.index('-o') + 1]).write_bytes(MACHO)
+
+            files = {}
+            with patch.object(build, 'runtime', Path(root)), patch.object(build, 'build_agent', agent), \
+                    patch.object(build, 'build_supplicant', supplicant), \
+                    patch.object(build.subprocess, 'check_output', return_value='/sdk\n'), \
+                    patch('build_marble_haptics.subprocess.run', side_effect=clang):
+                build.board_services(files)
+            self.assertEqual(files['wired-hal/MarbleHaptics.driver/MarbleHaptics'], (0o755, MACHO))
+            self.assertIn('wired-hal/MarbleHaptics.driver/Info.plist', files)
+            self.assertEqual(len(plistlib.loads(files['xpc/launchd.plist'][1])['LaunchDaemons']), 2)
+
+
 class InstalledRuntime(unittest.TestCase):
     def test_transform_retires_base_hashes_and_keeps_the_shared_finish(self):
         with tempfile.TemporaryDirectory() as root:
