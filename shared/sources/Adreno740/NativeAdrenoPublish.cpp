@@ -2183,6 +2183,31 @@ extern "C" bool native_adreno_preempt_irq()
     IOLockUnlock(g.lock);
     return done;
 }
+// Keep HFI votes on the same lock as submission. A canceled timer may
+// already be running, so recheck the pending deadline after taking the lock.
+extern "C" void native_marble_gpu_late_frame(uint64_t) __attribute__((weak_import));
+static thread_call_t displayDeadlineCall;
+static uint64_t displayDeadline;
+static void displayDeadlineFired(thread_call_param_t,thread_call_param_t)
+{
+    if(!g.published || !g.submit || !&native_marble_gpu_late_frame)return;
+    IOLockLock(g.lock);
+    const uint64_t now=mach_absolute_time();
+    uint64_t at=__atomic_load_n(&displayDeadline,__ATOMIC_ACQUIRE);
+    if(at && at<=now && !g.retire_in_flight && g.submit->outstanding() &&
+       __atomic_compare_exchange_n(&displayDeadline,&at,0ull,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
+        native_marble_gpu_late_frame(g.submit->outstanding());
+    IOLockUnlock(g.lock);
+}
+extern "C" void native_adreno_display_deadline(uint64_t at)
+{
+    if(!displayDeadlineCall)return;
+    __atomic_store_n(&displayDeadline,at,__ATOMIC_RELEASE);
+    if(!at)thread_call_cancel(displayDeadlineCall);
+    else if(at<=mach_absolute_time())thread_call_enter(displayDeadlineCall);
+    else thread_call_enter_delayed(displayDeadlineCall,at);
+}
+
 /* For the display's direct scanout (NativeLegacyDisplay): the newest fence handed out and the newest one the CP has written. The compositor
  * submits a frame's swap when its command buffer is scheduled, not when the GPU finished it; a display that reads the surface itself waits
  * for the fences handed out before the swap arrived. False before the GPU is published. */
@@ -2264,6 +2289,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         if(g.lock) {IOLockFree(g.lock); g.lock=nullptr;}
         return kIOReturnNoMemory;
     }
+    if(&native_marble_gpu_late_frame && !displayDeadlineCall)
+        displayDeadlineCall=thread_call_allocate(displayDeadlineFired,nullptr);
     /* The fence waiters' wake path. Without its lock or its thread call the waiters keep the board's pause. gpu-fence-wake=0 keeps
      * that pause too, for a comparison on the same image. */
     {

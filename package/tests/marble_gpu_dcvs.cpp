@@ -1,9 +1,24 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../MarbleGpuDcvsPolicy.h"
 #include "../MarbleGpuThermal.h"
+#include "../MarbleGpuDeadline.h"
 #include <cassert>
 
 int main() {
+    assert(marble_gpu_deadline(11200,10000,8333,3000)==15333);
+    assert(marble_gpu_deadline(17000,10000,8333,3000)==17000);
+    assert(marble_gpu_deadline(20000,10000,8333,3000)==23666);
+    assert(!marble_gpu_deadline(9999,10000,8333,3000));
+    assert(!marble_gpu_deadline(50000,10000,8333,3000));
+    assert(!marble_gpu_deadline(12000,10000,0,3000));
+    assert(marble_gpu_boost_floor(7,5,7)==7);
+    assert(marble_gpu_boost_floor(2,7,5)==5);
+    assert(marble_gpu_boost_floor(7,5,3)==3);
+    ShengGpuDevfreq df{};
+    assert(sheng_gpu_devfreq_update(&df,4,16000000,16000000)==4);
+    assert(sheng_gpu_devfreq_update(&df,4,34000000,10000000)==7);
+    assert(sheng_gpu_devfreq_update(&df,4,50000000,22000000)==4);
+    assert(sheng_gpu_devfreq_update(&df,4,50000000,0)==1);
     using namespace MarbleGpuThermal;
     constexpr uint32_t ctrl = 1u | (3u << 17);
     unsigned reads = 0;

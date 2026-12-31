@@ -2543,7 +2543,7 @@ index d8951e373f133d9aa825aae9ef82fd82ebfd9c6d..ad8b0fc9eb6565e9277c35e741f64d5a
      void noteTimeout(const uint32_t progress[6]);
      uint32_t readCntl() const;   /* CP_CONTEXT_SWITCH_CNTL as the hardware holds it (all ones when unreadable); STOP set means a switch is not done */
 diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
-index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..305bcfbb26cbdbcec47d83235bdae8e963f23803 100644
+index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..797943b9784724ecb020d1911af57d22a5738d7f 100644
 --- a/NativeAdrenoPublish.cpp
 +++ b/NativeAdrenoPublish.cpp
 @@ -7,7 +7,8 @@
@@ -4116,7 +4116,7 @@ index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..305bcfbb26cbdbcec47d83235bdae8e9
      /* Only the Adreno plugin's open (type NativeAdrenoPluginOpenType) is served. The original IOGPU library opens the accelerator with type 1
       * (and an API value in the upper bits) for an IOGPUDeviceUserClient, which this driver is not; refuse it cleanly. */
      if(type!=NativeAdrenoPluginOpenType) {
-@@ -1150,6 +2179,7 @@ extern "C" bool native_adreno_preempt_irq()
+@@ -1150,9 +2179,35 @@ extern "C" bool native_adreno_preempt_irq()
       * before it starts another), so nothing waits on the lock from this path. */
      if(!IOLockTryLock(g.lock))return false;
      const bool done=g.submit->preemptIrq();
@@ -4124,7 +4124,35 @@ index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..305bcfbb26cbdbcec47d83235bdae8e9
      IOLockUnlock(g.lock);
      return done;
  }
-@@ -1174,6 +2204,49 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
++// Keep HFI votes on the same lock as submission. A canceled timer may
++// already be running, so recheck the pending deadline after taking the lock.
++extern "C" void native_marble_gpu_late_frame(uint64_t) __attribute__((weak_import));
++static thread_call_t displayDeadlineCall;
++static uint64_t displayDeadline;
++static void displayDeadlineFired(thread_call_param_t,thread_call_param_t)
++{
++    if(!g.published || !g.submit || !&native_marble_gpu_late_frame)return;
++    IOLockLock(g.lock);
++    const uint64_t now=mach_absolute_time();
++    uint64_t at=__atomic_load_n(&displayDeadline,__ATOMIC_ACQUIRE);
++    if(at && at<=now && !g.retire_in_flight && g.submit->outstanding() &&
++       __atomic_compare_exchange_n(&displayDeadline,&at,0ull,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))
++        native_marble_gpu_late_frame(g.submit->outstanding());
++    IOLockUnlock(g.lock);
++}
++extern "C" void native_adreno_display_deadline(uint64_t at)
++{
++    if(!displayDeadlineCall)return;
++    __atomic_store_n(&displayDeadline,at,__ATOMIC_RELEASE);
++    if(!at)thread_call_cancel(displayDeadlineCall);
++    else if(at<=mach_absolute_time())thread_call_enter(displayDeadlineCall);
++    else thread_call_enter_delayed(displayDeadlineCall,at);
++}
++
+ /* For the display's direct scanout (NativeLegacyDisplay): the newest fence handed out and the newest one the CP has written. The compositor
+  * submits a frame's swap when its command buffer is scheduled, not when the GPU finished it; a display that reads the surface itself waits
+  * for the fences handed out before the swap arrived. False before the GPU is published. */
+@@ -1174,6 +2229,49 @@ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired)
  {
      return native_adreno_fences_detail(submitted,retired,nullptr);
  }
@@ -4174,7 +4202,7 @@ index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..305bcfbb26cbdbcec47d83235bdae8e9
  /* Publishes the service once. Everything passed in must outlive the system (the board probe keeps them in statics) and
   * the VM, submit object and ring must already be attached to the live GPU context. The core must not be open. */
  extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,NativeAdrenoRing *ring,
-@@ -1183,11 +2256,23 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -1183,11 +2281,25 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
      if(g.published || !vm || !submit || !ring || !clock || !clock->now_us)return kIOReturnBadArgument;
      gpuTraceInit();
      g.lock=IOLockAlloc();
@@ -4187,6 +4215,8 @@ index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..305bcfbb26cbdbcec47d83235bdae8e9
 +        if(g.lock) {IOLockFree(g.lock); g.lock=nullptr;}
          return kIOReturnNoMemory;
      }
++    if(&native_marble_gpu_late_frame && !displayDeadlineCall)
++        displayDeadlineCall=thread_call_allocate(displayDeadlineFired,nullptr);
 +    /* The fence waiters' wake path. Without its lock or its thread call the waiters keep the board's pause. gpu-fence-wake=0 keeps
 +     * that pause too, for a comparison on the same image. */
 +    {
@@ -4199,7 +4229,7 @@ index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..305bcfbb26cbdbcec47d83235bdae8e9
      g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.input_bits=input_bits;g.output_bits=output_bits;
      /* Per-process address spaces: without table switching every user connection would be refused (createVm needs it). */
      g.context=NativeAdrenoGpuContextObject();
-@@ -1205,7 +2290,30 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -1205,7 +2317,30 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
              [](void *cookie,uint64_t ttbr0)->IOReturn {return static_cast<NativeAdrenoGpuContext *>(cookie)->writeTtbr0(ttbr0);},g.context);
      }
      native_adreno_cp_aperture[3]=submit->tableMode();
@@ -4231,7 +4261,7 @@ index d2f44def9e2f4c6ab09ce5f41827a32780ecf072..305bcfbb26cbdbcec47d83235bdae8e9
      gpuTraceEvent(GpuTraceConfig,0,1,submit->tableMode(),submit->preemption(),input_bits,output_bits,submit->preemptionMode());
  #ifdef NATIVE_GPU_BUILD_ID
      const uint64_t build[]={NATIVE_GPU_BUILD_ID};
-@@ -1215,6 +2323,18 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
+@@ -1215,6 +2350,18 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit
          thread_t thread=nullptr;
          if(kernel_thread_start(nativeAdrenoHangcheck,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
      }

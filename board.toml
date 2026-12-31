@@ -100,7 +100,7 @@
   "marble-skip-setup=1",
   "no-lc=1",
   "armcpu-edge=1",
-  "sheng-gpu-preempt=2",
+  "sheng-gpu-preempt=1",
   "darkwake=0",
   "bluetooth=0",
   "marble-modem=1",

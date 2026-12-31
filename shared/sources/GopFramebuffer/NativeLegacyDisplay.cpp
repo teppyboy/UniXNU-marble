@@ -4,7 +4,9 @@
 #include "NativeLatchSchedule.h"
 #include "NativeDpuBackend.h"
 #include "../../../package/MarbleDpu.h"
+#include "../../../package/MarbleGpuDeadline.h"
 extern "C" uint64_t marbleGpuDisplayWaitAbs;
+extern "C" void native_adreno_display_deadline(uint64_t) __attribute__((weak_import));
 extern "C" int sheng_dpu_vblank_register(void (*)(void *),void *);
 extern "C" void sheng_dpu_vblank_arm(bool);
 extern "C" uint64_t sheng_dpu_vblank_last_abs(void);
@@ -576,7 +578,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         fenceWakeSource->enable();
         native_adreno_register_display_wake(&NativeLegacyDisplay::onGpuFencePass,fenceWakeSource);
     }
+    void beginFenceWait(const OriginalLegacySwapRequest *request) {
+        fenceSince=mach_absolute_time();
+        __atomic_store_n(&marbleGpuDisplayWaitAbs,fenceSince,__ATOMIC_RELEASE);
+        ++native_legacy_direct[9];
+        stat(6);
+        note(2,-1,request);
+        if(!primary || !gopHwVblank || !&native_adreno_display_deadline)return;
+        uint64_t lead=0;
+        nanoseconds_to_absolutetime(3000000ull,&lead);
+        const uint64_t deadline=marble_gpu_deadline(fenceSince,sheng_dpu_vblank_last_abs(),latchPeriod(),lead);
+        native_adreno_display_deadline(deadline);
+    }
     void cancelFenceWait() {
+        if(primary && fenceSince && &native_adreno_display_deadline)native_adreno_display_deadline(0);
         if(fenceWakeSource)native_adreno_disarm_display_watch();
         if(fenceTimer)fenceTimer->cancelTimeout();
         fenceFor=nullptr;fenceTarget=0;fenceSurfTarget[0]=fenceSurfTarget[1]=0;fenceSurfEpoch=0;
@@ -1236,6 +1251,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     bool gpuWrote(const OriginalLegacySwapRequest *request,OSObject *surface=nullptr,IOMemoryDescriptor *memory=nullptr,int slot=-1) {
         traceGpuComplete=false;
         if(fenceFor!=request) {
+            if(fenceSince)cancelFenceWait();
             fenceFor=request;fenceTarget=0;fenceSurfTarget[0]=fenceSurfTarget[1]=0;fenceSurfEpoch=0;
             fenceFirstPa=fenceMidPa=fenceLastPa=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;fenceSurfMode=false;
             fenceSlot=slot;
@@ -1304,7 +1320,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                         cancelFenceWait();
                         return true;
                     }
-                    if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&marbleGpuDisplayWaitAbs,fenceSince,__ATOMIC_RELEASE);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
+                    if(!fenceSince)beginFenceWait(request);
                     uint64_t elapsedNs=0;
                     absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&elapsedNs);
                     if(elapsedNs>=250000000ull && !fenceSlow) {native_legacy_direct[12]=native_legacy_direct[12]+1;fenceSlow=true;}
@@ -1361,7 +1377,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             cancelFenceWait();return true;
         }
-        if(!fenceSince) {fenceSince=mach_absolute_time();__atomic_store_n(&marbleGpuDisplayWaitAbs,fenceSince,__ATOMIC_RELEASE);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
+        if(!fenceSince)beginFenceWait(request);
         const uint64_t ns=elapsedNs;
         if(ns>=250000000ull && !fenceSlow) {
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
@@ -1674,6 +1690,7 @@ public:
         self->setProperty("NativeManifestErrors", native_adreno_method_stats[19][1] + native_adreno_method_stats[21][1], 32);
         self->setProperty("NativeSpringBoardExits", __atomic_load_n(&marble_primary_ui_exit_count[0], __ATOMIC_ACQUIRE), 32);
         self->setProperty("NativeBackboardExits", __atomic_load_n(&marble_primary_ui_exit_count[1], __ATOMIC_ACQUIRE), 32);
+        if(&native_gpu_dcvs)self->setProperty("NativeGpuDeadlineBoosts",native_gpu_dcvs[13],32);
         self->setProperty("NativeSurfFenceHits", native_legacy_surf_fences[0], 32);
         self->setProperty("NativeSurfFenceFast", native_legacy_surf_fences[2], 32);
         self->setProperty("NativeUbwcMode", uint32_t(&native_marble_dpu_ubwc_mode ? native_marble_dpu_ubwc_mode() : 0), 32);

@@ -420,6 +420,9 @@ uint64_t lastActiveSubmitUs;
 // The submission lock serializes reads of the Gen7 GMU XO busy counter.
 struct GpuDcvs {
     uint64_t lastTicks, lastUs, lastWork, wakeUntil, runNs;
+    ShengGpuDevfreq devfreq{};
+    uint64_t deadlineUntil;
+    unsigned deadlineFloor;
     uint64_t busy[3], span[3], work[3], kept[16];
     unsigned pos, keep, activeMask, hold;
     uint32_t busyPm;
@@ -468,9 +471,12 @@ struct GpuDcvs {
             return clampBoost(5u);
         };
         if (submit || pending) lastWork=now;
+        if (!panel || lpmOn) deadlineUntil=0;
+        const unsigned lateFloor = active && now<deadlineUntil ? deadlineFloor : 0u;
         if (!panel && !active) {lastUs=0;busyPm=0;demandActive=false;return 1;}
         if (!lastUs || now<=lastUs || now-lastUs>1000000ull) {
             lastUs=now;lastTicks=ticks();runNs=0;activeMask=0;busyPm=0;
+            devfreq={};
             for(unsigned i=0;i<3;++i)busy[i]=span[i]=work[i]=0;
             for(unsigned i=0;i<16;++i)kept[i]=0;
             sampleTemperature();
@@ -485,12 +491,15 @@ struct GpuDcvs {
             const auto base = sheng_gpu_dcvs_make_config(1,1,80,false,95,5);
             const auto cfg = sheng_gpu_dcvs_effective_config(&base,
                 lpmOn?SHENG_GPU_PM_LOW_POWER:SHENG_GPU_PM_AUTO,!panel,batC100>=4700?2u:(batC100>=4400?1u:0u));
-            return limited(clampBoost(sheng_gpu_dcvs_decide(&cfg,&initial,&state).want));
+            const auto initialVote=sheng_gpu_dcvs_decide(&cfg,&initial,&state);
+            return limited(clampBoost(marble_gpu_boost_floor(initialVote.want,
+                cfg.allow_boost ? lateFloor : 0u,cfg.max_level)));
         }
         if (now-lastUs<16000) {
             const bool boost=!lpmOn && ((active && (touch || pending>=2)) || (demandActive && (now<wakeUntil || waitAge<=250000000ull)));
-            const unsigned want = boost ? boostLevelFor(busyPm, pending) : ((touch && panel && !lpmOn && cur<5u) ? clampBoost(5u) : cur);
-            return limited(clampBoost(want));
+            const unsigned floor=boost ? boostLevelFor(busyPm,pending) : 0u;
+            // A submit between samples must not undo a higher vote from the last window.
+            return limited(marble_gpu_boost_floor(cur,floor>lateFloor?floor:lateFloor,hardCap));
         }
         sampleTemperature();
         const uint64_t t=ticks(),ns=(now-lastUs)*1000ull;
@@ -498,6 +507,8 @@ struct GpuDcvs {
         if (busyNs>ns) busyNs=ns;
         lastTicks=t;lastUs=now;
         // Guard against rolling-span dilution on >= 50 ms idle-floor windows (fuxi acf4c3e).
+        if (ns>=SHENG_GPU_POLL_NS && !pending)devfreq={};
+        const unsigned loadLevel=sheng_gpu_devfreq_update(&devfreq,cur,ns,busyNs);
         const unsigned prevPos=(pos+2)%3;
         if (ns>=50000000ull || (span[prevPos]>=50000000ull && ns<50000000ull)) {
             for(unsigned i=0;i<3;++i)busy[i]=span[i]=work[i]=0;
@@ -530,7 +541,10 @@ struct GpuDcvs {
             need,peak,runNs,(now-lastWork)*1000ull,waitAge,touch,demandForWake && now<wakeUntil,gpuMc};
         const auto decision=sheng_gpu_dcvs_decide(&cfg,&in,&state);
         const unsigned touchBoostLevel=boostLevelFor(busyPm,pending);
-        const unsigned want=limited(clampBoost((boost && cfg.allow_boost)?touchBoostLevel:decision.want));
+        unsigned floor=boost ? touchBoostLevel : 0u;
+        if (lateFloor>floor)floor=lateFloor;
+        if (active && loadLevel>floor && loadLevel>cur)floor=loadLevel;
+        const unsigned want=limited(marble_gpu_boost_floor(decision.want,cfg.allow_boost?floor:0u,cfg.max_level));
         if(want!=cur){hold=want>cur;state.down=0;}
         return want;
     }
@@ -600,6 +614,20 @@ extern "C" IOReturn native_marble_gpu_power_activity(bool mayIdle,uint64_t pendi
     marble_gpu_idle_power[13]=idlePolicy.needsRestore();
     marble_gpu_idle_power[14]=idlePolicy.idleDisabled();
     return status?kIOReturnIOError:kIOReturnSuccess;
+}
+// Called under the submit lock by the display deadline worker. Fuxi
+// doubles the current clock for one devfreq interval if the frame is late.
+extern "C" void native_marble_gpu_late_frame(uint64_t pending) {
+    if (!activeIdleEnabled || !pending || !native_marble_gmu_ready() ||
+        !__atomic_load_n(&marble_backlight_stats[7],__ATOMIC_ACQUIRE) ||
+        (&marble_low_power_mode && __atomic_load_n(&marble_low_power_mode,__ATOMIC_RELAXED))) return;
+    const unsigned cur=idlePolicy.currentLevel();
+    if (cur>=SHENG_GPU_TOP || dcvs.state.cooling || dcvs.state.warm_cap ||
+        marble_skin_gpu_cap_level(native_battery_stats[4],0,1)<=cur) return;
+    dcvs.deadlineFloor=sheng_gpu_level_for(2u*sheng_gpu_mhz[cur]);
+    dcvs.deadlineUntil=runtimeMicros()+SHENG_GPU_POLL_NS/1000;
+    if (!native_marble_gpu_power_activity(true,pending) && idlePolicy.currentLevel()>cur)
+        ++native_gpu_dcvs[13];
 }
 extern "C" bool native_marble_gmu_ready(void) {
     return __atomic_load_n(&ready, __ATOMIC_ACQUIRE);
