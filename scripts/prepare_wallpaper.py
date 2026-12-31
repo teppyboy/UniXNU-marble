@@ -9,6 +9,12 @@ import subprocess
 from marble_display_geometry import display_geometry, display_layout
 
 
+def wallpaper_screen():
+    display, layout = display_geometry(), display_layout()
+    return (f'{round(layout["logical_width"])}w-{round(layout["logical_height"])}h'
+            f'@{display["scale"]}x~iphone')
+
+
 def wallpaper_resources(ios_root, identity, cache):
     source = ios_root / 'Library/Wallpaper'
     cache.mkdir(parents=True, exist_ok=True)
@@ -16,8 +22,7 @@ def wallpaper_resources(ios_root, identity, cache):
     converted = 0
     native = 0
     display, layout = display_geometry(), display_layout()
-    screen = (f'{round(layout["logical_width"])}w-{round(layout["logical_height"])}h'
-              f'@{display["scale"]}x~iphone')
+    screen = wallpaper_screen()
 
     def add(path, destination, names=None):
         nonlocal converted

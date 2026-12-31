@@ -362,7 +362,7 @@ static int marble_poster_art(proc_t p, user_addr_t scratch, const char *name,
 
 #define WALLPAPER_ROOT "/private/var/ngpu/wp-local"
 #define WALLPAPER_DEFAULT "/Collections/iOS_17~iphone.wallpaperCollection/Wallpapers/7565.iOS_17-" \
-    MARBLE_WALLPAPER_SIZE "@3x~iphone.wallpaper/"
+    MARBLE_WALLPAPER_SCREEN ".wallpaper/"
 static void
 native_gpu_addon_install(proc_t p, user_addr_t scratch, int *local_posters)
 {
