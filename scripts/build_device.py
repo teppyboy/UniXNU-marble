@@ -384,7 +384,6 @@ def resign_addon_binaries(files, info, pagesize):
     return retired, added
 
 
-MACHO_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca')
 FIRMWARE = ('amss.bin', 'board-2.bin', 'm3.bin', 'regdb.bin')
 
 
@@ -404,9 +403,25 @@ def trust_module(records):
     return struct.pack('<I16sI', 2, hashlib.sha256(body).digest()[:16], len(records)) + body
 
 
+def unsigned_macho(data):
+    """Whether data is a thin arm64 Mach-O, the form the board builds, with no code signature."""
+    if data[:8] != struct.pack('<II', 0xfeedfacf, 0x100000c):
+        return False
+    count, = struct.unpack_from('<I', data, 16)
+    at = 32
+    for _ in range(count):
+        command, size = struct.unpack_from('<II', data, at)
+        if command == 0x1d:  # LC_CODE_SIGNATURE
+            return False
+        if size < 8:
+            raise ValueError('Invalid Mach-O load command')
+        at += size
+    return True
+
+
 def signing_required(files):
-    """The addon entries that still need an ad-hoc code signature."""
-    required = [key for key, (mode, data) in sorted(files.items()) if data[:4] in MACHO_MAGICS]
+    """The board binaries that still need an ad-hoc signature. Apple's signed files keep theirs."""
+    required = [key for key, (mode, data) in sorted(files.items()) if unsigned_macho(data)]
     if 'xpc/launchd.plist' in files:
         required.append('xpc/launchd.plist.sig')
     return required

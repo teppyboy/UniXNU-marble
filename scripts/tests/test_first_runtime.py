@@ -12,7 +12,9 @@ import build_device as build
 from marble_native_metal import pack_addon
 from prepare_phone_resources import unpack_addon
 
-MACHO = b'\xcf\xfa\xed\xfe' + bytes(4)
+MACHO = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0x80000002, 6, 0, 0, 0, 0)
+SIGNED = struct.pack('<8I', 0xfeedfacf, 0x100000c, 0x80000002, 6, 1, 16, 0, 0) + struct.pack('<4I', 0x1d, 16, 0, 0)
+GPU_ARCHIVE = struct.pack('>7I', 0xcafebabe, 1, 0x1000013, 0, 28, 4, 0) + b'\xcf\xfa\xed\xfe'
 
 
 def detached_signature(command, **kwargs):
@@ -58,7 +60,8 @@ class BoardJobs(unittest.TestCase):
 
 class UnsignedRuntime(unittest.TestCase):
     def test_signing_required_lists_macho_and_cache_signature(self):
-        files = {'bin/tool': (0o755, MACHO), 'etc/wifi/wpa_supplicant.conf': (0o644, b'ap_scan=1\n'),
+        files = {'bin/tool': (0o755, MACHO), 'posters-local/Apple': (0o755, SIGNED),
+                 'posters-local/Shaders.metallib': (0o644, GPU_ARCHIVE), 'etc/wifi/wpa_supplicant.conf': (0o644, b'ap_scan=1\n'),
                  'xpc/launchd.plist': (0o644, b'plist')}
         self.assertEqual(build.signing_required(files), ['bin/tool', 'xpc/launchd.plist.sig'])
 
