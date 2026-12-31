@@ -1,39 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Kernel-owned EP0 transport using marble's initialized eUSB2 PHY.
+// Runtime USB bridge: AppleUSBXDCI startup and bootloader reset.
 #include <IOKit/IOLib.h>
-#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
-#include <kern/thread.h>
-#include <kern/clock.h>
-#include <Protocol/RootStage.h>
-#include <arm/machine_routines.h>
-#include <sys/param.h>
-#include "RuntimeUsbRegisters.h"
 
-extern "C" unsigned native_root_runtime_read(unsigned, unsigned, void *, unsigned);
-extern "C" void native_hid_request_home(void);
-extern "C" void native_marble_touch_start(void);
-extern "C" void native_marble_gpu_start(void);
-extern "C" int native_marble_adreno_start(void);
-extern "C" volatile uint32_t native_legacy_output_blank;
-extern "C" void native_marble_gmu_stop(void);
-extern "C" void native_hid_request_tap(unsigned, unsigned);
-extern "C" void native_hid_request_contact(unsigned, unsigned, bool);
-extern "C" void native_root_block_request_snapshot(void);
 extern "C" void native_root_block_capture_log(void);
 extern "C" void native_runtime_usb_start(void);
-extern "C" void native_marble_watchdog_start(void);
 extern "C" void native_runtime_usb_stop(void);
 extern "C" void native_marble_buttons_stop(void);
 extern "C" void native_runtime_usb_report(char *, unsigned);
-extern "C" const ROOT_STAGE_TABLE *native_resident_table(void);
-extern "C" void native_marble_buttons_pulse(unsigned);
-extern "C" void native_marble_display_snapshot(void);
-extern "C" void native_marble_display_timing_request(void);
-extern "C" void native_marble_panel_refresh_request(unsigned);
-extern "C" void native_marble_rtc_observe(void);
-extern "C" void native_marble_rtc_host_sync(uint64_t);
 
 extern "C" void native_marble_usb_start(void);
 extern "C" void native_marble_usb_stop(void);
