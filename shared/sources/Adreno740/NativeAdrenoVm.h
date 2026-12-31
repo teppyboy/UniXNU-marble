@@ -151,7 +151,7 @@ class NativeAdrenoVm final {
     bool alias_degraded_=false;
     bool addAliasEdge(uint32_t s1,uint32_t s2);
     void removeAliasEdgesFor(uint32_t slot);
-    void trackImportedMap(Mapping *record,uint32_t my_slot);
+    void trackImportedMap(Mapping *record,uint32_t my_slot,bool owns_any);
     void trackImportedUnmap(Mapping *record,uint32_t my_slot);
     size_t free_hint_=0;   /* no free mappings_ slot below it */
     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
@@ -203,8 +203,8 @@ class NativeAdrenoVm final {
     size_t orderAt(unsigned upper,uint64_t iova) const;
     void insert(Mapping *);
     bool erase(Mapping *);
-    IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive) const;
-    bool exclusivePages(const NativeAdrenoMemory *,unsigned cls) const;
+    IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive,bool owns_any) const;
+    bool exclusivePages(const NativeAdrenoMemory *,unsigned cls,bool owns_any) const;
 public:
     NativeAdrenoVm()=default;
     ~NativeAdrenoVm()=default;

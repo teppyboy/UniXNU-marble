@@ -329,7 +329,7 @@ bool NativeAdrenoVm::occupant(uint64_t iova,uint64_t out[5]) const
     return false;
 }
 IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
-    unsigned permissions,unsigned writeback,unsigned shareability,bool exclusive) const
+    unsigned permissions,unsigned writeback,unsigned shareability,bool exclusive,bool owns_any) const
 {
     if(!memory || upper>1 || !regions_[upper].arena || !memory->backed() || memory->quarantined() ||
         !memory->bytes() || !memory->spanCount() || !(permissions&ArmSmmu4KRead) || (permissions&~15u) ||
@@ -365,8 +365,7 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
      * an import none of whose pages is there can only alias another import, which phys_index_ tracks per 4 KiB PFN in O(1). */
     const unsigned mine=aliasClass(permissions,writeback,shareability);
     if(spanCount()==class_spans_[mine&15])return kIOReturnSuccess;
-    if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
-    const bool importsOnly=memory->imported() && !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
+    const bool importsOnly=memory->imported() && !owns_any;
     if(importsOnly && !alias_degraded_) {
         if(!phys_index_.count())return kIOReturnSuccess;
         bool need_fallback=false;
@@ -389,6 +388,18 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
         }
         if(!need_fallback)return kIOReturnSuccess;
     }
+    /* Bounding-box pre-check: skip allocating/sorting the physical index if no other-class candidate overlaps [mem_phys_min, mem_phys_max). */
+    bool any_candidate=false;
+    for(size_t k=0;k<high_;++k) {
+        const Mapping &m=mappings_[k];
+        if(!m.memory || !m.mapped_spans || aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
+        if(importsOnly && !m.memory->imported())continue;
+        if(m.phys_min<m.phys_max && (m.phys_max<=mem_phys_min || mem_phys_max<=m.phys_min))continue;
+        any_candidate=true;
+        break;
+    }
+    if(!any_candidate)return kIOReturnSuccess;
+    if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
     for(size_t i=0;i<memory->spanCount();++i)alias_scratch_[i]=(uint32_t)i;
     NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),alias_scratch_,memory->spanCount());
     for(size_t k=0;k<high_;++k) {
@@ -404,14 +415,13 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
 /* Whether no mapped range can alias memory's pages with another cache/shareability/privilege class. A buffer this driver allocated
  * owns its pages until its unmap has completed (the free waits for it). An import (a user range, usually an IOSurface, which any
  * process may import again) can alias only another import or a range of driver memory it covers: it is exclusive when every mapped
- * import has its class and none of its pages lies in a buffer of this driver (NativeAdrenoMemory::ownsAnyPage). i568: about 100
- * surface imports of 5000-6000 spans each, every one checked against every other range. */
-bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cls) const
+ * import has its class and none of its pages lies in a buffer of this driver (owns_any computed once by map()). */
+bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cls,bool owns_any) const
 {
     if(!memory || !memory->imported())return true;   /* preflight refuses a null one */
     size_t imports=0;for(size_t k=0;k<16;++k)imports+=import_spans_[k];
     if(imports!=import_spans_[cls&15])return false;
-    return !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
+    return !owns_any;
 }
 NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle)
 {return const_cast<Mapping *>(static_cast<const NativeAdrenoVm *>(this)->find(handle));}
@@ -461,8 +471,10 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     const unsigned cls=aliasClass(permissions,writeback,shareability)&15;
     /* Room for the new spans' table transaction and their alias index. */
     if(memory && memory->spanCount() && !growScratch(memory->spanCount()))return kIOReturnNoResources;
-    const bool exclusive=exclusivePages(memory,cls);
-    IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability,exclusive);if(checked)return checked;
+    const bool owns_any=memory && memory->imported() && memory->backed() && memory->spanCount() &&
+        NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
+    const bool exclusive=exclusivePages(memory,cls,owns_any);
+    IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability,exclusive,owns_any);if(checked)return checked;
     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
     clock.lap(0,5); /* Previously omitted preflight; map slot 5 was unused. */
     ArmSmmu4KStatus status=observeCheap();if(status)return fail(status);
@@ -520,7 +532,7 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
     enlist(record);
     if(memory->imported()) {
         import_spans_[cls]+=spans;
-        trackImportedMap(record,(uint32_t)(record-mappings_));
+        trackImportedMap(record,(uint32_t)(record-mappings_),owns_any);
     }
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
@@ -1140,13 +1152,13 @@ void NativeAdrenoVm::removeAliasEdgesFor(uint32_t slot)
         }
     }
 }
-void NativeAdrenoVm::trackImportedMap(Mapping *record,uint32_t my_slot)
+void NativeAdrenoVm::trackImportedMap(Mapping *record,uint32_t my_slot,bool owns_any)
 {
     ++imported_count_;
     const NativeAdrenoMemory *memory=record->memory;
     const NativeAdrenoPhysicalSpan *spans=memory->spans();
     const size_t sc=memory->spanCount();
-    if(NativeAdrenoMemory::ownsAnyPage(spans,sc)) {
+    if(owns_any) {
         record->alias_flags|=AliasOwned;
         ++imported_aliases_owned_;
     }

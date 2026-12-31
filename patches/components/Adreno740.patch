@@ -7409,7 +7409,7 @@ index 83aa32a2e5dcb0a70ac2f5cd2a39ffc664384eef..ce4a9f307d0d8f59c1f20edc5b7458ec
      IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);
      IOReturn createQueue(NativeAdrenoAbiQueueReply *);
 diff --git a/NativeAdrenoVm.cpp b/NativeAdrenoVm.cpp
-index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07c156f0cd 100644
+index 85d3ab3d76edb51cc7e27a280daef2577593e286..6875ba4850340b08543dfb0d15e400b85ad71ec4 100644
 --- a/NativeAdrenoVm.cpp
 +++ b/NativeAdrenoVm.cpp
 @@ -1,7 +1,8 @@
@@ -7642,7 +7642,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
      return true;
  }
  IOReturn NativeAdrenoVm::invalidateAsid()
-@@ -196,6 +314,20 @@ IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignm
+@@ -196,8 +314,22 @@ IOReturn NativeAdrenoVm::findAddress(unsigned upper,size_t bytes,uint64_t alignm
          if(end>offset)offset=end;
      }
  }
@@ -7661,9 +7661,12 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
 +    return false;
 +}
  IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
-     unsigned permissions,unsigned writeback,unsigned shareability,bool exclusive) const
+-    unsigned permissions,unsigned writeback,unsigned shareability,bool exclusive) const
++    unsigned permissions,unsigned writeback,unsigned shareability,bool exclusive,bool owns_any) const
  {
-@@ -213,31 +345,57 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
+     if(!memory || upper>1 || !regions_[upper].arena || !memory->backed() || memory->quarantined() ||
+         !memory->bytes() || !memory->spanCount() || !(permissions&ArmSmmu4KRead) || (permissions&~15u) ||
+@@ -213,31 +345,68 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
      }
      if(a->config.output_bits<32 || a->config.output_bits>48)return kIOReturnBadArgument;
      uint64_t offset=0,limit=UINT64_C(1)<<a->config.output_bits;
@@ -7690,8 +7693,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
 +     * an import none of whose pages is there can only alias another import, which phys_index_ tracks per 4 KiB PFN in O(1). */
      const unsigned mine=aliasClass(permissions,writeback,shareability);
      if(spanCount()==class_spans_[mine&15])return kIOReturnSuccess;
-     if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
-     const bool importsOnly=memory->imported() && !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
++    const bool importsOnly=memory->imported() && !owns_any;
 +    if(importsOnly && !alias_degraded_) {
 +        if(!phys_index_.count())return kIOReturnSuccess;
 +        bool need_fallback=false;
@@ -7714,6 +7716,19 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
 +        }
 +        if(!need_fallback)return kIOReturnSuccess;
 +    }
++    /* Bounding-box pre-check: skip allocating/sorting the physical index if no other-class candidate overlaps [mem_phys_min, mem_phys_max). */
++    bool any_candidate=false;
++    for(size_t k=0;k<high_;++k) {
++        const Mapping &m=mappings_[k];
++        if(!m.memory || !m.mapped_spans || aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
++        if(importsOnly && !m.memory->imported())continue;
++        if(m.phys_min<m.phys_max && (m.phys_max<=mem_phys_min || mem_phys_max<=m.phys_min))continue;
++        any_candidate=true;
++        break;
++    }
++    if(!any_candidate)return kIOReturnSuccess;
+     if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
+-    const bool importsOnly=memory->imported() && !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
      for(size_t i=0;i<memory->spanCount();++i)alias_scratch_[i]=(uint32_t)i;
      NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),alias_scratch_,memory->spanCount());
      for(size_t k=0;k<high_;++k) {
@@ -7724,7 +7739,25 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
          for(size_t j=0;j<m.memory->spanCount();++j)
              if(index.overlaps(m.memory->spans()[j].physical,m.memory->spans()[j].bytes))return kIOReturnBadArgument;
      }
-@@ -299,6 +457,7 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+@@ -246,14 +415,13 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
+ /* Whether no mapped range can alias memory's pages with another cache/shareability/privilege class. A buffer this driver allocated
+  * owns its pages until its unmap has completed (the free waits for it). An import (a user range, usually an IOSurface, which any
+  * process may import again) can alias only another import or a range of driver memory it covers: it is exclusive when every mapped
+- * import has its class and none of its pages lies in a buffer of this driver (NativeAdrenoMemory::ownsAnyPage). i568: about 100
+- * surface imports of 5000-6000 spans each, every one checked against every other range. */
+-bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cls) const
++ * import has its class and none of its pages lies in a buffer of this driver (owns_any computed once by map()). */
++bool NativeAdrenoVm::exclusivePages(const NativeAdrenoMemory *memory,unsigned cls,bool owns_any) const
+ {
+     if(!memory || !memory->imported())return true;   /* preflight refuses a null one */
+     size_t imports=0;for(size_t k=0;k<16;++k)imports+=import_spans_[k];
+     if(imports!=import_spans_[cls&15])return false;
+-    return !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
++    return !owns_any;
+ }
+ NativeAdrenoVm::Mapping *NativeAdrenoVm::find(uint64_t handle)
+ {return const_cast<Mapping *>(static_cast<const NativeAdrenoVm *>(this)->find(handle));}
+@@ -299,11 +467,14 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
      if(!handle)return kIOReturnBadArgument;*handle=0;result_={};
      if(!attached_ || poisoned_)return kIOReturnNotReady;
      PhaseClock clock;
@@ -7732,7 +7765,16 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
      const unsigned cls=aliasClass(permissions,writeback,shareability)&15;
      /* Room for the new spans' table transaction and their alias index. */
      if(memory && memory->spanCount() && !growScratch(memory->spanCount()))return kIOReturnNoResources;
-@@ -320,6 +479,8 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+-    const bool exclusive=exclusivePages(memory,cls);
+-    IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability,exclusive);if(checked)return checked;
++    const bool owns_any=memory && memory->imported() && memory->backed() && memory->spanCount() &&
++        NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
++    const bool exclusive=exclusivePages(memory,cls,owns_any);
++    IOReturn checked=preflight(memory,upper,iova,permissions,writeback,shareability,exclusive,owns_any);if(checked)return checked;
+     if(next_handle_==UINT64_MAX)return kIOReturnNoResources;
+     clock.lap(0,5); /* Previously omitted preflight; map slot 5 was unused. */
+     ArmSmmu4KStatus status=observeCheap();if(status)return fail(status);
+@@ -320,6 +491,8 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
      if(!record) {memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
      *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0,upper};++objects_;
      if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
@@ -7741,7 +7783,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
      else {
          checked=memory->publishForDevice(0,memory->bytes(),permissions&ArmSmmu4KWrite,distrust_write_combined_);
          if(checked)return fail(ArmSmmu4KIoError);
-@@ -328,10 +489,16 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+@@ -328,10 +501,16 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
      /* Every span in one table transaction (the scratch was grown to them). */
      const size_t spans=record->spans;
      ArmSmmu4KRange *changes=changes_;
@@ -7758,7 +7800,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
      /* preflight cleared the pages of conflicting aliases with every range of both regions (exclusive, or checked against the other
       * classes' ranges there), so the table transaction does not check them against the existing ranges a second time: that pass
       * sorted every other-class range on each import map (i35abaf83: imports not exclusive 1679 maps, 3.56 ms each, 79% of all map
-@@ -350,7 +517,11 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+@@ -350,7 +529,11 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
      if(status)return fail(status);
      clock.lap(0,3);
      insert(record);record->mapped_spans=spans;result_.completed_spans=spans;
@@ -7766,12 +7808,12 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
 +    enlist(record);
 +    if(memory->imported()) {
 +        import_spans_[cls]+=spans;
-+        trackImportedMap(record,(uint32_t)(record-mappings_));
++        trackImportedMap(record,(uint32_t)(record-mappings_),owns_any);
 +    }
      clock.lap(0,4);clock.done(0,memory->bytes());
      {
          const unsigned kind=!memory->imported()?0:exclusive?1:2;
-@@ -363,19 +534,25 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
+@@ -363,19 +546,25 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t
  }
  IOReturn NativeAdrenoVm::unmap(uint64_t handle)
  {
@@ -7801,7 +7843,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
              return fail(ArmSmmu4KIoError);
      }
      clock.lap(1,2);
-@@ -389,19 +566,20 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+@@ -389,19 +578,20 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
      }
      ArmSmmu4KLiveRegion lower=upper?region(0):region(0,changes_,spans),high=upper?region(1,changes_,spans):region(1);
      ArmSmmu4KLiveResult update;
@@ -7826,7 +7868,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
      {
          const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;   /* page TLBIs, else the ASID */
          native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
-@@ -436,28 +614,988 @@ IOReturn NativeAdrenoVm::invalidateTlb()
+@@ -436,28 +626,988 @@ IOReturn NativeAdrenoVm::invalidateTlb()
          ArmSmmu4KInvalidateAllOwnedContext(&io_,streams_->bank,context_,budget_,&r);
      return status?fail(status):kIOReturnSuccess;
  }
@@ -7962,10 +8004,10 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
          if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError);
 +        const uint32_t dec=decFor(m);
 +        m.gpu_write_jobs=m.gpu_write_jobs>dec?m.gpu_write_jobs-dec:0;
-     }
++    }
 +    native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+(uint32_t)complete_skips_;
-     return kIOReturnSuccess;
- }
++    return kIOReturnSuccess;
++}
 +IOReturn NativeAdrenoVm::publishMappedScoped(const NativeAdrenoSubmitManifest *resolved,bool is_ws,
 +                                             NativeAdrenoGlobalImportIndex *imports)
 +{
@@ -8267,10 +8309,10 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
 +        if(m->maint_pins) {--m->maint_pins;if(vm_maint_pins_)--vm_maint_pins_;}
 +        if(item_status==kIOReturnSuccess && gpu_write_dec)
 +            m->gpu_write_jobs=m->gpu_write_jobs>gpu_write_dec?m->gpu_write_jobs-gpu_write_dec:0;
-+    }
+     }
 +    if(item_status!=kIOReturnSuccess)return fail(ArmSmmu4KIoError);
-+    return kIOReturnSuccess;
-+}
+     return kIOReturnSuccess;
+ }
 +void NativeAdrenoVm::unpinAcquireItem(uint64_t vm_handle)
 +{
 +    Mapping *m=find(vm_handle);
@@ -8365,13 +8407,13 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
 +        }
 +    }
 +}
-+void NativeAdrenoVm::trackImportedMap(Mapping *record,uint32_t my_slot)
++void NativeAdrenoVm::trackImportedMap(Mapping *record,uint32_t my_slot,bool owns_any)
 +{
 +    ++imported_count_;
 +    const NativeAdrenoMemory *memory=record->memory;
 +    const NativeAdrenoPhysicalSpan *spans=memory->spans();
 +    const size_t sc=memory->spanCount();
-+    if(NativeAdrenoMemory::ownsAnyPage(spans,sc)) {
++    if(owns_any) {
 +        record->alias_flags|=AliasOwned;
 +        ++imported_aliases_owned_;
 +    }
@@ -8824,7 +8866,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
  IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const
  {
      if(!cached || !dram)return kIOReturnBadArgument;
-@@ -475,6 +1613,8 @@ IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dra
+@@ -475,6 +1625,8 @@ IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dra
              uint32_t value=0;
              /* DRAM first: the cached reader writes its line back, so read after it DRAM would always agree (int-099). */
              if(native_adreno_dram_read32 && !native_adreno_dram_read32(span.physical+(offset-span.offset),&value))*dram=value;
@@ -8833,7 +8875,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
              /* A write-combined BO's own mapping is non-cacheable: read the cacheable alias instead, so a dirty line is still seen. */
              if(native_adreno_cached_read32 && !native_adreno_cached_read32(span.physical+(offset-span.offset),&value))*cached=value;
              break;
-@@ -487,14 +1627,83 @@ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
+@@ -487,14 +1639,83 @@ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
  {
      if(!reset)return kIOReturnBadArgument;
      if(!attached_ || poisoned_)return kIOReturnNotReady;
@@ -8920,7 +8962,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
  IOReturn NativeAdrenoVm::auditRange(uint64_t iova,size_t bytes,uint32_t *lines,uint32_t *dirty,uint32_t *stale) const
  {
      if(!lines || !dirty || !stale)return kIOReturnBadArgument;
-@@ -519,6 +1728,9 @@ IOReturn NativeAdrenoVm::auditRange(uint64_t iova,size_t bytes,uint32_t *lines,u
+@@ -519,6 +1740,9 @@ IOReturn NativeAdrenoVm::auditRange(uint64_t iova,size_t bytes,uint32_t *lines,u
              size_t chunk=4096-(size_t)(physical&4095);
              if(chunk>span->offset+span->bytes-at)chunk=span->offset+span->bytes-at;
              if(chunk>end-at)chunk=(end-at+63)&~(size_t)63;
@@ -8931,7 +8973,7 @@ index 85d3ab3d76edb51cc7e27a280daef2577593e286..52a223a00787651d608578ade5f3ce07
              *lines+=(uint32_t)(chunk/64);at+=chunk;
          }
 diff --git a/NativeAdrenoVm.h b/NativeAdrenoVm.h
-index 19d809544d60005ad42fc09d3e6e8973c9ca3fc5..cd0dbd53278660295a1dab61e5531d49773062b4 100644
+index 19d809544d60005ad42fc09d3e6e8973c9ca3fc5..a19097b0a114681549f77f4591df7b1fdd94f249 100644
 --- a/NativeAdrenoVm.h
 +++ b/NativeAdrenoVm.h
 @@ -1,9 +1,12 @@
@@ -9064,7 +9106,7 @@ index 19d809544d60005ad42fc09d3e6e8973c9ca3fc5..cd0dbd53278660295a1dab61e5531d49
 +    bool alias_degraded_=false;
 +    bool addAliasEdge(uint32_t s1,uint32_t s2);
 +    void removeAliasEdgesFor(uint32_t slot);
-+    void trackImportedMap(Mapping *record,uint32_t my_slot);
++    void trackImportedMap(Mapping *record,uint32_t my_slot,bool owns_any);
 +    void trackImportedUnmap(Mapping *record,uint32_t my_slot);
      size_t free_hint_=0;   /* no free mappings_ slot below it */
      size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
@@ -9080,6 +9122,17 @@ index 19d809544d60005ad42fc09d3e6e8973c9ca3fc5..cd0dbd53278660295a1dab61e5531d49
      Mapping *find(uint64_t);
      const Mapping *find(uint64_t) const;
      size_t orderBegin(unsigned upper) const {return upper?order_count_[0]:0;}
+@@ -93,8 +203,8 @@ class NativeAdrenoVm final {
+     size_t orderAt(unsigned upper,uint64_t iova) const;
+     void insert(Mapping *);
+     bool erase(Mapping *);
+-    IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive) const;
+-    bool exclusivePages(const NativeAdrenoMemory *,unsigned cls) const;
++    IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive,bool owns_any) const;
++    bool exclusivePages(const NativeAdrenoMemory *,unsigned cls,bool owns_any) const;
+ public:
+     NativeAdrenoVm()=default;
+     ~NativeAdrenoVm()=default;
 @@ -115,9 +225,11 @@ public:
       * synchronizes by ASID; this is the stronger form the submit path uses before each submission (int-070: on sheng the CP read
       * zeros from an IB whose table entry and DRAM were both correct, after the address had been mapped to other pages before). */
