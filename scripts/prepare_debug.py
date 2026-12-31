@@ -33,7 +33,11 @@ def main():
     if kernel == output:
         parser.error('source and debug output require distinct paths')
     profile = tomllib.loads((DEVICE / 'profiles/os/kernel/profile.toml').read_text())
-    report = json.loads((args.prelink_report or kernel.with_suffix('.json')).read_text())
+    report_path = args.prelink_report or kernel.with_suffix('.json')
+    try:
+        report = json.loads(report_path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'Invalid prelink report {report_path}: {exc}') from exc
     original_cache = report.get('base_kernelcache_sha256') or report.get('inputs', {}).get('kernelcache_sha256')
     if original_cache != profile['kernel']['prelink']['kernelcache_sha256'] or report.get('candidate_sha256') != sha(kernel):
         raise ValueError('Select the fileset kernel recorded against the original board collection')
@@ -41,7 +45,7 @@ def main():
             or report.get('allow_missing') or not report.get('candidate_written')):
         raise ValueError('Select the complete board fileset for panic/USB instrumentation')
     sys.path.insert(0, str(DEVICE / 'shared/sources/XnuPrelink'))
-    from kc_image import Image
+    from kc_image import Image  # pyright: ignore[reportMissingImports]
     collection = Image(kernel.read_bytes())
     offset = collection.entries['com.apple.kernel'][1] if collection.entries else 0
     image = Image(collection.data, offset)
@@ -69,8 +73,10 @@ def main():
     subprocess.run([sys.executable, str(DEVICE / 'scripts/patch-xnu-entry-probe.py'), str(output),
                     '--panic-screen', '--no-reset', '--panic-only'], env=env, check=True)
     # The source crypto POST hashes executable bytes; seal this instrumented copy.
-    subprocess.run([sys.executable, str(DEVICE / 'shared/source/scripts/seal-source-crypto-kernel.py'),
-                    str(output)], env=env, check=True)
+    source_bootstrap = b'_source_corecrypto14_bootstrap\0' in output.read_bytes()
+    if source_bootstrap:
+        subprocess.run([sys.executable, str(DEVICE / 'shared/source/scripts/seal-source-crypto-kernel.py'),
+                        str(output)], env=env, check=True)
     record = {'target': 'kernel', 'source_kernel': str(kernel), 'source_sha256': original,
               'debug_kernel': str(output), 'debug_sha256': sha(output), 'automatic_reset': False,
               'panic_display': ['build', 'kernel identity', 'formatted panic', 'LR', '20-frame backtrace'],

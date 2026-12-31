@@ -3,11 +3,11 @@
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tomllib
 
 REPO = Path(__file__).resolve().parent.parent
 WORKSPACE = REPO.parent.parent
@@ -20,17 +20,14 @@ PATCHES = REPO / 'patches/XnuPrelink/kernel'
 SOURCE = REPO / 'shared/sources/XnuPrelink'
 PINNED_KERNELCACHE_SHA256 = KERNEL['kernel']['prelink']['kernelcache_sha256']
 
-try:
-    import tomllib
-except ModuleNotFoundError:
-    import tomli as tomllib
-
-
 def sha256(path):
     digest = hashlib.sha256()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(1 << 20), b''):
-            digest.update(chunk)
+    try:
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 20), b''):
+                digest.update(chunk)
+    except OSError as exc:
+        raise ValueError(f'Cannot hash {path}: {exc}') from exc
     return digest.hexdigest()
 
 
@@ -49,7 +46,10 @@ def stage_toolkit(work):
     """Regenerate the toolkit overlay: upstream source plus reviewed fixtures."""
     toolkit = work / 'toolkit'
     if toolkit.exists():
-        shutil.rmtree(toolkit)
+        try:
+            shutil.rmtree(toolkit)
+        except OSError as exc:
+            raise ValueError(f'Cannot replace toolkit {toolkit}: {exc}') from exc
     shutil.copytree(SOURCE, toolkit)
     applied = []
     if PATCHES.is_dir():
@@ -92,7 +92,10 @@ def run_emit(toolkit, args, roots, initializers, slide):
     report = {}
     report_path = output.with_suffix('.json')
     if report_path.is_file():
-        report = json.loads(report_path.read_text())
+        try:
+            report = json.loads(report_path.read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'Invalid prelink report: {report_path}') from exc
     return proc.returncode, proc.stdout, report, report_path
 
 
@@ -163,8 +166,8 @@ def main():
     parser.add_argument('--kernelcache', type=Path, default=DEFAULT_KERNELCACHE)
     parser.add_argument('--native', type=Path,
                         help='symbol-bearing native kernel; default: release build if present, else the comparison reference')
-    parser.add_argument('--reference', type=Path, default=DEFAULT_REFERENCE,
-                        help='comparison kernel used only for fileset matching')
+    parser.add_argument('--reference', type=Path,
+                        help='comparison kernel used only for fileset matching; defaults to the SDK reference when present')
     parser.add_argument('--work', type=Path, default=REPO / 'build/prelink')
     parser.add_argument('--out', type=Path, default=REPO / 'build/prelink/fileset.macho')
     parser.add_argument('--allow-missing', action='store_true',
@@ -177,6 +180,10 @@ def main():
         args.native = DEFAULT_NATIVE if DEFAULT_NATIVE.is_file() else args.reference
     if not args.native.is_file():
         raise SystemExit(f'native kernel absent: {args.native}')
+    if args.reference is None and DEFAULT_REFERENCE.is_file():
+        args.reference = DEFAULT_REFERENCE
+    if args.reference is not None and not args.reference.is_file():
+        raise SystemExit(f'reference kernel absent: {args.reference}')
     args.work.mkdir(parents=True, exist_ok=True)
     roots, initializers, slide, _ = load_profile()
     toolkit, applied = stage_toolkit(args.work)
@@ -193,7 +200,7 @@ def main():
         status = 'incomplete-mappings'
     else:
         status = 'candidate-complete' if report.get('loadable') else 'mapped-not-loadable'
-    payload = write_records(report, args, applied, status, log)
+    write_records(report, args, applied, status, log)
     print(f'status: {status}')
     print(f"  missing: {summary['missing_references']} refs / {len(summary['missing_targets'])} targets")
     print(f"  stubbed: {summary['stubbed_references']} refs / {len(summary['stubbed_targets'])} targets")
