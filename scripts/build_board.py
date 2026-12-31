@@ -23,17 +23,14 @@ LATE = {'MarbleBattery', 'MarbleBootWatchdog', 'MarbleUsb', 'NativeHomeInput',
         'MarbleWifiNet', 'NativeAES', 'NativeKeyStoreEvents', 'MarbleRootDisk',
         'IOBlockStorageDevice', 'VtParavirt', 'coachz_baseband', 'MarbleCodecDevice'}
 INCLUDES = [PKG/'MarblePkg/Include', SRC/'ArmSmmu4K', SRC/'Ath12kWifi/include',
-            SRC/'QcomGeniSpi', IRIS/'include', IRIS/'shim', IRIS/'kernel', LINUX]
+            SRC/'QcomGeniSpi', SRC/'GopFramebuffer', IRIS/'include', IRIS/'shim',
+            IRIS/'kernel', LINUX]
 PREPARED = ('MarbleAdsp', 'NativeResident')
 # Board boot units: source paths relative to DEVICE; PREPARED units compile the
 # staged copy in OUT. board_sources() still accepts extra legacy BOOT records.
 BOOT_UNITS = (
-    'package/BootProcessProbe.c',
-    'package/BootUiTraceProbe.c',
     'package/GeniI2c.c',
-    'package/HidHomeProbe.cpp',
     'package/KeyStoreEvents.cpp',
-    'package/LegacyDisplayProbe.cpp',
     'package/MarbleAdsp.cpp',
     'package/MarbleAppPublication.c',
     'package/MarbleAppsSmmu.c',
@@ -83,7 +80,6 @@ BOOT_UNITS = (
     'package/QcomRpmh.c',
     'package/QcomSmem.c',
     'package/QcomSmp2p.c',
-    'package/RootUiSnapshot.cpp',
     'package/RootWatchdogPolicy.c',
     'package/RuntimeUsb.cpp',
     'package/audio/ShengAudioReach.c',
@@ -91,7 +87,6 @@ BOOT_UNITS = (
     'package/runtime/MarbleUiPolicy27.c',
     'shared/sources/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
     'shared/sources/GopFramebuffer/NativeLegacyDisplay.cpp',
-    'shared/sources/GopFramebuffer/NativeMobileDisplay.cpp',
     'shared/sources/QcomGeniSpi/GeniSpi.c',
     'shared/sources/QcomIris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c',
     'shared/sources/QcomIris/kernel/IrisMedia.cpp',
@@ -154,7 +149,9 @@ def board_sources():
             continue
         elif old.stem == 'MarbleUiPolicy27':
             source = PKG/'runtime/MarbleUiPolicy27.c'
-        elif group.endswith(('-runtime', '-display', '-ioav')) or old.stem in ('MarbleSurfaceClock', 'MarbleSystemOS', 'MarbleUiPolicy'):
+        elif (old.stem in ('MarbleModem', 'MarbleCodecDevice', 'MarbleIpaFirmware', 'coachz_baseband')
+              or group == 'runtime' or group.endswith(('-runtime', '-display', '-ioav'))
+              or old.stem in ('MarbleSurfaceClock', 'MarbleSystemOS', 'MarbleUiPolicy')):
             continue
         if source.stem in seen:
             continue
@@ -176,7 +173,8 @@ def unit_flags(source, cellular, bluetooth=False):
     if source.stem.startswith(('MarbleBluetooth', 'qbt_', 'btqca')):
         flags += ['-I'+str(SRC/'QcaBluetooth'/folder) for folder in ('include', 'src', 'shim', 'out/linux')]
     qcom, _ = cellular
-    flags += ['-I'+str(folder) for folder in (PKG, PKG/'audio', qcom/'baseband', qcom/'ipa', source.parent)]
+    flags += ['-I'+str(folder) for folder in (PKG, PKG/'audio', ROOT/'marble-hid/include',
+                                              qcom/'baseband', qcom/'ipa', source.parent)]
     if source.stem == 'MarbleUiPolicy27' and SYSTEM['build'] == '24C101':
         flags.append('-DMARBLE_CACHE_24C101=1')
     if source.stem == 'MarbleRuntime18':

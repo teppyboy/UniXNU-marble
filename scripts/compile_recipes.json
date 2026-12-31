@@ -8,8 +8,6 @@
     "c": "build/xnu/ios-release-obj/RELEASE_ARM64_BCM2837/iokit/RELEASE/IOStringFuncs.o.json"
   },
   "units": {
-    "BootProcessProbe": {"template": "osfmk"},
-    "BootUiTraceProbe": {"template": "osfmk"},
     "MarbleAppPublication": {"template": "bsd"},
     "MarbleCpuSleep": {"template": "osfmk"},
     "MarbleMetal": {"template": "bsd"},

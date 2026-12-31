@@ -16,7 +16,9 @@ from pathlib import Path
 import build_board as board
 import kernel_toolchain as k
 import marble_bluetooth as bt
+from build_marble_firmware import build as build_firmware
 from build_marble_haptics import build_driver
+from build_marble_wifi import build as build_wifi
 from cellular import LABEL as CELLULAR
 from cellular import build_agent
 from cellular import job as cellular_job
@@ -109,9 +111,9 @@ STORAGE_UNITS = ('MarbleRootDisk', 'MarbleUfs')
 def storage_units(root=None, storage=None):
     root = Path(root or DEVICE)
     storage = Path(storage or SDK / 'marble-storage')
-    units = [(storage / (name + '.command.json'), root / 'package' / (name + '.cpp'))
+    units = [(storage / 'obj' / (name + '.command.json'), root / 'package' / (name + '.cpp'))
              for name in STORAGE_UNITS]
-    units.append((storage / 'IOBlockStorageDevice.command.json',
+    units.append((storage / 'obj' / 'IOBlockStorageDevice.command.json',
                   storage / 'generated/IOBlockStorageDevice.cpp'))
     return units
 
@@ -175,6 +177,9 @@ def kernel_build(bluetooth=False):
         objects.append(obj)
     objects.extend(stock_bindings(abi_mod, 'marble-boot'))
     board.archive_replace(work / 'libMarbleBoot.a', objects)
+    firmware = build_firmware(INPUTS / 'firmware/adsp2.mbn', INPUTS / 'firmware',
+                              work / 'marble-firmware.o')
+    board.archive_replace(work / 'libMarbleBoot.a', [firmware])
     storage_pairs = storage_units()
     board.check_units(storage_pairs)
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -196,10 +201,10 @@ def kernel_build(bluetooth=False):
     arm_dt_obj = k.compile_source(k.unit_record(board.BOOT / 'MarbleCpu.command.json', 'ArmDTPlatform'),
                                   patched_dt, incremental=False)
     board.archive_replace(work / 'libArmDTPlatform.a', [arm_dt_obj])
+    _, wifi_archive = build_wifi(DEVICE / 'shared/sources/Ath12kWifi', work / 'wifi')
     core_archive = XNU_16K_DIR / 'obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.link/mach.release.bcm2837.a'
-    from marble_necp import network_core
-    core_archive = network_core(core_archive)
-    k.link(('marble-gpu','marble-boot','marble-storage','armcpu','armdt-platform'), core_archive)
+    k.link(('marble-gpu','marble-boot','marble-storage','armcpu','armdt-platform'), core_archive,
+           extra_archives=(wifi_archive,))
     native = work/'kernel.native.macho'
     old = KERNEL['kernel']['linked_systemos_volume_uuid'].encode()
     new = SYSTEM['images']['Cryptex1,SystemOS']['volume_uuid'].encode()
@@ -209,7 +214,8 @@ def kernel_build(bluetooth=False):
             raise ValueError('Kernel SystemOS volume reference must be unique')
         native.write_bytes(raw.replace(old, new))
     fileset = work/'kernel.fileset.macho'
-    subprocess.run([sys.executable,DEVICE/'scripts/prelink.py','--native',native,'--work',work/'prelink','--out',fileset],check=True)
+    subprocess.run([sys.executable,DEVICE/'scripts/prelink.py','--native',native,'--reference',native,
+                    '--work',work/'prelink','--out',fileset],check=True)
     finish_kernel(fileset)
 
 def finish_kernel(fileset):

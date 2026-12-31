@@ -85,21 +85,21 @@ class CompileRecords(unittest.TestCase):
         tree = self.root / 'tree'
         audio = self.root / 'MarbleAudio.cpp'
         audio.write_text('int audio;')
-        probe = self.root / 'BootProcessProbe.c'
-        probe.write_text('int probe;')
+        sleep = self.root / 'MarbleCpuSleep.c'
+        sleep.write_text('int sleep;')
         backlight = self.root / 'MarbleBacklight.cpp'
         backlight.write_text('int backlight;')
         jobs = records.boot_jobs(data, tree, (Path('/qcom'), ()),
-                                 [(None, audio), (None, probe), (None, backlight)])
+                                 [(None, audio), (None, sleep), (None, backlight)])
         by_stem = {job['stem']: job for job in jobs}
         self.assertIn('-DMARBLE_VOICE_INPUTS=1', by_stem['MarbleAudio']['flags'])
         self.assertIn('-Oz', by_stem['MarbleAudio']['flags'])
         self.assertTrue(all('-DMARBLE_IOS27=1' in job['flags'] for job in jobs))
         self.assertEqual(by_stem['MarbleAudio']['recipe'],
                          tree / data['templates']['iokit'])
-        self.assertEqual(by_stem['BootProcessProbe']['recipe'],
+        self.assertEqual(by_stem['MarbleCpuSleep']['recipe'],
                          tree / data['templates']['osfmk'])
-        self.assertEqual(by_stem['BootProcessProbe']['language'], 'c')
+        self.assertEqual(by_stem['MarbleCpuSleep']['language'], 'c')
         self.assertTrue(by_stem['MarbleBacklight']['late'])
         self.assertFalse(by_stem['MarbleAudio']['late'])
         with self.assertRaisesRegex(ValueError, 'late differs'):
@@ -135,7 +135,7 @@ class CompileRecords(unittest.TestCase):
             os.environ.pop('MARBLE_RECORDS', None)
             pairs = list(board.board_sources())
         sources = {source.stem: source for _, source in pairs}
-        self.assertEqual(len(sources), 78)
+        self.assertEqual(len(sources), 72)
         self.assertEqual(sources['MarbleAdsp'], out / 'MarbleAdsp.cpp')
         self.assertEqual(sources['NativeResident'], out / 'NativeResident.cpp')
         self.assertIn('MarbleVideoCc', sources)
@@ -143,13 +143,16 @@ class CompileRecords(unittest.TestCase):
         self.assertIn('MarbleUiPolicy27', sources)
         self.assertNotIn('MarbleUiPolicy', sources)
         self.assertNotIn('MarbleSystemOS', sources)
+        for removed in ('BootProcessProbe', 'BootUiTraceProbe', 'HidHomeProbe',
+                        'LegacyDisplayProbe', 'NativeMobileDisplay', 'RootUiSnapshot'):
+            self.assertNotIn(removed, sources)
         self.assertIn('MarbleSystemOS.c', build.RUNTIME_UNITS)
         cellular = {'MarbleModem', 'MarbleCodecDevice', 'MarbleIpaFirmware', 'coachz_baseband'}
         bluetooth = {'MarbleBluetooth', 'MarbleBluetoothFirmware', 'btqca', 'qbt_core',
                      'qbt_geni', 'qbt_linux', 'qbt_transport'}
         derived = (set(sources) | {Path(name).stem for name in build.RUNTIME_UNITS}
                    | cellular | bluetooth)
-        self.assertEqual(len(derived), 95)
+        self.assertEqual(len(derived), 89)
         self.assertLessEqual(set(records.load_recipes()['units']), derived)
         self.assertEqual([source.stem for _, source in build.storage_units(
             REPO, self.root / 'storage')],
@@ -157,6 +160,24 @@ class CompileRecords(unittest.TestCase):
         gpu = build.kernel_gpu_sources(self.root / 'kernel', REPO)
         self.assertIn(self.root / 'kernel/NativeAdrenoAccelerator.cpp', gpu)
         self.assertEqual(len({source.stem for source in gpu}), len(gpu))
+
+    def test_wifi_producer_manifest_and_keep_list(self):
+        import build_marble_wifi as wifi
+        module = self.root / 'wifi'
+        (module / 'tools').mkdir(parents=True)
+        (module / 'tools/sources-ath11k.txt').write_text(
+            '# comment\nath11k:src/foo.c\nmhi:boot.c\nqmi:qmi.c\nsrc/nw_mainline.c\n'
+            'mac80211:main.c\ncrypto:aes-siv.c\ngenerated:events.c\n')
+        out = self.root / 'objects'
+        jobs = wifi.jobs_for(module, out)
+        self.assertTrue(all(obj.parent == out for _, obj, _ in jobs))
+        self.assertEqual([obj.name for _, obj, _ in jobs],
+                         ['ath11k_foo.o', 'mhi_boot.o', 'qmi_qmi.o', 'nw_mainline.o',
+                          'mac80211_main.o', 'crypto_aes-siv.o', 'generated_events.o'])
+        self.assertIn('-Daes_siv_encrypt=nw_aes_siv_encrypt', jobs[-2][2])
+        self.assertIn('_nw_wifi_start', wifi.KEEP)
+        self.assertIn('_nw_wifi_poll', wifi.KEEP)
+        self.assertNotIn('sock_release', wifi.KEEP)
 
     def test_shared_staging_signature_and_units(self):
         params = inspect.signature(build.stage_kernel_inputs).parameters

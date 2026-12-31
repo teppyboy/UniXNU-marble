@@ -76,6 +76,9 @@ def _template_args(recipe_path):
             clean += [flag, value]
             index += 2
             continue
+        if flag == '-flto=full':
+            index += 1
+            continue
         clean.append(flag)
         index += 1
     return raw, clean
@@ -256,6 +259,7 @@ def main():
                           if key != 'headers'}, indent=2))
     entries = {}
     if 'storage' in args.groups or 'gpu' in args.groups:
+        args.work.mkdir(parents=True, exist_ok=True)
         jobs = storage_gpu_jobs(data, args.tree, args.root, args.storage, args.work, selected)
         entries.update(emit(jobs, args.output))
     if 'boot' in args.groups:
