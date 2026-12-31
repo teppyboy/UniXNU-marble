@@ -1,11 +1,12 @@
 """FDT hardware descriptions and Apple device-tree payloads."""
-from dataclasses import dataclass, field
-from pathlib import Path
+import json
 import os
 import re
 import struct
 import uuid
 import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
 
 from .util import Error, run, tool
 
@@ -46,7 +47,7 @@ def empty_nvram_proxy():
 @dataclass
 class FdtNode:
     name: str
-    parent: object = None
+    parent: 'FdtNode | None' = None
     properties: dict = field(default_factory=dict)
     children: list = field(default_factory=list)
 
@@ -277,6 +278,49 @@ def typed_properties(table):
     return result
 
 
+SEALED_AUTH_BLOB_HEADER = (2, 0, 1, 32)
+
+
+def sealed_volume_properties(metadata_path, root_match_volume_uuid):
+    """The /chosen root-auth properties of a locally sealed root volume."""
+    if not root_match_volume_uuid:
+        raise Error('Sealed volume metadata requires a root-matching volume UUID')
+    try:
+        expected = uuid.UUID(str(root_match_volume_uuid))
+    except ValueError as exc:
+        raise Error(f'Invalid root-matching volume UUID: {exc}') from exc
+    path = Path(metadata_path)
+    try:
+        metadata = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Error(f'{path}: cannot read sealed volume metadata: {exc}') from exc
+    if not isinstance(metadata, dict):
+        raise Error(f'{path}: sealed volume metadata must be a JSON object')
+    volume = metadata.get('volume_uuid')
+    if not isinstance(volume, str):
+        raise Error(f'{path}: volume_uuid is required')
+    try:
+        actual = uuid.UUID(volume)
+    except ValueError as exc:
+        raise Error(f'{path}: invalid volume_uuid: {exc}') from exc
+    if actual != expected:
+        raise Error(f'{path}: volume_uuid {str(actual).upper()} differs from root-matching {str(expected).upper()}')
+    snapshot = metadata.get('snapshot_name')
+    if not isinstance(snapshot, str) or not snapshot:
+        raise Error(f'{path}: snapshot_name is required')
+    encoded = snapshot.encode()
+    if b'\0' in encoded or len(encoded) + 1 > 256:
+        raise Error(f'{path}: snapshot_name must be 1 to 255 bytes without NUL')
+    blob_hex = metadata.get('root_hash_blob_hex')
+    if not isinstance(blob_hex, str) or not re.fullmatch(r'[0-9a-fA-F]{416}', blob_hex):
+        raise Error(f'{path}: root_hash_blob_hex must be 416 hex characters (208 bytes)')
+    blob = bytes.fromhex(blob_hex)
+    header = struct.unpack_from('<4I', blob)
+    if header != SEALED_AUTH_BLOB_HEADER:
+        raise Error(f'{path}: root hash blob header {header} differs from {SEALED_AUTH_BLOB_HEADER}')
+    return [('system-volume-auth-blob', blob), ('root-snapshot-name', encoded + b'\0')]
+
+
 def platform_node(name, table):
     """A configured ADT node: its property tables by type, and any other key as a child node of the same form."""
     properties = typed_properties({kind: value for kind, value in table.items() if kind in PROPERTY_TYPES})
@@ -352,10 +396,13 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
             reserved += struct.pack('<QQ', base, size)
         if reserved:
             chosen.append(('darwinboot-memory-outside-kept', reserved))
-    if options.get('root_match_volume_uuid'):
-        volume = str(uuid.UUID(options['root_match_volume_uuid'])).upper()
+    root_match = options.get('root_match_volume_uuid')
+    if root_match:
+        volume = str(uuid.UUID(root_match)).upper()
         chosen.append(('root-matching', ('<dict><key>IOProviderClass</key><string>IOMedia</string>'
                        '<key>IOPropertyMatch</key><dict><key>UUID</key><string>' + volume + '</string></dict></dict>\0').encode()))
+    if options.get('sealed_volume_metadata'):
+        chosen += sealed_volume_properties(options['sealed_volume_metadata'], root_match)
     if data and not options.get('persistent_data'):
         chosen.append(('ephemeral-storage', struct.pack('<I', 1)))
     if payload.get('text_fixups'):
@@ -411,7 +458,7 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
     base, size = arm_io_window(hardware)
     children.append(node('arm-io', [('device_type', b'arm-io\0'), ('#address-cells', struct.pack('<I', 2)),
                          ('#size-cells', struct.pack('<I', 2)), ('ranges', struct.pack('<QQQ', 0, base, size))],
-                         [node(name, hardware_properties(entry, handles, base)) for name, entry in zip(names, hardware)]))
+                         [node(name, hardware_properties(entry, handles, base)) for name, entry in zip(names, hardware, strict=True)]))
     for name in ('defaults', 'options', 'product', 'buttons'):
         if name in platform or name in ('defaults', 'options', 'product'):
             children.append(platform_node(name, platform.get(name, {})))
