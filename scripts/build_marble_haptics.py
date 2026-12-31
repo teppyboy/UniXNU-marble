@@ -1,14 +1,15 @@
 """Build the board speaker, cellular audio and actuator HAL."""
-from pathlib import Path
 import plistlib
 import re
 import subprocess
 import tempfile
+from pathlib import Path
 
-from target import DEVICE, DEPLOYMENT_TARGET, IOS_TARGET, PAGE_SIZE
+from target import DEPLOYMENT_TARGET, DEVICE, IOS_TARGET, PAGE_SIZE
 
 
-def build_driver(hal, ios, mac):
+def compile_driver(hal, ios, mac):
+    """Compile the actuator HAL bundle and its Info.plist; unsigned."""
     bundle = hal / 'MarbleHaptics.driver'
     bundle.mkdir(exist_ok=True)
     binary = bundle / 'MarbleHaptics'
@@ -32,9 +33,16 @@ def build_driver(hal, ios, mac):
         'CFPlugInFactories': {factory: 'MarbleHaptics_Create'},
         'CFPlugInTypes': {'443ABAB8-E7B3-491A-B985-BEB9187030DB': [factory]}}
     (bundle / 'Info.plist').write_bytes(plistlib.dumps(info))
+    return binary
+
+
+def build_driver(hal, ios, mac):
+    bundle = compile_driver(hal, ios, mac).parent
     subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE), '--identifier',
         'org.unixnu.marble.haptics', bundle], check=True)
     subprocess.run(['codesign', '--verify', '--strict', bundle], check=True)
     detail = subprocess.run(['codesign', '--display', '--verbose=4', bundle], capture_output=True, text=True, check=True).stderr
-    cdhash = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M).group(1)
-    return cdhash
+    match = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)
+    if not match:
+        raise RuntimeError('no CDHash for ' + str(bundle))
+    return match[1]

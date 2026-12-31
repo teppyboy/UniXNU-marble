@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Marble cellular runtime and board firmware handoff."""
 import hashlib
-from pathlib import Path
 import plistlib
 import struct
 import subprocess
 import tempfile
-from target import KERNEL
+from pathlib import Path
+
+from marble_native_metal import sign_binary
+from target import DEVICE, IOS_TARGET, KERNEL, PAGE_SIZE, boot_runtime_script
 
 LABEL = 'org.unixnu.marble.cellular'
 PROGRAM = 'marble-cellular'
@@ -14,30 +16,40 @@ PROGRAM = 'marble-cellular'
 PREBOOT_KEY = KERNEL['baseband']['preboot_key'].encode().ljust(47, b'\0') + b'\1'
 
 
+def build_agent(output):
+    """Compile the board cellular agent; unsigned."""
+    source = DEVICE / 'package/MarbleCellularAgent.mm'
+    exe = output / PROGRAM
+    subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang++', '-std=c++17', '-fobjc-arc',
+        '-Wall', '-Wextra', '-Werror', '-target', IOS_TARGET, '-Os',
+        '-framework', 'Foundation', '-framework', 'SystemConfiguration',
+        '-framework', 'CoreTelephony', source, '-o', exe], check=True)
+    return exe
+
+
+def job():
+    """The launchd job that starts the cellular agent."""
+    return {'Label': LABEL, 'ProgramArguments': ['/usr/libexec/' + PROGRAM, '--network-only'],
+            'UserName': 'root', 'GroupName': 'wheel', 'RunAtLoad': True, 'KeepAlive': True,
+            'ProcessType': 'Background', 'ThrottleInterval': 15, 'Umask': 0o77}
+
+
 def add_service(files, output, cache):
-    from target import DEVICE as REPO, boot_runtime_script, IOS_TARGET, PAGE_SIZE
-    from marble_native_metal import sign_binary
     import runpy
 
-    source = REPO / 'package/MarbleCellularAgent.mm'
+    source = DEVICE / 'package/MarbleCellularAgent.mm'
+
     boot = runpy.run_path(str(boot_runtime_script()))
     program = 'bin/' + PROGRAM
     if program in files:
         raise ValueError('Duplicate cellular service in runtime')
     with tempfile.TemporaryDirectory(dir=output) as directory:
         work = Path(directory)
-        exe = work / PROGRAM
-        subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang++', '-std=c++17', '-fobjc-arc',
-            '-Wall', '-Wextra', '-Werror', '-target', IOS_TARGET, '-Os',
-            '-framework', 'Foundation', '-framework', 'SystemConfiguration',
-            '-framework', 'CoreTelephony', source, '-o', exe], check=True)
+        exe = build_agent(work)
         identity = sign_binary(exe, LABEL, pagesize=PAGE_SIZE)
-        job = dict(Label=LABEL, ProgramArguments=['/usr/libexec/' + PROGRAM, '--network-only'],
-                   UserName='root', GroupName='wheel', RunAtLoad=True, KeepAlive=True,
-                   ProcessType='Background', ThrottleInterval=15, Umask=0o77)
         jobs = work / 'daemons'
         jobs.mkdir()
-        (jobs / (LABEL + '.plist')).write_bytes(plistlib.dumps(job))
+        (jobs / (LABEL + '.plist')).write_bytes(plistlib.dumps(job()))
         merged = work / 'launchd.plist'
         change = boot['merge_launchd_cache'](cache, jobs, merged)
         if not change['original_entries_preserved'] or len(change['added_jobs']) != 1:

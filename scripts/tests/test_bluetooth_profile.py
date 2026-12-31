@@ -65,7 +65,7 @@ class BluetoothProfile(unittest.TestCase):
         import build_device as build
         def jobs(labels):
             return {'LaunchDaemons': {f'/System/Library/LaunchDaemons/{name}.plist': {'Label': name} for name in labels}}
-        data = plistlib.dumps(jobs(['org.unixnu.' + name for name in ('marble.cellular', 'marble.register-webkit', 'marble.debug', 'wifi.supplicant')]))
+        data = plistlib.dumps(jobs(['org.unixnu.' + name for name in build.BOARD_JOBS]))
         for enabled in (False, True):
             with patch.object(build, 'stock_launchd', return_value=jobs(build.ANALYSIS_JOBS | {'com.apple.BlueTool'})):
                 cache = build.configure_jobs(data, enabled)

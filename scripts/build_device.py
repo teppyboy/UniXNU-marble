@@ -9,12 +9,17 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import build_board as board
 import kernel_toolchain as k
 import marble_bluetooth as bt
+from build_marble_haptics import compile_driver
+from cellular import build_agent
+from cellular import job as cellular_job
+from marble_wifi_userspace import build as build_supplicant
 from target import (
     BUILD,
     DEVICE,
@@ -249,10 +254,18 @@ def stock_launchd():
     return plistlib.loads((system/'System/Library/xpc/launchd.plist').read_bytes())
 
 
+# Board launchd services with a producer in this tree: cellular.add_service and
+# marble_wifi_userspace. The removed debug agent also owned marble.register-webkit
+# and marble.debug; their /usr/libexec/marble-debug has no producer and neither
+# job is on the boot path (RootWatchdogPolicy.c disables jobs by label, and the
+# kernel only mounts xpc/ and bin/ overlays).
+BOARD_JOBS = ('marble.cellular', 'wifi.supplicant')
+
+
 def configure_jobs(data, bluetooth=False):
     cache = stock_launchd()
     source = plistlib.loads(data)['LaunchDaemons']
-    for label in ('marble.cellular', 'marble.register-webkit', 'marble.debug', 'wifi.supplicant'):
+    for label in BOARD_JOBS:
         name = 'org.unixnu.' + label
         key = '/System/Library/LaunchDaemons/' + name + '.plist'
         if key in cache['LaunchDaemons'] or source[key]['Label'] != name:
@@ -371,8 +384,163 @@ def resign_addon_binaries(files, info, pagesize):
     return retired, added
 
 
+MACHO_MAGICS = (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca')
+FIRMWARE = ('amss.bin', 'board-2.bin', 'm3.bin', 'regdb.bin')
+
+
+def _no_signature(target, identifier):
+    """Signer of an unsigned build: the CDHash stays unknown."""
+    return None
+
+
+def _signer():
+    from marble_native_metal import sign_binary
+    return lambda target, identifier: sign_binary(target, identifier, pagesize=PAGE_SIZE)
+
+
+def trust_module(records):
+    """The owner trust module: hash type 2 records sorted by CDHash."""
+    body = b''.join(sorted(records))
+    return struct.pack('<I16sI', 2, hashlib.sha256(body).digest()[:16], len(records)) + body
+
+
+def signing_required(files):
+    """The addon entries that still need an ad-hoc code signature."""
+    required = [key for key, (mode, data) in sorted(files.items()) if data[:4] in MACHO_MAGICS]
+    if 'xpc/launchd.plist' in files:
+        required.append('xpc/launchd.plist.sig')
+    return required
+
+
+def require_runtime_files(files, bluetooth=False):
+    """Check the board services that the packed runtime must carry."""
+    required = {
+        'bin/marble-cellular', 'bin/unixnu-wpa_supplicant',
+        'daemons/org.unixnu.wifi.supplicant.plist',
+        'wired-hal/MarbleHaptics.driver/MarbleHaptics',
+        'wp-local/DefaultWallpapers~iphone.plist',
+    }
+    if bluetooth:
+        plugin = 'wired-hal/BTAudioHALPlugin.driver/'
+        required.add(plugin + 'Info.plist')
+        if plugin + 'Info.plist' in files:
+            required.add(plugin + plistlib.loads(files[plugin + 'Info.plist'][1])['CFBundleExecutable'])
+    required.update('firmware/ath11k/WCN6855/hw2.1/' + name for name in FIRMWARE)
+    if required - files.keys():
+        raise ValueError(f'Missing board services: {sorted(required - files.keys())}')
+
+
+def stock_hal(files, bluetooth=False):
+    """Carry the OS audio HAL plug-ins in the wired-hal overlay."""
+    hal = system/'System/Library/Audio/Plug-Ins/HAL'
+    if not hal.is_dir():
+        raise FileNotFoundError(hal)
+    for path in hal.rglob('*'):
+        if path.is_file() and (bluetooth or path.relative_to(hal).parts[0] != 'BTAudioHALPlugin.driver'):
+            files['wired-hal/'+str(path.relative_to(hal))] = (path.stat().st_mode & 0o777, path.read_bytes())
+
+
+def native_metal_bundle(files, compiler, sign):
+    """Build the NativeMetal bundle into `files` and return its build identity."""
+    from build_phone_ui import build_phone_ui_dylib
+    from marble_native_metal import NM_REPO, build_plugin
+    # The first runtime set stays unsigned: no CDHash is recorded.
+    sign = sign or _no_signature
+    bundle = 'addons/NativeAdrenoMetal.bundle/'
+    nm_bundle = build_plugin(BUILD/'metal')
+    for key in list(files):
+        if key.startswith(bundle):
+            rel = key[len(bundle):]
+            if rel == 'Info.plist' or rel == 'air-cache.nmpack' or (rel.startswith('Marble') and rel.endswith('.dylib')):
+                dst = nm_bundle/rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(files[key][1])
+                dst.chmod(files[key][0])
+            files.pop(key)
+    seed = runtime/'air-cache-system.nmpack'
+    seed_report = _read_json(seed.with_suffix('.json'))
+    if (seed_report.get('native_msaa') is not False or seed_report['build'] != SYSTEM['build']
+            or seed_report.get('volume_uuid') != SYSTEM['images']['OS']['volume_uuid']
+            or digest(seed) != seed_report['sha256'] or
+            seed_report['compiler'] != digest(compiler)):
+        raise ValueError('System shader cache mismatch')
+    shutil.copyfile(seed, nm_bundle/'air-cache.nmpack')
+    sdk = subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
+    ui_hash = sign(build_phone_ui_dylib(runtime, nm_bundle, sdk), 'org.unixnu.marble.phone-ui')
+    subprocess.run(['xcrun', 'install_name_tool', '-change',
+                    '/System/Library/Frameworks/Foundation.framework/Foundation',
+                    '@loader_path/MarblePhoneUI.dylib', nm_bundle/'NativeAdrenoMetal'], check=True)
+    exe = nm_bundle/'MarblePowerThreads.dylib'
+    subprocess.run(['xcrun','--sdk','iphoneos','clang','-target',IOS_TARGET,
+                    '-dynamiclib','-Os','-Wall','-Werror','-install_name','@rpath/'+exe.name,
+                    DEVICE/'package/runtime/MarblePowerThreads.c','-o',exe],check=True)
+    identity = sign(exe, 'org.unixnu.marble.power-threads')
+    nm_rev = subprocess.check_output(['git', '-C', NM_REPO, 'rev-parse', '--short', 'HEAD'], text=True).strip()
+    record = {'build': SYSTEM['build'], 'driver': 'NativeAdrenoMetalV2',
+              'native_metal_commit': nm_rev, 'abi': 'submit-manifest', 'zero_vulkan': True}
+    if ui_hash:
+        record['phone_ui_cdhash'] = ui_hash
+    save(nm_bundle/'gpu-build.json', record)
+    nm_cdhash = sign(nm_bundle, 'org.blu-sharky.NativeAdrenoMetal')
+    for path in sorted(nm_bundle.rglob('*')):
+        if path.is_file():
+            rel = path.relative_to(nm_bundle).as_posix()
+            mode = 0o755 if (rel == 'NativeAdrenoMetal' or rel.endswith('.dylib')) else 0o644
+            files[bundle + rel] = (mode, path.read_bytes())
+    return {'seed_sha256': digest(nm_bundle/'air-cache.nmpack'), 'cdhash': nm_cdhash,
+            'phone_ui_cdhash': ui_hash, 'power_threads_cdhash': identity,
+            'native_metal_commit': nm_rev}
+
+
+def launchd_cache(files, info, bluetooth, sign, added):
+    """Merge the board services into the OS launchd cache and sign it."""
+    cache = configure_jobs(files['xpc/launchd.plist'][1], bluetooth)
+    if sign:
+        from marble_ssh import install_ssh
+        install_ssh(files, cache, added)
+    info['poster_providers'] = register_posters(cache, files)
+    path = runtime/'launchd.plist'
+    path.write_bytes(plistlib.dumps(cache,sort_keys=False))
+    subprocess.run(['plutil','-convert','binary1',path],check=True)
+    assert plistlib.loads(path.read_bytes()) == cache
+    files['xpc/'+path.name] = (0o644, path.read_bytes())
+    if not sign:
+        return None
+    boot = runpy.run_path(str(boot_runtime_script()))
+    sig_path = path.with_suffix('.plist.sig')
+    subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE),
+                    '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.wifi.launchd-cache',
+                    '--detached', sig_path, path], check=True)
+    files['xpc/'+sig_path.name] = (0o644, sig_path.read_bytes())
+    return {'cdhash': boot['verified_cdhash'](path, sig_path),
+            'detached_signature_sha256': digest(sig_path)}
+
+
+def runtime_finish(files, info, compiler, bluetooth, sign, added):
+    """Build the board payload and report that both runtime producers share."""
+    from marble_native_metal import pack_addon
+    gpu = native_metal_bundle(files, compiler, sign)
+    info.update(seed_sha256=gpu['seed_sha256'], native_metal_commit=gpu['native_metal_commit'])
+    if gpu['cdhash']:
+        info.update(cdhash=gpu['cdhash'], phone_ui_cdhash=gpu['phone_ui_cdhash'],
+                    power_threads_cdhash=gpu['power_threads_cdhash'])
+    sig = launchd_cache(files, info, bluetooth, sign, added)
+    for section in (info, info['cellular']):
+        section['launchd'].update(output_sha256=digest(runtime/'launchd.plist'),
+                                  removed_jobs=sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS),
+                                  original_entries_preserved=False)
+    if sig:
+        info['cellular']['signature'] = info['launchd_signature'] = sig
+    info.pop('ui_flags', None)
+    info.update(files=len(files), page_size=PAGE_SIZE, bluetooth=bluetooth)
+    addon = runtime/'runtime.gpuaddon'
+    pack_addon([(key,*value) for key,value in sorted(files.items())],addon)
+    info['addon_sha256'] = digest(addon)
+    return addon
+
+
 def runtime_build(compiler, bluetooth=False):
-    from marble_native_metal import NM_REPO, build_plugin, pack_addon, sign_binary
+    """Transform the installed runtime set into the board's runtime set."""
     from prepare_phone_resources import unpack_addon
     runtime.mkdir(parents=True, exist_ok=True)
     files = unpack_addon(base/'runtime.gpuaddon')
@@ -382,7 +550,7 @@ def runtime_build(compiler, bluetooth=False):
     # A device dump must replace the whole WCN6855 set together, including the M16T BDF.
     wifi_root = Path('firmware/ath11k/WCN6855/hw2.1')
     if (INPUTS / wifi_root).is_dir():
-        for name in ('amss.bin', 'board-2.bin', 'm3.bin', 'regdb.bin'):
+        for name in FIRMWARE:
             key = str(wifi_root / name)
             blob = (INPUTS / key).read_bytes()
             if not blob:
@@ -406,93 +574,12 @@ def runtime_build(compiler, bluetooth=False):
             entry = files.pop(key)
             if key.startswith('haptics-hal/MarbleHaptics.driver/'):
                 files[key.replace('haptics-hal/', 'wired-hal/')] = entry
-    hal = system/'System/Library/Audio/Plug-Ins/HAL'
-    if not hal.is_dir():
-        raise FileNotFoundError(hal)
-    for path in hal.rglob('*'):
-        if path.is_file() and (bluetooth or path.relative_to(hal).parts[0] != 'BTAudioHALPlugin.driver'):
-            files['wired-hal/'+str(path.relative_to(hal))] = (path.stat().st_mode & 0o777, path.read_bytes())
-    required = {
-        'bin/marble-cellular', 'bin/unixnu-wpa_supplicant',
-        'daemons/org.unixnu.wifi.supplicant.plist',
-        'wired-hal/MarbleHaptics.driver/MarbleHaptics',
-        'wp-local/DefaultWallpapers~iphone.plist',
-    }
-    if bluetooth:
-        plugin = 'wired-hal/BTAudioHALPlugin.driver/'
-        required.add(plugin + 'Info.plist')
-        if plugin + 'Info.plist' in files:
-            required.add(plugin + plistlib.loads(files[plugin + 'Info.plist'][1])['CFBundleExecutable'])
-    required.update('firmware/ath11k/WCN6855/hw2.1/' + name for name in
-                    ('amss.bin', 'board-2.bin', 'm3.bin', 'regdb.bin'))
-    if required - files.keys():
-        raise ValueError(f'Missing board services: {sorted(required - files.keys())}')
-    bundle = 'addons/NativeAdrenoMetal.bundle/'
-    nm_bundle = build_plugin(BUILD/'metal')
-    for key in list(files):
-        if key.startswith(bundle):
-            rel = key[len(bundle):]
-            if rel == 'Info.plist' or rel == 'air-cache.nmpack' or (rel.startswith('Marble') and rel.endswith('.dylib')):
-                dst = nm_bundle/rel
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(files[key][1])
-                dst.chmod(files[key][0])
-            files.pop(key)
-    seed = runtime/'air-cache-system.nmpack'
-    seed_report = _read_json(seed.with_suffix('.json'))
-    if (seed_report.get('native_msaa') is not False or seed_report['build'] != SYSTEM['build']
-            or seed_report.get('volume_uuid') != SYSTEM['images']['OS']['volume_uuid']
-            or digest(seed) != seed_report['sha256'] or
-            seed_report['compiler'] != digest(compiler)):
-        raise ValueError('System shader cache mismatch')
-    shutil.copyfile(seed, nm_bundle/'air-cache.nmpack')
-    info['seed_sha256'] = digest(nm_bundle/'air-cache.nmpack')
-    from build_phone_ui import build_phone_ui_dylib
-    sdk = subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
-    ui = build_phone_ui_dylib(runtime, nm_bundle, sdk)
-    ui_hash = sign_binary(ui, 'org.unixnu.marble.phone-ui', pagesize=PAGE_SIZE)
-    subprocess.run(['xcrun', 'install_name_tool', '-change',
-                    '/System/Library/Frameworks/Foundation.framework/Foundation',
-                    '@loader_path/MarblePhoneUI.dylib', nm_bundle/'NativeAdrenoMetal'], check=True)
-    exe = nm_bundle/'MarblePowerThreads.dylib'
-    subprocess.run(['xcrun','--sdk','iphoneos','clang','-target',IOS_TARGET,
-                    '-dynamiclib','-Os','-Wall','-Werror','-install_name','@rpath/'+exe.name,
-                    DEVICE/'package/runtime/MarblePowerThreads.c','-o',exe],check=True)
-    identity = sign_binary(exe,'org.unixnu.marble.power-threads', pagesize=PAGE_SIZE)
-    nm_rev = subprocess.check_output(['git', '-C', NM_REPO, 'rev-parse', '--short', 'HEAD'], text=True).strip()
-    save(nm_bundle/'gpu-build.json', {'build': SYSTEM['build'], 'driver': 'NativeAdrenoMetalV2',
-                                          'native_metal_commit': nm_rev, 'abi': 'submit-manifest',
-                                          'zero_vulkan': True, 'phone_ui_cdhash': ui_hash})
-    nm_cdhash = sign_binary(nm_bundle, 'org.blu-sharky.NativeAdrenoMetal', pagesize=PAGE_SIZE)
-    for path in sorted(nm_bundle.rglob('*')):
-        if path.is_file():
-            rel = path.relative_to(nm_bundle).as_posix()
-            mode = 0o755 if (rel == 'NativeAdrenoMetal' or rel.endswith('.dylib')) else 0o644
-            files[bundle + rel] = (mode, path.read_bytes())
-    cache = configure_jobs(files['xpc/launchd.plist'][1], bluetooth)
-    from marble_ssh import install_ssh
-    install_ssh(files, cache, resigned_added)
-    info['poster_providers'] = register_posters(cache, files)
-    path = runtime/'launchd.plist'
-    path.write_bytes(plistlib.dumps(cache,sort_keys=False))
-    subprocess.run(['plutil','-convert','binary1',path],check=True)
-    assert plistlib.loads(path.read_bytes()) == cache
-    boot = runpy.run_path(str(boot_runtime_script()))
-    sig_path = path.with_suffix('.plist.sig')
-    subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE),
-                    '--digest-algorithm', 'sha256', '--identifier', 'org.unixnu.wifi.launchd-cache',
-                    '--detached', sig_path, path], check=True)
-    sig = {'cdhash': boot['verified_cdhash'](path, sig_path),
-               'detached_signature_sha256': digest(sig_path)}
-    for item in (path, sig_path):
-        files['xpc/'+item.name] = (0o644,item.read_bytes())
+    stock_hal(files, bluetooth)
+    require_runtime_files(files, bluetooth)
     retired = {bytes.fromhex(info['launchd_signature']['cdhash']),
                bytes.fromhex(info['phone_ui_cdhash']),
                bytes.fromhex(info['cdhash'])} | resigned_retired
-    for section in (info,info['cellular']):
-        section['launchd'].update(output_sha256=digest(path),removed_jobs=sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS),
-                                  original_entries_preserved=False)
-    info['cellular']['signature'] = info['launchd_signature'] = sig
+    runtime_finish(files, info, compiler, bluetooth, _signer(), resigned_added)
     owner = runtime/'owner.trustcache'
     tc = base/'owner.trustcache'
     records = {r[0] for r in struct.iter_unpack('24s',tc.read_bytes()[24:])}
@@ -500,18 +587,84 @@ def runtime_build(compiler, bluetooth=False):
     records = {row for row in records if row[:20] not in retired}
     for h in resigned_added:
         records.add(h + bytes([2,0,0,0]))
-    for h in (identity, ui_hash, nm_cdhash, sig['cdhash']):
+    for h in (info['power_threads_cdhash'], info['phone_ui_cdhash'], info['cdhash'], info['launchd_signature']['cdhash']):
         records.add(bytes.fromhex(h)+bytes([2,0,0,0]))
-    body = b''.join(sorted(records))
-    owner.write_bytes(struct.pack('<I16sI',2,hashlib.sha256(body).digest()[:16],len(records))+body)
-    addon = runtime/'runtime.gpuaddon'
-    pack_addon([(key,*v) for key,v in sorted(files.items())],addon)
-    info.pop('ui_flags', None)
-    info.update(files=len(files),page_size=PAGE_SIZE,cdhash=nm_cdhash,native_metal_commit=nm_rev,
-                power_threads_cdhash=identity,phone_ui_cdhash=ui_hash,
-                addon_sha256=digest(addon),trust_cache_sha256=digest(owner))
-    info['bluetooth'] = bluetooth
-    save(runtime/'report.json',info)
+    owner.write_bytes(trust_module(records))
+    info['trust_cache_sha256'] = digest(owner)
+    save(runtime/'report.json', info)
+
+
+def pinned_firmware():
+    """The WCN6855 firmware set pinned by profiles/wifi-wcn6855-hw21.json."""
+    root = Path('firmware/ath11k/WCN6855/hw2.1')
+    spec = _read_json(DEVICE / 'profiles/wifi-wcn6855-hw21.json')
+    files = {}
+    for item in spec['files']:
+        if item['name'] not in FIRMWARE:
+            continue
+        data = (INPUTS / root / item['name']).read_bytes()
+        if len(data) != item['bytes'] or hashlib.sha256(data).hexdigest() != item['sha256']:
+            raise ValueError(f'Wi-Fi firmware differs from its pinned input: {item["name"]}')
+        files[str(root / item['name'])] = (0o644, data)
+    return files
+
+
+def board_services(files):
+    """Build the board's own runtime services and stage their launchd jobs."""
+    with tempfile.TemporaryDirectory(dir=runtime) as temporary:
+        out = Path(temporary)
+        files['bin/marble-cellular'] = (0o755, build_agent(out).read_bytes())
+        build_supplicant(DEVICE/'shared/sources/Ath12kWifi', out)
+        for key in ('bin/unixnu-wpa_supplicant', 'etc/wifi/wpa_supplicant.conf',
+                    'daemons/org.unixnu.wifi.supplicant.plist'):
+            files[key] = (0o755 if key.startswith('bin/') else 0o644, (out/key).read_bytes())
+        sdk = subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
+        mac = subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()
+        hal = out/'hal'
+        hal.mkdir()
+        bundle = compile_driver(hal, sdk, mac).parent
+        for path in sorted(bundle.rglob('*')):
+            if path.is_file():
+                mode = 0o755 if path.name == 'MarbleHaptics' else 0o644
+                files['wired-hal/' + path.relative_to(hal).as_posix()] = (mode, path.read_bytes())
+    jobs = {f'/System/Library/LaunchDaemons/{Path(key).name}': plistlib.loads(data)
+            for key, (mode, data) in files.items() if key.startswith('daemons/')}
+    jobs['/System/Library/LaunchDaemons/org.unixnu.marble.cellular.plist'] = cellular_job()
+    files['xpc/launchd.plist'] = (0o644, plistlib.dumps({'LaunchDaemons': jobs}))
+
+
+def runtime_source(compiler, bluetooth=False):
+    """Build the first runtime set for the installed system from the board sources.
+
+    runtime_build transforms an installed set; this produces the set it starts
+    from. The binaries stay unsigned: report.json lists them under
+    signing_required and no owner.trustcache is written until they are signed.
+    """
+    runtime.mkdir(parents=True, exist_ok=True)
+    files = {}
+    info = {'build': SYSTEM['build'], 'abi': 'submit-manifest',
+            'launchd': {}, 'cellular': {'launchd': {}},
+            # The HAL is compiled with -DMARBLE_CELLULAR=1 and the agent is packed.
+            'cellular_voice': True}
+    board_services(files)
+    if bluetooth:
+        bt.stage(files)
+    files.update(pinned_firmware())
+    install_wallpapers(files, info)
+    stock_hal(files, bluetooth)
+    require_runtime_files(files, bluetooth)
+    runtime_finish(files, info, compiler, bluetooth, None, set())
+    info['signing_required'] = signing_required(files)
+    save(runtime/'report.json', info)
+
+
+def build_first_runtime(bluetooth=False):
+    """Produce the unsigned first runtime set from the board sources."""
+    from marble_native_metal import build_air_precompiler
+    from prepare_shaders import prepare
+    compiler = build_air_precompiler(BUILD/'metal-host')
+    prepare(runtime, compiler)
+    runtime_source(compiler, bluetooth)
 
 def pack(bluetooth=False):
     from pack_device import pack as assemble
