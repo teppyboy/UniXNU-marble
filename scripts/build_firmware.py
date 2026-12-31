@@ -7,15 +7,18 @@ from build_pac_uefi import build_applications, DEVICE
 from marble_sources import stage_shared_build, stage_shared
 
 
+def apply_patch(directory, patch):
+    # git apply resolves paths against the enclosing repository and skips all
+    # files without an error when the staging tree is nested inside one.
+    subprocess.run(['patch', '-s', '-p1', '-i', str(patch)], cwd=directory, check=True)
+
+
 def build(out):
     stack = stage_shared_build(out / 'firmware-stack')
-    subprocess.run(['patch', '-s', '-p1', '-i', str(DEVICE / 'patches/UniXNU/apple-boot-splash.patch')],
-                   cwd=stack, check=True)
+    apply_patch(stack, DEVICE / 'patches/UniXNU/apple-boot-splash.patch')
     loader = stage_shared('DarwinBoot', stack / 'drivers/DarwinBoot')
-    subprocess.run(['git', 'apply', str(DEVICE / 'patches/DarwinBoot/board.patch')],
-                   cwd=loader, check=True)
-    subprocess.run(['patch', '-s', '-p1', '-i', str(DEVICE / 'patches/DarwinBoot/apple-boot-splash.patch')],
-                   cwd=loader, check=True)
+    apply_patch(loader, DEVICE / 'patches/DarwinBoot/board.patch')
+    apply_patch(loader, DEVICE / 'patches/DarwinBoot/apple-boot-splash.patch')
     return build_applications(out, DEVICE / 'firmware', stack)
 
 
