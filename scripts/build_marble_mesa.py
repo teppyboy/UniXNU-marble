@@ -17,8 +17,25 @@ tools= build-tests=false video-codecs= vulkan-layers= libunwind=disabled lmsenso
 valgrind=disabled expat=disabled zstd=disabled b_ndebug=true""".split()
 
 
-def xcrun(*args):
-    return subprocess.check_output(['xcrun', '--sdk', 'iphoneos', *args], text=True).strip()
+def xcrun(*args, sdk='iphoneos'):
+    return subprocess.check_output(['xcrun', '--sdk', sdk, *args], text=True).strip()
+
+
+def host_native_file(host):
+    """Select the Xcode toolchain that also links the AIR precompiler.
+
+    The PATH compiler can come from the Command Line Tools with another SDK.
+    """
+    flags = ['-isysroot', xcrun('--show-sdk-path', sdk='macosx')]
+    lines = ['[binaries]']
+    for key, tool in [('c', 'clang'), ('cpp', 'clang++'), ('objc', 'clang'), ('ar', 'ar'), ('strip', 'strip')]:
+        lines.append(f"{key} = {xcrun('--find', tool, sdk='macosx')!r}")
+    lines.append('[built-in options]')
+    lines += [f'{lang}_{kind} = {flags!r}' for lang in ('c', 'cpp', 'objc') for kind in ('args', 'link_args')]
+    path, text = host.with_suffix('.native'), '\n'.join(lines) + '\n'
+    changed = not path.is_file() or path.read_text() != text
+    path.write_text(text)
+    return path, changed
 
 
 def main():
@@ -58,8 +75,13 @@ def main():
         opts.extend(['platforms=', 'freedreno-kmds=msm'])
         setup = [sys.executable, '-m', 'mesonbuild.mesonmain', 'setup', host, MESA_SRC,
                  *['-D' + opt for opt in opts]]
+        changed = False
+        if sys.platform == 'darwin':
+            native, changed = host_native_file(host)
+            setup += ['--native-file', native]
         if (host / 'build.ninja').exists():
-            setup.append('--reconfigure')
+            # Meson keeps the first compiler unless the tree is wiped.
+            setup.append('--wipe' if changed else '--reconfigure')
         subprocess.run(setup, check=True)
         subprocess.run(['ninja', '-C', host, *MESA_LIBS], check=True)
         return
