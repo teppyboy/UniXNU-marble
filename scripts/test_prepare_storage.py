@@ -66,5 +66,39 @@ class StoragePreflightTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
 
 
+class StoragePlanTests(unittest.TestCase):
+    # Measured 128 GB phone geometry: userdata 3,107,328..30,640,122, 27,532,795 blocks.
+    FIRST = 3107328
+    LAST = 30640122
+    OLD_BLOCKS = 112774328320 // 4096
+
+    def test_128gb_profile_fits_after_userdata(self):
+        floor = 16188*MIB + 64*GIB
+        self.assertEqual(prepare_storage.check_device_fit(self.FIRST, self.LAST, floor), 112774328320)
+        with self.assertRaisesRegex(RuntimeError, 'exceeds the space after Android userdata'):
+            prepare_storage.check_device_fit(self.FIRST, self.LAST, 274672386048)
+
+    def test_80gib_plan_leaves_25gib_android_userdata(self):
+        plan = prepare_storage.plan_allocation(self.FIRST, self.LAST, self.LAST, 80,
+                                               self.OLD_BLOCKS, 2048, 16188*MIB + 64*GIB)
+        self.assertEqual(plan, {
+            'f2fs_old_blocks': self.OLD_BLOCKS, 'f2fs_request_blocks': 6557696,
+            'f2fs_new_blocks': 6559227, 'userdata_first': self.FIRST,
+            'userdata_old_last': self.LAST, 'userdata_new_last': 9666559,
+            'unixnu_first': 9666560, 'unixnu_last': self.LAST, 'unixnu_bytes': 85907714048})
+        self.assertEqual((plan['userdata_new_last'] + 1 - self.FIRST) * 4096, 26866614272)
+
+    def test_plan_rejects_unallocatable_or_undersized_partitions(self):
+        with self.assertRaisesRegex(RuntimeError, 'exceeds the space'):
+            prepare_storage.plan_allocation(self.FIRST, self.LAST, self.LAST, 120,
+                                            self.OLD_BLOCKS, 2048, MIB)
+        with self.assertRaisesRegex(RuntimeError, 'below the profile lower bound'):
+            prepare_storage.plan_allocation(self.FIRST, self.LAST, self.LAST, 80,
+                                            self.OLD_BLOCKS, 2048, 85907714049)
+        with self.assertRaisesRegex(RuntimeError, 'must shrink'):
+            prepare_storage.plan_allocation(self.FIRST, self.LAST, self.LAST, 1,
+                                            1024, 2048, MIB)
+
+
 if __name__ == '__main__':
     unittest.main()

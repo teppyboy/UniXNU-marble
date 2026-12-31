@@ -26,6 +26,41 @@ def minimum_bytes(storage, system):
             + storage['userdata_tail_reserve_bytes'])
 
 
+def profile_minimum():
+    profiles = Path(__file__).resolve().parents[1] / 'profiles'
+    return minimum_bytes(read_json(profiles / 'storage.json'),
+                         read_json(profiles / 'system.json'))
+
+
+def check_device_fit(first, last, minimum):
+    """The profile floor must fit after Android userdata, whatever --size-gib says."""
+    available = (last + 1 - first) * 4096
+    if minimum > available:
+        raise RuntimeError(f'storage profile lower bound ({minimum} bytes) exceeds the space '
+                           f'after Android userdata ({available} bytes)')
+    return available
+
+
+def plan_allocation(first, last, old_userdata_last, size_gib, old_blocks, section, minimum):
+    boundary = (last + 1 - size_gib * 1024**3 // 4096) // 256 * 256
+    if boundary <= first:
+        raise RuntimeError('Requested allocation exceeds the space after Android userdata')
+    limit = boundary - first
+    request = (limit - old_blocks % section) // section * section
+    actual = request + old_blocks % section
+    if not 0 < actual < old_blocks:
+        raise RuntimeError('Requested allocation must shrink the current Android filesystem')
+    new_first = (first + actual + 255) // 256 * 256
+    unixnu_bytes = (last - new_first + 1) * 4096
+    if unixnu_bytes < minimum:
+        raise RuntimeError(f'UnixNU allocation ({unixnu_bytes} bytes) is below the profile lower bound '
+                           f'({minimum} bytes)')
+    return {'f2fs_old_blocks': old_blocks, 'f2fs_request_blocks': request, 'f2fs_new_blocks': actual,
+            'userdata_first': first, 'userdata_old_last': old_userdata_last,
+            'userdata_new_last': new_first - 1, 'unixnu_first': new_first, 'unixnu_last': last,
+            'unixnu_bytes': unixnu_bytes}
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--cache', required=True, type=Path)
@@ -36,9 +71,7 @@ def parse_args(argv=None):
         parser.error('--serial must not be blank')
     if args.size_gib <= 0:
         parser.error('--size-gib must be positive')
-    profiles = Path(__file__).resolve().parents[1] / 'profiles'
-    minimum = minimum_bytes(read_json(profiles / 'storage.json'),
-                            read_json(profiles / 'system.json'))
+    minimum = profile_minimum()
     if args.size_gib * 1024**3 < minimum:
         parser.error(f'--size-gib is below the profile lower bound ({minimum} bytes); '
                      'actual KernelSeed size may require additional space')
@@ -47,6 +80,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    minimum = profile_minimum()
     cache = args.cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
     linker=Path(__file__).resolve().parents[1]/'firmware/bin/ld.lld'
@@ -71,6 +105,7 @@ def main():
     if any(struct.unpack_from('<Q',entries,i*128+40)[0]>last
            for i,name in enumerate(names) if name):
         raise RuntimeError('UniXNU allocation must end at the last occupied partition')
+    check_device_fit(first, last, minimum)
     backup_lba=struct.unpack_from('<Q',header,32)[0]-2
     backup=read(f'dd if=/dev/block/sda bs=4096 skip={backup_lba} count=3 2>/dev/null')
     superblock=read('dd if=/dev/block/mapper/userdata bs=4096 count=1 2>/dev/null')
@@ -79,13 +114,8 @@ def main():
     old_blocks=struct.unpack_from('<Q',superblock,1060)[0]
     log_seg,segs_per_sec=struct.unpack_from('<II',superblock,1044)
     section=(1<<log_seg)*segs_per_sec
-    boundary=(last+1-args.size_gib*1024**3//4096)//256*256
-    limit=boundary-first
-    request=(limit-old_blocks%section)//section*section
-    actual=request+old_blocks%section
-    if not 0<actual<old_blocks:
-        raise RuntimeError('Requested allocation must shrink the current Android filesystem')
-    new_first=(first+actual+255)//256*256
+    plan = plan_allocation(first, last, userdata_old_last, args.size_gib, old_blocks, section, minimum)
+    new_first = plan['unixnu_first']
     for name,data in [('sda_gpt_primary.bin',primary),('sda_gpt_backup.bin',backup),('f2fs_superblock.bin',superblock)]:
         path=cache/name
         if path.exists() and path.read_bytes()!=data:
@@ -108,12 +138,7 @@ def main():
         size=struct.unpack_from('<I',data,at+12)[0];struct.pack_into('<I',data,at+16,zlib.crc32(data[at:at+size]))
     primary[8192:16384]=entries;backup[:8192]=entries
     (cache/'sda_gpt_primary_new.bin').write_bytes(primary);(cache/'sda_gpt_backup_new.bin').write_bytes(backup)
-    plan = {
-        'f2fs_old_blocks': old_blocks, 'f2fs_request_blocks': request, 'f2fs_new_blocks': actual,
-        'userdata_first': first, 'userdata_old_last': userdata_old_last, 'userdata_new_last': new_first - 1,
-        'unixnu_first': new_first, 'unixnu_last': last, 'unixnu_bytes': (last - new_first + 1) * 4096,
-        'gpt_backup_lba': backup_lba,
-    }
+    plan['gpt_backup_lba'] = backup_lba
     (cache/'storage_plan.json').write_text(json.dumps(plan,indent=2)+'\n')
     print(plan)
 
