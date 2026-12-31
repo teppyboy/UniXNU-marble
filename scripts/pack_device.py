@@ -108,6 +108,14 @@ def storage_manifest(images, destination):
     return cursor
 
 
+def static_first(caches):
+    """The kernel loads module 0 as the static trust cache; the Image4 type names each file's role."""
+    static = [path for path in caches if path.read_bytes()[:32].find(b'\x16\x04IM4P\x16\x04trst') > 0]
+    if len(static) != 1:
+        raise ValueError('Expected exactly one static trust cache')
+    return static + [path for path in caches if path != static[0]]
+
+
 def verify_efi_volume(volume, efi):
     listing = subprocess.run(['mdir', '-i', str(volume), '-a', '-b', '-s', '::/EFI'],
                              check=True, stdout=subprocess.PIPE, text=True)
@@ -235,6 +243,7 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     for cache in caches:
         if digest(cache) != profile['ipsw']['sha256'][cache.name]:
             raise ValueError('Original target trust cache differs: ' + cache.name)
+    caches = static_first(caches)
     subprocess.run([sys.executable, str(DEVICE / 'shared/source/scripts/bundle-ipsw-trust.py'),
                     str(payloads / 'kernel.macho.trustcache'), *map(str, caches), str(owner)], check=True)
     tree, _ = read_adt((INPUTS / 'identity.adt').read_bytes())
