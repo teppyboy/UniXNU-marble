@@ -616,6 +616,42 @@
       "native_symbol": "_lck_rw_gate_close",
       "evidence": "com.apple.filesystems.apfs __DATA_CONST,__auth_got +0x8f0 corresponds to 24B119 reference target 0xfffffff00a20979c (1 matching imports).",
       "original_sha256": "1afb02b63427396d7c28dcdc1e3ffb5c6b2f6f1fc3a3332897f782169b8560c6"
+    },
+    {
+      "original": "0xfffffff00a87dfe8",
+      "native_symbol": "_thread_set_allocation_name",
+      "evidence": "Same body as xnu-12377 thread_set_allocation_name: swaps the current kernel state allocation name at +0xc0 (first in, first out); sits between thread_get_ipc_propagate_attr and ctid_get_thread_unsafe.",
+      "original_sha256": "15e9c81465efac6623f23e50ec9ccfe028aa75f4b8d009b2ad9962c2639727a8"
+    },
+    {
+      "original": "0xfffffff00a8f944c",
+      "native_symbol": "_vm_map_page_size",
+      "evidence": "Same body as xnu-12377 vm_map_page_size: 1 << map page shift, default shift 14.",
+      "original_sha256": "5fb51dd740f43c93bdf2a80fe754b033423025c869862799b89c4b5b92f72325"
+    },
+    {
+      "original": "0xfffffff00aa39c80",
+      "native_symbol": "_throttle_lowpri_window",
+      "evidence": "Same body as xnu-12377 throttle_lowpri_window: returns the current uthread uu_lowpri_window flag; follows throttle_info_io_will_be_throttled.",
+      "original_sha256": "2e17c3d33bf5a9f280a2f4c0a4e18485e6bd8b6bd526f99b676bc9c5f028cf45"
+    },
+    {
+      "original": "0xfffffff00aa42024",
+      "native_symbol": "_decmpfs_init",
+      "evidence": "Creates decmpfs_ctx, registers com.apple.AppleFSCompression.Type1 and the decmpfs ktriage strings; follows decmpfs_decompress_file.",
+      "original_sha256": "3f7a1a7950430b9598d67d2c59688a9cc9ee1fbfda3d4df1853947784a399e7e"
+    },
+    {
+      "original": "0xfffffff00aee23c4",
+      "native_symbol": "__ZN11OSSerialize18binaryWithCapacityEjPFPK15OSMetaClassBasePvPS_P12OSCollectionPK8OSSymbolS2_ES3_",
+      "evidence": "OSSerialize::binaryWithCapacity: rejects capacity below 4, allocates OSSerialize, sets binary and endCollection, stores editor and reference; precedes setIndexed.",
+      "original_sha256": "7a78a428c741be17119aeecf1bbbcc4ed569f197757f39e3163132df53279c6f"
+    },
+    {
+      "original": "0xfffffff00af3a268",
+      "native_symbol": "__ZN9IOService15publishResourceEPK8OSSymbolP8OSObject",
+      "evidence": "IOService::publishResource(const OSSymbol *, OSObject *): defaults the value to gIOServiceKey and sets it on gIOResources; follows systemPowerChange.",
+      "original_sha256": "775cfa68f1a71641f34b11366a0dedfb59d434f5441fea65a0546bc7c0e63343"
     }
   ],
   "data": [
