@@ -344,7 +344,13 @@ for required in ('kIOPropertyDeviceCharacteristicsKey', 'kIOPropertyMediumTypeSo
                  'kIOStorageOptionForceUnitAccess', 'MarbleRangeLock', 'MarbleBufferPool',
                  'MarbleWriteCacheState', 'marbleAlignedStoreIO', 'marble_storage_stats_text'):
     assert required in disk_src, f'missing in MarbleRootDisk.cpp: {required}'
+assert 'extern "C" void native_marble_gpu_quiesce_inherited(void);' in disk_src, \
+    'missing inherited GMU quiesce declaration in MarbleRootDisk.cpp'
 start_fn = disk_src.split('extern "C" void native_marble_root_start(void)', 1)[1]
+assert start_fn.index('native_marble_gpu_quiesce_inherited();') < start_fn.index('OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily")'), \
+    'native_marble_root_start must quiesce the inherited GMU before loading the storage family'
+assert 'extern "C" void native_marble_gpu_quiesce_inherited(void)' in (repo / 'package/MarbleGpu.cpp').read_text(), \
+    'MarbleGpu.cpp no longer defines native_marble_gpu_quiesce_inherited'
 assert start_fn.index('publishData(dataBytes, provider);') < start_fn.index('for (unsigned i = 0; i < table->DiskCount; ++i)'), \
     'Data must publish before root disks so MobileGestalt NANDSize reads disk0 as 64 GiB Data'
 for required in ('marble_ufs_stats_text', 'marble_storage_stats_text'):

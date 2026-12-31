@@ -30,6 +30,7 @@
 
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void native_marble_root_start(void);
+extern "C" void native_marble_gpu_quiesce_inherited(void);
 extern "C" int native_root_block_authorized(dev_t);
 extern "C" int native_root_block_cache_authorized(dev_t);
 extern "C" int native_root_block_volume_device(const char *, dev_t *, char *, size_t);
@@ -552,6 +553,8 @@ static void publishData(uint64_t logical, IOService *provider)
 
 extern "C" void native_marble_root_start(void)
 {
+    // A resident restart can leave the previous kernel's GMU running. Hold it in reset before storage DMA.
+    native_marble_gpu_quiesce_inherited();
     kern_return_t status = OSKextLoadKextWithIdentifier("com.apple.iokit.IOStorageFamily");
     if (status) panic("MarbleStorage: family load failed %x", status);
     const OSSymbol *name = OSSymbol::withCString("IOBlockStorageDevice");
