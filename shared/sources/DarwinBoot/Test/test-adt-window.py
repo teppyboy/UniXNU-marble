@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Compile the production device tree parser and check the window properties of /chosen."""
 import ctypes
-from pathlib import Path
 import struct
 import subprocess
 import tempfile
+from pathlib import Path
 
 driver = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver'
 source = (driver / 'DarwinBoot.c').read_text()
@@ -17,7 +17,7 @@ preamble = '''
 #define DARWIN_INPUT_COUNT 2
 #define DARWIN_INPUT_RECORD_SIZE 32
 typedef uint8_t UINT8; typedef uint32_t UINT32; typedef uint64_t UINT64;
-typedef size_t UINTN; typedef int BOOLEAN; typedef char CHAR8;
+typedef size_t UINTN; typedef int BOOLEAN; typedef char CHAR8; typedef void VOID;
 #define STATIC static
 #define CONST const
 #define TRUE 1
@@ -30,13 +30,14 @@ static const void *ScanMem8(const void *p, size_t n, int v) { return memchr(p, v
 static BOOLEAN IsZeroBuffer(const void *p, size_t n) { const UINT8 *b = p; while (n--) { if (*b++) return FALSE; } return TRUE; }
 static UINT32 U32(const void *p) { UINT32 v; memcpy(&v, p, 4); return v; }
 static UINT64 U64(const void *p) { UINT64 v; memcpy(&v, p, 8); return v; }
+static void WriteUnaligned32(UINT32 *p, UINT32 v) { memcpy(p, &v, 4); }
 '''
 entry = '''
 int parse(const UINT8 *tree, UINTN size, UINT64 *window, UINTN *excluded, UINTN *capacity, UINTN *inputs) {
-  UINTN at = 0, ramdisk = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
+  UINTN at = 0, ramdisk = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN, root = MAX_UINTN;
   BOOLEAN packed = FALSE;
   *window = 0; *excluded = MAX_UINTN; *capacity = 0; *inputs = MAX_UINTN;
-  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, window, &packed, excluded, capacity, inputs) && at == size;
+  return AdtNode(tree, size, &at, 0, 3, &ramdisk, &trust, &addon, &policy, &root, window, &packed, excluded, capacity, inputs) && at == size;
 }
 '''
 
