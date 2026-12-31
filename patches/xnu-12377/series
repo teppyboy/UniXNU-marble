@@ -1,0 +1,16 @@
+# Board startup patches applied after the 107-patch replay.
+# marble-startup.patch is applied at position 106 by scripts/replay_marble.py.
+# fix(xnu): start the Marble PMGR early in bsd_init
+marble-pmgr-start.patch
+# fix(xnu): map DRAM write-combining in wimg_to_pte for BCM2837
+marble-pmap-dram-writecombine.patch
+# fix(xnu): guard the physical timer disable under XNU_ARMCPU
+marble-timer-physical-guard.patch
+# feat(xnu): record resident panic text under XNU_ARM_DT_PLATFORM
+marble-panic-resident.patch
+# feat(xnu): notify native_marble_ui_exit when a process exits
+marble-ui-exit.patch
+# feat(xnu): let RootStage supply PE_boot_args
+marble-boot-args.patch
+# feat(xnu): prepare the SystemOS mount in load_init_program
+marble-systemos-mount.patch

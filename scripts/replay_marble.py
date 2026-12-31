@@ -15,6 +15,11 @@ def entries(series):
     return [s.strip() for s in series.splitlines() if s.strip() and not s.lstrip().startswith('#')]
 
 
+def startup_patches():
+    return ['patches/xnu-12377/' + p
+            for p in entries((BOARD / 'patches/xnu-12377/series').read_text())]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, usage='%(prog)s UNIXNU APPLE [-- COMMAND ...]')
     parser.add_argument('unixnu')
@@ -34,10 +39,15 @@ def main():
     os_series = entries((BOARD / 'profiles/os/kernel/patches/xnu/series').read_text())
     if len(arch) != 100 or soc or len(os_series) != 4 or not all(p.startswith('arch:') for p in os_series):
         sys.exit('Expected 100 architecture, 0 SoC and 4 upstream OS patches')
+    startup = startup_patches()
     patches = ['patches/xnu-12377/' + Path(p).name for p in arch + os_series]
     patches.insert(100, 'shared/source/patches/xnu/sheng-platform-power.patch')
     patches.extend(['patches/xnu-12377/marble-startup.patch',
                     'patches/xnu-11417/fractional-mhz-microtime.patch'])
+    patches.extend(startup)
+    board = {'shared/source/patches/xnu/sheng-platform-power.patch',
+             'patches/xnu-12377/marble-startup.patch',
+             'patches/xnu-11417/fractional-mhz-microtime.patch', *startup}
     with tempfile.TemporaryDirectory() as work:
         with tempfile.TemporaryFile() as archive:
             subprocess.run(['git', '-C', args.apple, 'archive', X], stdout=archive, check=True)
@@ -47,7 +57,7 @@ def main():
         for i, patch in enumerate(patches, 1):
             print(i, patch, flush=True)
             try:
-                data = (BOARD / patch).read_bytes() if i in (101, 106, 107) else upstream(patch)
+                data = (BOARD / patch).read_bytes() if patch in board else upstream(patch)
             except OSError as exc:
                 sys.exit(f'First failure: #{i} {exc}')
             if subprocess.run(['git', 'apply', '-'], cwd=work, input=data, check=False).returncode:

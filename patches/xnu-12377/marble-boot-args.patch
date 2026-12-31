@@ -1,0 +1,12 @@
+diff --git a/pexpert/arm/pe_bootargs.c b/pexpert/arm/pe_bootargs.c
+index c6b87b0..fb859e5 100644
+--- a/pexpert/arm/pe_bootargs.c
++++ b/pexpert/arm/pe_bootargs.c
+@@ -8,5 +8,7 @@ char *
+ PE_boot_args(
+ 	void)
+ {
++	extern char *native_root_block_boot_args;
++	if (native_root_block_boot_args) return native_root_block_boot_args;
+ 	return (char *)((boot_args *)PE_state.bootArgs)->CommandLine;
+ }

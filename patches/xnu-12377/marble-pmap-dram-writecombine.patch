@@ -1,0 +1,28 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index e066cfc..739dc99 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -6018,6 +6018,23 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ {
+ 	pt_entry_t pte;
+ 
++#if defined(BCM2837)
++	/* Cortex-A Device mappings reject unaligned SIMD and DC ZVA accesses.
++	 * IOSurface and I/O buffers backed by DRAM need Normal Non-Cacheable
++	 * attributes. Managed pages may reside above the firmware DRAM window;
++	 * peripheral MMIO retains the requested Device ordering. */
++	if (pa_valid(pa) || is_dram_addr(pa)) {
++		switch (wimg & VM_WIMG_MASK) {
++		case VM_WIMG_IO:
++		case VM_WIMG_RT:
++		case VM_WIMG_POSTED:
++		case VM_WIMG_POSTED_REORDERED:
++		case VM_WIMG_POSTED_COMBINED_REORDERED:
++			return ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_NX | ARM_PTE_PNX;
++		}
++	}
++#endif
++
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:
+ 		// Map DRAM addresses with VM_WIMG_IO as Device-GRE instead of

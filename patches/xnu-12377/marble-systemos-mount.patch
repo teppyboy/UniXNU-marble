@@ -1,0 +1,16 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index b0b71df..2d00432 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9174,6 +9174,11 @@ load_init_program(proc_t p)
+ 	(void) mach_vm_allocate_kernel(map, &scratch_addr, map_page_size,
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
+ 	user_addr_t init_envp = USER_ADDR_NULL;
++	{
++		extern int native_marble_prepare_systemos(proc_t, user_addr_t, user_addr_t *);
++		int marble_error = native_marble_prepare_systemos(p, (user_addr_t)scratch_addr, &init_envp);
++		if (marble_error) panic("MarbleStorage: SystemOS preparation failed %d", marble_error);
++	}
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
