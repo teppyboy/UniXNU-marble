@@ -46,7 +46,7 @@ git fetch --no-tags upstream
 
 常规构建在准备板级源码时也会检查 QcomIris 的 Linux 依赖。缓存缺失或校验不符时需要联网下载，下载内容按 `shared/sources/QcomIris/tools/source-lock.json` 校验。
 
-构建主机使用 macOS、Xcode 与 iPhoneOS SDK、Python 3.11 或以上、Homebrew LLVM、LLD、dtc、mtools、Rust 1.98.0 和 rust-src。USB 工具使用工作区 `tools/marble-build/venv`、libusb 与 Android Platform Tools。固件构建由 `scripts/prepare_firmware.py` 把 `clang`、`lld-link`、`llvm-lib`、`llvm-objcopy` 与 `llvm-rc` 链接到工作区 `tools/marble-build/bin`，并用 `make` 编译 Mu_Basecore 的 BaseTools。构建依赖设备配套输入，克隆两个代码仓后需配置下列本机资源。
+构建主机使用 macOS、Xcode 与 iPhoneOS SDK、Python 3.11 或以上、Homebrew LLVM、LLD、dtc、mtools、Rust 1.98.0 和 rust-src。USB 工具使用工作区 `tools/marble-build/venv`、libusb 与 Android Platform Tools。固件构建由 `scripts/prepare_firmware.py` 把 `clang`、`lld-link`、`llvm-lib`、`llvm-objcopy` 与 `llvm-rc` 链接到工作区 `tools/marble-build/bin`，并用 `make` 编译 Mu_Basecore 的 BaseTools。`scripts/build_firmware.py` 用同一套工具编译 `MarblePkg/MarbleBoot.dsc` 的引导程序与 `marblePkg/marble.dsc` 的 `SILICIUM_UEFI.fd`，打包时直接使用这些产物。构建依赖设备配套输入，克隆两个代码仓后需配置下列本机资源。
 
 | inputs 下的路径 | 内容 |
 | --- | --- |
@@ -57,7 +57,7 @@ git fetch --no-tags upstream
 | `system/libraries.json`、`system/dyld-pins.json` | 系统 Metal 库索引与动态链接缓存数据 |
 | `runtime/` | 配套的 `runtime.gpuaddon`、`owner.trustcache`、`report.json` |
 | `mesa-source`、`mesa-build`、`mesa-host` | Mesa 源码、设备编译库与主机编译库 |
-| `firmware/` | `uefi/` 内的引导程序、`adsp2.mbn` 和 `slpi2.mbn` |
+| `firmware/` | `adsp2.mbn` 和 `slpi2.mbn` |
 | `board.json`、`identity.adt` | 安装数据与本机身份 |
 
 蜂窝组件使用 `work/upstream/QcomBaseband-marble` 与 `work/upstream/unixnu-xigua`。语音校准来自 `cache/marble-voice-local/packs`，界面设备树来自 `cache/device-identity/d37`。设备专属输入、签名材料与调试日志存放在本机。

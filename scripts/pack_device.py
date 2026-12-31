@@ -155,7 +155,8 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     root = INPUTS / 'system'
     dsp = INPUTS / 'firmware/adsp2.mbn'
     slpi = INPUTS / 'firmware/slpi2.mbn'
-    binaries = INPUTS / 'firmware/uefi'
+    from build_firmware import build as build_firmware_binaries
+    binaries = build_firmware_binaries(BUILD / 'firmware')
     out.mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(DEVICE / 'shared/source/scripts'))
     from unixnu.profiles import merge

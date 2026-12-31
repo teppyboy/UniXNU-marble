@@ -1,9 +1,9 @@
 """Build the shared marble firmware with the DarwinBoot handoff."""
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
-from build_pac_uefi import build_applications, DEVICE
+from build_pac_uefi import build_applications, build_firmware_volume, DEVICE
 from marble_sources import stage_shared_build, stage_shared
 
 
@@ -19,7 +19,9 @@ def build(out):
     loader = stage_shared('DarwinBoot', stack / 'drivers/DarwinBoot')
     apply_patch(loader, DEVICE / 'patches/DarwinBoot/board.patch')
     apply_patch(loader, DEVICE / 'patches/DarwinBoot/apple-boot-splash.patch')
-    return build_applications(out, DEVICE / 'firmware', stack)
+    binaries = build_applications(out, DEVICE / 'firmware', stack)
+    build_firmware_volume(out, DEVICE / 'firmware', stack)
+    return binaries
 
 
 if __name__ == '__main__':

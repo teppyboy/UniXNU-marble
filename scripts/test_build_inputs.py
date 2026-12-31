@@ -49,7 +49,7 @@ class BuildInputsTests(unittest.TestCase):
                 self.assertIn('system/os/System/Library/CoreServices/SystemVersion.plist', result.stderr)
                 self.assertNotIn('build-boot-runtime.py', result.stderr)
                 for loader in ('UniXNU.efi', 'DarwinBoot.efi', 'MarbleBootstrap.efi'):
-                    self.assertIn('firmware/uefi/' + loader, result.stderr)
+                    self.assertNotIn('firmware/uefi/' + loader, result.stderr)
 
     def test_symlinked_system_volumes(self):
         from marble import system_volume_errors
