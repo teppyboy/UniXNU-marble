@@ -127,6 +127,6 @@ with tempfile.TemporaryDirectory() as tmp:
     for source in ('marble_display_radius',):
         ui = Path(tmp) / source
         subprocess.run(['xcrun','clang','-Wall','-Werror','-framework','Foundation','-framework','IOKit','-I'+str(DEVICE/'package'),
-                        Path(__file__).with_name(source+'.m'),'-o',ui],check=True)
+                        Path(__file__).with_name(source+'.m'), DEVICE/'package/MarbleIdlePolicy.m','-o',ui],check=True)
         subprocess.run([ui],check=True)
 print('PASS: launch jobs, signatures, trust cache, Data identity')

@@ -92,6 +92,12 @@ typedef struct { double x, y, width, height; } MarbleRect;
 static IMP screenRadius, unscaledRadius, screenExclusionArea, displayInfoExclusionArea;
 static IMP origSensorRegionSize, origMinimumScreenEdgeInset, origLayerSetPosition;
 static SEL isEmbedded;
+enum {
+    ScreenRadius = 1, ScreenExclusion = 2, InfoExclusion = 4,
+    ApertureBlur = 8, ApertureMetrics = 16,
+    DisplayHooks = ScreenRadius | ScreenExclusion | InfoExclusion,
+    SpringBoardHooks = DisplayHooks | ApertureBlur | ApertureMetrics,
+};
 static unsigned installedRadii;
 static unsigned installedIconSizes;
 static unsigned installedDisplayZoom;
@@ -215,12 +221,82 @@ static id displayInfoExclusion(id provider, SEL selector)
     return ((id (*)(id, SEL))displayInfoExclusionArea)(provider, selector);
 }
 
-static MarbleCorners displayCorners(id object, SEL selector)
+// Inspired by UniXNU-nuwa f1a132d, scripts/NuwaUICompat.m. On 24C101
+// the scalar switcher getters live on modifiers, independently of the
+// controller's four-corner value. Only patch display metrics, never a
+// layer's cornerRadius or an app's explicit trait overrides.
+static double panelCorner(double value)
 {
-    (void)object;
-    (void)selector;
-    const double radius = MARBLE_DISPLAY_RADIUS;
-    return (MarbleCorners){radius, radius, radius, radius};
+    // Flat edges, smaller transition radii and unspecified values survive.
+    return value > MARBLE_DISPLAY_RADIUS && value < __DBL_MAX__ ? MARBLE_DISPLAY_RADIUS : value;
+}
+
+#include "MarbleSceneCorners.inc"
+
+static void installCornerMetrics(bool springBoard)
+{
+    installSceneCorners(springBoard);
+    installDisplayCornerInputs();
+    installKeyboardCorners();
+    static struct {
+        const char *className, *getter;
+        bool four, installed;
+    } targets[] = {
+        {"UIScreen", "_traitCollectionDisplayCornerRadius", false, false},
+        {"UITraitCollection", "displayCornerRadius", false, false},
+        {"_UIWindowSceneActivationAnimator", "expectedCornerRadii", true, false},
+        {"_UIWindowSceneActivationPrewarmActionResponse", "sceneCornerRadii", true, false},
+        {"UISheetPresentationController", "_cornerRadiusForPresentationAndDismissal", false, false},
+        {"_UISheetPresentationControllerConfiguration", "_cornerRadiusForPresentationAndDismissal", false, false},
+        {"_UISheetPresentationMetrics", "cornerRadius", false, false},
+        {"_UISheetPresentationMetrics", "minimumEdgeAttachedCornerRadii", true, false},
+        {"_UISheetPresentationMetrics", "minimumMaximumDetentEdgeAttachedCornerRadii", true, false},
+        {"_UISheetPresentationMetrics", "minimumFloatingCornerRadii", true, false},
+        {"_UISheetPresentationMetrics", "minimumMaximumDetentFloatingCornerRadii", true, false},
+        {"SBSAPlatformMetricsContext", "displayCornerRadius", false, false},
+        {"SBSAPlatformMetricsContext", "displayCornerRadiusIgnoringZoom", false, false},
+        {"SBSwitcherModifier", "displayCornerRadius", false, false},
+        {"SBWindowingModifier", "displayCornerRadius", false, false},
+        {"SBUISystemApertureLayoutMetrics", "displayCornerRadiusIgnoringZoom", false, false},
+        {"SBReachabilityBackgroundView", "_displayCornerRadius", false, false},
+        {"SBPIPPegasusContainerAdapter", "_displayCornerRadius", false, false},
+        {"SBWindowingModifier", "switcherInterfaceOrientedDisplayCornerRadii", true, false},
+        {"SBFluidSwitcherViewController", "displayCornerRadii", true, false},
+        {"SBDeviceApplicationSceneViewController", "_displayCornerRadii", true, false},
+    };
+    const unsigned count = sizeof(targets) / sizeof(targets[0]);
+    for (unsigned i = 0; i < count; ++i) {
+        if (targets[i].installed || (!springBoard && targets[i].className[0] == 'S')) continue;
+        Class cls = objc_lookUpClass(targets[i].className);
+        if (!cls) continue;
+        SEL getter = sel_registerName(targets[i].getter);
+        Method method = class_getInstanceMethod(cls, getter);
+        const bool embeddedOnly = i == 0;
+        if (embeddedOnly && (!isEmbedded || !class_getInstanceMethod(cls, isEmbedded))) continue;
+        if (targets[i].four ? !structReturnMatches(method, "=dddd}") :
+                              !signature(method, 'd', 0, "")) continue;
+        IMP original = method_getImplementation(method);
+        // Reserve the entry before block creation can load another image.
+        targets[i].installed = true;
+        IMP replacement;
+        if (targets[i].four) {
+            replacement = imp_implementationWithBlock(^MarbleCorners(id obj) {
+                MarbleCorners c = ((MarbleCorners (*)(id, SEL))original)(obj, getter);
+                return (MarbleCorners){panelCorner(c.a), panelCorner(c.b),
+                                       panelCorner(c.c), panelCorner(c.d)};
+            });
+        } else {
+            replacement = imp_implementationWithBlock(^double(id obj) {
+                double value = ((double (*)(id, SEL))original)(obj, getter);
+                if (embeddedOnly && !((BOOL (*)(id, SEL))objc_msgSend)(obj, isEmbedded))
+                    return value;
+                return panelCorner(value);
+            });
+        }
+        // A getter may be inherited. Never replace the superclass method.
+        if (replacement) class_replaceMethod(cls, getter, replacement, method_getTypeEncoding(method));
+        else targets[i].installed = false;
+    }
 }
 
 // Keep SBSystemApertureViewController._configureVariableBlur intact so
@@ -249,15 +325,15 @@ static double marbleMinimumScreenEdgeInset(id object, SEL selector)
 
 static void installAperturePolicy(void)
 {
-    if (!(installedRadii & 8)) {
+    if (!(installedRadii & ApertureBlur)) {
         Class settings = objc_lookUpClass("SBSystemApertureSettings");
         Method blur = settings ? class_getInstanceMethod(settings, sel_registerName("backgroundBlurEnabled")) : NULL;
         if (signature(blur, 'B', 0, "")) {
             method_setImplementation(blur, (IMP)disableApertureBackgroundBlur);
-            installedRadii |= 8;
+            installedRadii |= ApertureBlur;
         }
     }
-    if (!(installedRadii & 16)) {
+    if (!(installedRadii & ApertureMetrics)) {
         Class metrics = objc_lookUpClass("SBUISystemApertureLayoutMetrics");
         Method size = metrics ? class_getInstanceMethod(metrics, sel_registerName("sensorRegionSize")) : NULL;
         Method inset = metrics ? class_getInstanceMethod(metrics, sel_registerName("_minimumScreenEdgeInset")) : NULL;
@@ -268,7 +344,7 @@ static void installAperturePolicy(void)
                 origMinimumScreenEdgeInset = method_getImplementation(inset);
             method_setImplementation(size, (IMP)marbleSensorRegionSize);
             method_setImplementation(inset, (IMP)marbleMinimumScreenEdgeInset);
-            installedRadii |= 16;
+            installedRadii |= ApertureMetrics;
         }
     }
 }
@@ -439,11 +515,15 @@ static void installDisplayRadii(void)
 {
     installSplitIconSizes();
     installDisplayZoomModes();
-    if (installedRadii == 255) return;
-    if (!(installedRadii & 1)) {
+    const bool springBoard = !strcmp(getprogname(), "SpringBoard");
+    // Some SpringBoard frameworks arrive after UIKit. Retry missing getters
+    // on image load even when the original display hooks are complete.
+    if (!isEmbedded) isEmbedded = sel_registerName("_isEmbeddedScreen");
+    installCornerMetrics(springBoard);
+    if (installedRadii == (springBoard ? SpringBoardHooks : DisplayHooks)) return;
+    if (!(installedRadii & ScreenRadius)) {
         Class screen = objc_lookUpClass("UIScreen");
         if (screen) {
-            isEmbedded = sel_registerName("_isEmbeddedScreen");
             Method scaled = class_getInstanceMethod(screen, sel_registerName("_displayCornerRadius"));
             Method raw = class_getInstanceMethod(screen, sel_registerName("_displayCornerRadiusIgnoringZoom"));
             if (class_getInstanceMethod(screen, isEmbedded) && signature(scaled, 'd', 0, "") &&
@@ -452,11 +532,11 @@ static void installDisplayRadii(void)
                 unscaledRadius = method_getImplementation(raw);
                 method_setImplementation(scaled, (IMP)deviceRadius);
                 method_setImplementation(raw, (IMP)deviceRadius);
-                installedRadii |= 1;
+                installedRadii |= ScreenRadius;
             }
         }
     }
-    if (!(installedRadii & 64)) {
+    if (!(installedRadii & ScreenExclusion)) {
         Class screen = objc_lookUpClass("UIScreen");
         Method excl = screen ? class_getInstanceMethod(screen, sel_registerName("_exclusionArea")) : NULL;
         if (screen && class_getInstanceMethod(screen, isEmbedded) &&
@@ -464,37 +544,22 @@ static void installDisplayRadii(void)
             if (method_getImplementation(excl) != (IMP)deviceExclusionArea)
                 screenExclusionArea = method_getImplementation(excl);
             method_setImplementation(excl, (IMP)deviceExclusionArea);
-            installedRadii |= 64;
+            installedRadii |= ScreenExclusion;
         }
     }
-    if (!(installedRadii & 128)) {
+    if (!(installedRadii & InfoExclusion)) {
         Class info = objc_lookUpClass("_UIDisplayInfoProvider");
         Method excl = info ? class_getInstanceMethod(info, sel_registerName("exclusionArea")) : NULL;
         if (info && objc_lookUpClass("UISDisplaySingleRectShape") && signature(excl, '@', 0, "")) {
             if (method_getImplementation(excl) != (IMP)displayInfoExclusion)
                 displayInfoExclusionArea = method_getImplementation(excl);
             method_setImplementation(excl, (IMP)displayInfoExclusion);
-            installedRadii |= 128;
+            installedRadii |= InfoExclusion;
         }
     }
-    installedRadii |= 32;
-    if (strcmp(getprogname(), "SpringBoard")) { installedRadii |= 30; return; }
+    if (!springBoard) return;
     installLayerPositionGuard();
     installAperturePolicy();
-    static const char *const targets[][2] = {
-        {"SBFluidSwitcherViewController", "displayCornerRadii"},
-        {"SBDeviceApplicationSceneViewController", "_displayCornerRadii"},
-    };
-    for (unsigned i = 0; i < 2; ++i) {
-        unsigned bit = 2u << i;
-        if (installedRadii & bit) continue;
-        Class cls = objc_lookUpClass(targets[i][0]);
-        if (!cls) continue;
-        Method method = class_getInstanceMethod(cls, sel_registerName(targets[i][1]));
-        if (!structReturnMatches(method, "=dddd}")) continue;
-        method_setImplementation(method, (IMP)displayCorners);
-        installedRadii |= bit;
-    }
 }
 #endif
 
@@ -793,4 +858,9 @@ __attribute__((constructor)) static void initialize(void)
 #endif
     purgeStaleIconCacheOnce();
     _dyld_register_func_for_add_image(imageAdded);
+#if TARGET_OS_IPHONE && defined(MARBLE_DISPLAY_RADIUS)
+    // Categories can attach after dyld has announced their image.
+    if (objc_lookUpClass("UIScreen"))
+        dispatch_async(dispatch_get_main_queue(), ^{ installCornerMetrics(!strcmp(getprogname(), "SpringBoard")); });
+#endif
 }
