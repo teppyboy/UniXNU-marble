@@ -3,13 +3,14 @@
 import concurrent.futures
 import hashlib
 import os
-from pathlib import Path
+import plistlib
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import zlib
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -18,7 +19,8 @@ WORK = DEVICE.parent
 ROOT_WS = WORK.parent
 NM_REPO = WORK / 'upstream/NativeMetal'
 UNIXNU_SOURCE = DEVICE / 'shared/source'
-from target import INPUTS, IOS_TARGET, DEPLOYMENT_TARGET, PAGE_SIZE
+from target import DEPLOYMENT_TARGET, INPUTS, IOS_TARGET, PAGE_SIZE  # noqa: E402
+
 MESA_SRC = INPUTS / 'mesa-source'
 MESA_BLD = INPUTS / 'mesa-build'
 LLVM_OBJCOPY = Path('/opt/homebrew/opt/llvm/bin/llvm-objcopy')
@@ -255,8 +257,8 @@ def pack_addon(entries, out_path: Path):
 def sign_binary(target: Path, identifier: str, pagesize: int = PAGE_SIZE, entitlements: Path | None = None) -> str:
     cmd = ['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize), '--identifier', identifier]
     if entitlements is not None:
-        cmd += ['--entitlements', entitlements]
-    cmd.append(target)
+        cmd += ['--entitlements', str(entitlements)]
+    cmd.append(str(target))
     run(cmd)
     run(['codesign', '--verify', '--strict', target])
     detail = subprocess.run(
@@ -265,7 +267,10 @@ def sign_binary(target: Path, identifier: str, pagesize: int = PAGE_SIZE, entitl
     ).stderr
     if not re.search(rf'^Page size={pagesize}$', detail, re.M):
         raise RuntimeError(f'Expected {pagesize} page size signature for {target}')
-    return re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)[1]
+    match = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)
+    if match is None:
+        raise RuntimeError(f'Missing CDHash for {target}')
+    return match.group(1)
 
 
 def sign_4k(target: Path, identifier: str) -> str:
@@ -285,6 +290,15 @@ def build_plugin(out_dir):
     if bundle.exists():
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
+    (bundle / 'Info.plist').write_bytes(plistlib.dumps({
+        'CFBundleIdentifier': 'org.blu-sharky.NativeAdrenoMetal',
+        'CFBundleExecutable': 'NativeAdrenoMetal',
+        'CFBundlePackageType': 'BNDL',
+        'CFBundleVersion': '1',
+        'CFBundleShortVersionString': '1',
+        'NSPrincipalClass': 'NativeAdrenoMetalDevice',
+        'MinimumOSVersion': '27.0',
+    }, fmt=plistlib.FMT_XML))
 
     exe = bundle / 'NativeAdrenoMetal'
     link_map = out_dir / 'NativeAdrenoMetal.map'
