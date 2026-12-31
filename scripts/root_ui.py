@@ -54,12 +54,15 @@ class RootUI:
         while int(self.channel.command('getvar:control'), 16):
             if time.monotonic() >= deadline:
                 raise TimeoutError('Kernel input acknowledgement timed out')
-            time.sleep(0.02)
+            time.sleep(0.001)
 
     def input(self, operation, x=0, y=0):
         if not 0 <= x < 1080 or not 0 <= y < 2400:
             raise ValueError('Input coordinate outside 1080x2400')
         self.wait_idle()
+        self._send_input(operation, x, y)
+
+    def _send_input(self, operation, x, y):
         self.channel.command(f'oem input:{operation:02x}:{x:04x}:{y:04x}')
 
     def contact(self, x, y, active):
@@ -70,13 +73,34 @@ class RootUI:
         self.wait_idle()
 
     def swipe(self, x, y, to_x, to_y, duration_ms, hold_ms=0):
-        steps = max(2, duration_ms // 8)
-        began = time.monotonic()
+        if not 0 <= to_x < 1080 or not 0 <= to_y < 2400 or not 0 <= x < 1080 or not 0 <= y < 2400:
+            raise ValueError('Input coordinate outside 1080x2400')
+        if duration_ms <= 0 or hold_ms < 0:
+            raise ValueError('Invalid swipe duration or hold')
+        # The resident USB mailbox accepts one report at a time. Schedule
+        # positions from elapsed time, never replay stale points after an ACK.
+        period = 1 / 120
+        duration = duration_ms / 1000
+        sent = []
+        self.wait_idle()
         try:
-            for step in range(steps + 1):
-                self.contact(x + (to_x-x)*step//steps, y + (to_y-y)*step//steps, True)
-                if step < steps:
-                    time.sleep(max(0, began + duration_ms/1000*(step+1)/steps - time.monotonic()))
+            began = time.monotonic()
+            self._send_input(2, x, y)
+            sent.append(began)
+            while True:
+                due = min(began + duration, sent[-1] + period)
+                self.wait_idle()
+                delay = due - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                now = time.monotonic()
+                progress = 1.0 if now >= began + duration else (now - began) / duration
+                px = round(x + (to_x - x) * progress)
+                py = round(y + (to_y - y) * progress)
+                self._send_input(2, px, py)
+                sent.append(now)
+                if progress >= 1.0:
+                    break
             if hold_ms:
                 # Stationary contact reports let gesture velocity decay while
                 # the finger rests, as in the touch controller's frame stream.
@@ -87,6 +111,11 @@ class RootUI:
         finally:
             self.contact(to_x, to_y, False)
             self.wait_idle()
+
+        gaps = [(b - a) * 1000 for a, b in zip(sent, sent[1:])]
+        return dict(requested_ms=duration_ms, motion_ms=round((sent[-1] - began) * 1000, 2),
+                    reports=len(sent), max_send_gap_ms=round(max(gaps), 2),
+                    gaps_over_two_frames=sum(gap > 2000 / 120 for gap in gaps))
 
     def screenshot(self, kernel, output, prelink_tools=None):
         self.input(4)
@@ -145,7 +174,7 @@ def main():
         elif args.command == 'swipe':
             if None in (args.x, args.y, args.to_x, args.to_y):
                 parser.error('swipe requires start and end coordinates')
-            ui.swipe(args.x, args.y, args.to_x, args.to_y, args.duration_ms)
+            print(json.dumps(ui.swipe(args.x, args.y, args.to_x, args.to_y, args.duration_ms)))
         elif args.command == 'longpress':
             if None in (args.x, args.y):
                 parser.error('longpress requires --x and --y')
