@@ -4697,7 +4697,7 @@ index 8cdc4b8498f50b387aabec77ac2404d04a13f09b..2070a49412acf1d9ee70695591c065cd
      const volatile uint64_t *pageMapping(size_t i) const {return i<count_?pages_[i].mapping:nullptr;}
      void quarantine() {quarantined_=true;}
 diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
-index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..d95d8cc9a28cd9e523d7dc1c266398dbab599b57 100644
+index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..f78bee57baa6e913f22b0df9d87db5fbf75b802c 100644
 --- a/NativeAdrenoSubmit.cpp
 +++ b/NativeAdrenoSubmit.cpp
 @@ -2,6 +2,8 @@
@@ -5442,7 +5442,7 @@ index e411ef8ddbb9ce78063dbed3e4657faeaf6a1801..d95d8cc9a28cd9e523d7dc1c266398db
 -            slot[7]=job.replay_us;
 -            native_adreno_tl_count=n+1;
 +        noteJobTime(job,stamped,start,end);
-+        if(__builtin_expect(native_adreno_diag!=0 || native_adreno_tl_cap!=0,0)) {
++        if(__builtin_expect((stamped&2u)!=0 || native_adreno_diag!=0 || native_adreno_tl_cap!=0,0)) {
 +            gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
 +            if(native_adreno_tl_cap) {
 +                const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];

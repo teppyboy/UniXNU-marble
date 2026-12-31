@@ -901,7 +901,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
         NativeAdrenoRing *r=ringOfFence(job.fence);
         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
         noteJobTime(job,stamped,start,end);
-        if(__builtin_expect(native_adreno_diag!=0 || native_adreno_tl_cap!=0,0)) {
+        if(__builtin_expect((stamped&2u)!=0 || native_adreno_diag!=0 || native_adreno_tl_cap!=0,0)) {
             gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
             if(native_adreno_tl_cap) {
                 const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];
