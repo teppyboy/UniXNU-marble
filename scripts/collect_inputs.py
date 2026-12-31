@@ -58,21 +58,18 @@ def main(argv=None):
     actions.add_parser('identity', help='write identity.adt from a hex unique-chip-id on stdin')
     args = parser.parse_args(argv)
     directory = args.output_dir or (ROOT / 'inputs')
-    directory.mkdir(parents=True, exist_ok=True)
-    if args.action == 'board':
-        record = board_record(DEVICE / 'profiles/storage.json')
-        path = directory / 'board.json'
-        path.write_text(json.dumps(record, indent=2) + '\n')
-    else:
-        path = directory / 'identity.adt'
-        try:
-            seed = parse_seed(sys.stdin.read())
-        except ValueError as error:
-            parser.error(str(error))
-        data = write_adt(identity_tree(seed))
-        with open(path, 'wb', opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(data)
+    path = directory / ('board.json' if args.action == 'board' else 'identity.adt')
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if args.action == 'board':
+            path.write_text(json.dumps(board_record(DEVICE / 'profiles/storage.json'), indent=2) + '\n')
+        else:
+            data = write_adt(identity_tree(parse_seed(sys.stdin.read())))
+            with open(path, 'wb', opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(data)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     print(path)
 
 

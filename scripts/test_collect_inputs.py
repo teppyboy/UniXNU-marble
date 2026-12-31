@@ -72,6 +72,16 @@ class CollectInputsTests(unittest.TestCase):
             self.assertNotIn('private-value', stderr.getvalue())
             self.assertFalse((Path(tmp) / 'identity.adt').exists())
 
+    def test_cli_reports_unwritable_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = Path(tmp) / 'file'
+            blocked.write_text('')
+            stderr = io.StringIO()
+            with patch('sys.stderr', stderr), self.assertRaises(SystemExit) as error:
+                collect_inputs.main(['--output-dir', str(blocked), 'board'])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(str(blocked), stderr.getvalue())
+
     def test_board_cli_uses_tracked_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
