@@ -64,6 +64,7 @@ def prepare(root, compiler=None):
                            if path.is_file() and str(path.relative_to(system)) not in SKIP_LIBRARIES)
     if system/'System/Library/Frameworks/QuartzCore.framework/default.metallib' not in libraries:
         raise ValueError(f'Mount the {build} OS image before generating the shader cache')
+    root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as staging:
         if restored:
             restore_pack(output, Path(staging))
