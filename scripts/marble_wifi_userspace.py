@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from marble_native_metal import sign_binary
+
 LABEL = 'org.unixnu.wifi.supplicant'
 
 
@@ -16,6 +18,16 @@ def job():
         'RunAtLoad': True, 'KeepAlive': True, 'ThrottleInterval': 3, 'UserName': 'root',
         'Umask': 0o77, 'ProcessType': 'Interactive',
         'StandardOutPath': '/var/log/unixnu-wifi.log', 'StandardErrorPath': '/var/log/unixnu-wifi.log'}
+
+
+def sign(binary: Path) -> str:
+    """Ad-hoc sign the supplicant and return its CDHash."""
+    entitlements = binary.with_name(binary.name + '.entitlements')
+    entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
+    try:
+        return sign_binary(binary, LABEL, entitlements=entitlements)
+    finally:
+        entitlements.unlink()
 
 
 def build(component: Path, out: Path) -> Path:

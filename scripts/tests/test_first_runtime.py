@@ -58,12 +58,11 @@ class BoardJobs(unittest.TestCase):
             build.configure_jobs(plistlib.dumps(jobs))
 
 
-class UnsignedRuntime(unittest.TestCase):
-    def test_signing_required_lists_macho_and_cache_signature(self):
-        files = {'bin/tool': (0o755, MACHO), 'posters-local/Apple': (0o755, SIGNED),
-                 'posters-local/Shaders.metallib': (0o644, GPU_ARCHIVE), 'etc/wifi/wpa_supplicant.conf': (0o644, b'ap_scan=1\n'),
-                 'xpc/launchd.plist': (0o644, b'plist')}
-        self.assertEqual(build.signing_required(files), ['bin/tool', 'xpc/launchd.plist.sig'])
+class FirstRuntime(unittest.TestCase):
+    def test_unsigned_macho_finds_only_unsigned_board_binaries(self):
+        self.assertTrue(build.unsigned_macho(MACHO))
+        for data in (SIGNED, GPU_ARCHIVE, b'ap_scan=1\n', b''):
+            self.assertFalse(build.unsigned_macho(data))
 
     def test_trust_module_layout(self):
         records = {bytes([i]) * 20 + bytes([2, 0, 0, 0]) for i in (2, 1)}
@@ -76,7 +75,7 @@ class UnsignedRuntime(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Missing board services'):
             build.require_runtime_files({})
 
-    def test_first_runtime_is_unsigned_and_shares_the_finish(self):
+    def test_first_runtime_trusts_exactly_what_it_signed(self):
         with tempfile.TemporaryDirectory() as root:
             runtime, system = Path(root) / 'runtime', Path(root) / 'system'
             hal = system / 'System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver'
@@ -85,13 +84,14 @@ class UnsignedRuntime(unittest.TestCase):
             (system / 'System/Library/xpc').mkdir(parents=True)
             (system / 'System/Library/xpc/launchd.plist').write_bytes(b'stock')
 
-            def services(files):
+            def services(files, added):
+                added.add(bytes.fromhex('e' * 40))
                 files.update({
-                    'bin/marble-cellular': (0o755, MACHO),
-                    'bin/unixnu-wpa_supplicant': (0o755, MACHO),
+                    'bin/marble-cellular': (0o755, SIGNED),
+                    'bin/unixnu-wpa_supplicant': (0o755, SIGNED),
                     'etc/wifi/wpa_supplicant.conf': (0o644, b'ap_scan=1\n'),
                     'daemons/org.unixnu.wifi.supplicant.plist': (0o644, plistlib.dumps({'Label': 'org.unixnu.wifi.supplicant'})),
-                    'wired-hal/MarbleHaptics.driver/MarbleHaptics': (0o755, MACHO),
+                    'wired-hal/MarbleHaptics.driver/MarbleHaptics': (0o755, SIGNED),
                 })
                 jobs = board_jobs()['LaunchDaemons']
                 jobs['/System/Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist'] = plistlib.loads(
@@ -99,9 +99,9 @@ class UnsignedRuntime(unittest.TestCase):
                 files['xpc/launchd.plist'] = (0o644, plistlib.dumps({'LaunchDaemons': jobs}))
 
             def gpu(files, compiler, sign):
-                files['addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal'] = (0o755, MACHO)
-                return {'seed_sha256': 'seed', 'cdhash': None, 'phone_ui_cdhash': None,
-                        'power_threads_cdhash': None, 'native_metal_commit': 'abc1234'}
+                files['addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal'] = (0o755, SIGNED)
+                return {'seed_sha256': 'seed', 'cdhash': 'a' * 40, 'phone_ui_cdhash': 'b' * 40,
+                        'power_threads_cdhash': 'c' * 40, 'native_metal_commit': 'abc1234'}
 
             firmware = {f'firmware/ath11k/WCN6855/hw2.1/{name}': (0o644, b'fw')
                         for name in build.FIRMWARE}
@@ -114,20 +114,20 @@ class UnsignedRuntime(unittest.TestCase):
                     patch.object(build, 'install_wallpapers',
                                  lambda files, info: files.update(
                                      {'wp-local/DefaultWallpapers~iphone.plist': (0o644, b'wp')})), \
-                    patch.object(build.subprocess, 'run') as run:
+                    patch.object(build.runpy, 'run_path',
+                                 return_value={'verified_cdhash': lambda path, sig: 'd' * 40}), \
+                    patch.object(build, 'INPUTS', Path(root)), patch('marble_ssh.INPUTS', Path(root)), \
+                    patch.object(build.subprocess, 'run', side_effect=detached_signature) as run:
                 build.runtime_source(Path('/compiler'))
 
-            self.assertFalse((runtime / 'owner.trustcache').exists())
+            records = {row for (row,) in struct.iter_unpack('24s', (runtime / 'owner.trustcache').read_bytes()[24:])}
+            self.assertEqual(records, {bytes.fromhex(value * 40) + bytes([2, 0, 0, 0]) for value in 'abcde'})
             report = json.loads((runtime / 'report.json').read_text())
             self.assertEqual(report['build'], '24C101')
             self.assertEqual(report['abi'], 'submit-manifest')
             self.assertTrue(report['cellular_voice'])
-            self.assertNotIn('cdhash', report)
-            self.assertNotIn('phone_ui_cdhash', report)
-            self.assertEqual(report['signing_required'], [
-                'addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal',
-                'bin/marble-cellular', 'bin/unixnu-wpa_supplicant',
-                'wired-hal/MarbleHaptics.driver/MarbleHaptics', 'xpc/launchd.plist.sig'])
+            self.assertEqual(report['trust_cache_sha256'], build.digest(runtime / 'owner.trustcache'))
+            self.assertEqual(report['launchd_signature']['cdhash'], 'd' * 40)
             files = unpack_addon(runtime / 'runtime.gpuaddon')
             self.assertIn('wired-hal/AirPlayHalogen.driver/Info.plist', files)
             cache = plistlib.loads(files['xpc/launchd.plist'][1])
@@ -135,11 +135,22 @@ class UnsignedRuntime(unittest.TestCase):
                              - {f'com.apple.{name}' for name in build.ANALYSIS_JOBS} - {'com.apple.assetsd'},
                              {'org.unixnu.marble.cellular', 'org.unixnu.wifi.supplicant'})
             self.assertEqual(run.call_args_list[0].args[0][0], 'plutil')
-            self.assertFalse(any('codesign' in str(call) for call in run.call_args_list))
+            self.assertEqual(files['xpc/launchd.plist.sig'][1], b'signature')
+
+
+class UnsignedBinary(unittest.TestCase):
+    def test_finish_refuses_an_unsigned_board_binary(self):
+        info = {'launchd': {}, 'cellular': {'launchd': {}}}
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / 'launchd.plist').write_bytes(b'cache')
+            with patch.object(build, 'runtime', Path(root)), patch.object(build, 'native_metal_bundle', return_value={}), \
+                    patch.object(build, 'launchd_cache', return_value={'cdhash': 'd' * 40}), \
+                    self.assertRaisesRegex(ValueError, "Unsigned board binaries: .'bin/tool'"):
+                build.runtime_finish({'bin/tool': (0o755, MACHO)}, info, None, False, set())
 
 
 class BoardServices(unittest.TestCase):
-    def test_haptics_driver_compiles_from_sdk_paths(self):
+    def test_services_are_signed_before_they_are_packed(self):
         with tempfile.TemporaryDirectory() as root:
             def agent(out):
                 (out / 'marble-cellular').write_bytes(MACHO)
@@ -151,16 +162,29 @@ class BoardServices(unittest.TestCase):
                     (out / key).parent.mkdir(parents=True, exist_ok=True)
                     (out / key).write_bytes(plistlib.dumps({'Label': 'org.unixnu.wifi.supplicant'}))
 
-            def clang(command, **kwargs):
-                Path(command[command.index('-o') + 1]).write_bytes(MACHO)
+                return out / 'bin/unixnu-wpa_supplicant'
 
-            files = {}
+            def driver(hal, ios, mac):
+                (hal / 'MarbleHaptics.driver').mkdir()
+                (hal / 'MarbleHaptics.driver/MarbleHaptics').write_bytes(SIGNED)
+                (hal / 'MarbleHaptics.driver/Info.plist').write_bytes((ios / 'a').name.encode())
+                return '3' * 40
+
+            def sign(target, identifier):
+                target.write_bytes(SIGNED)
+                self.assertEqual(identifier, 'org.unixnu.marble.cellular')
+                return '1' * 40
+
+            files, added = {}, set()
             with patch.object(build, 'runtime', Path(root)), patch.object(build, 'build_agent', agent), \
                     patch.object(build, 'build_supplicant', supplicant), \
                     patch.object(build.subprocess, 'check_output', return_value='/sdk\n'), \
-                    patch('build_marble_haptics.subprocess.run', side_effect=clang):
-                build.board_services(files)
-            self.assertEqual(files['wired-hal/MarbleHaptics.driver/MarbleHaptics'], (0o755, MACHO))
+                    patch.object(build, 'build_driver', driver), patch.object(build, '_signer', return_value=sign), \
+                    patch.object(build, 'sign_supplicant', return_value='2' * 40):
+                build.board_services(files, added)
+            self.assertEqual(files['wired-hal/MarbleHaptics.driver/MarbleHaptics'], (0o755, SIGNED))
+            self.assertEqual(files['bin/marble-cellular'], (0o755, SIGNED))
+            self.assertEqual(added, {bytes.fromhex(value * 40) for value in '123'})
             self.assertIn('wired-hal/MarbleHaptics.driver/Info.plist', files)
             self.assertEqual(len(plistlib.loads(files['xpc/launchd.plist'][1])['LaunchDaemons']), 2)
 
@@ -183,10 +207,10 @@ class InstalledRuntime(unittest.TestCase):
             (hal / 'Info.plist').write_bytes(b'hal')
 
             files = {
-                'bin/marble-cellular': (0o755, MACHO),
-                'bin/unixnu-wpa_supplicant': (0o755, MACHO),
+                'bin/marble-cellular': (0o755, SIGNED),
+                'bin/unixnu-wpa_supplicant': (0o755, SIGNED),
                 'daemons/org.unixnu.wifi.supplicant.plist': (0o644, b'job'),
-                'haptics-hal/MarbleHaptics.driver/MarbleHaptics': (0o755, MACHO),
+                'haptics-hal/MarbleHaptics.driver/MarbleHaptics': (0o755, SIGNED),
                 'wp-local/DefaultWallpapers~iphone.plist': (0o644, b'wp'),
                 'xpc/launchd.plist': (0o644, plistlib.dumps(board_jobs())),
                 'addons/NativeAdrenoMetal.bundle/Info.plist': (0o644, b'info'),
@@ -203,7 +227,7 @@ class InstalledRuntime(unittest.TestCase):
                 {bytes.fromhex(value) + bytes([2, 0, 0, 0]) for value in old}))
 
             def gpu(files, compiler, sign):
-                files['addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal'] = (0o755, MACHO)
+                files['addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal'] = (0o755, SIGNED)
                 return {'seed_sha256': 'seed', 'cdhash': 'a' * 40, 'phone_ui_cdhash': 'b' * 40,
                         'power_threads_cdhash': 'c' * 40, 'native_metal_commit': 'abc1234'}
 
@@ -232,8 +256,8 @@ class InstalledRuntime(unittest.TestCase):
 
 
 
-class UnsignedMetalBundle(unittest.TestCase):
-    def test_bundle_builds_without_a_signer(self):
+class MetalBundle(unittest.TestCase):
+    def test_bundle_records_each_signed_identity(self):
         import hashlib
         with tempfile.TemporaryDirectory() as root:
             runtime, build_dir = Path(root) / 'runtime', Path(root) / 'build'
@@ -259,10 +283,10 @@ class UnsignedMetalBundle(unittest.TestCase):
                     patch.object(build.subprocess, 'check_output',
                                  side_effect=['/sdk', 'abc1234\n']), \
                     patch.object(build.subprocess, 'run'):
-                info = build.native_metal_bundle(files, compiler, None)
-            self.assertIsNone(info['cdhash'])
-            self.assertIsNone(info['phone_ui_cdhash'])
-            self.assertIsNone(info['power_threads_cdhash'])
+                info = build.native_metal_bundle(files, compiler, lambda target, identifier: identifier)
+            self.assertEqual((info['cdhash'], info['phone_ui_cdhash'], info['power_threads_cdhash']),
+                             ('org.blu-sharky.NativeAdrenoMetal', 'org.unixnu.marble.phone-ui',
+                              'org.unixnu.marble.power-threads'))
             self.assertIn('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', files)
 
 

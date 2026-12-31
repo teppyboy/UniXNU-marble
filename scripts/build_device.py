@@ -16,10 +16,12 @@ from pathlib import Path
 import build_board as board
 import kernel_toolchain as k
 import marble_bluetooth as bt
-from build_marble_haptics import compile_driver
+from build_marble_haptics import build_driver
+from cellular import LABEL as CELLULAR
 from cellular import build_agent
 from cellular import job as cellular_job
 from marble_wifi_userspace import build as build_supplicant
+from marble_wifi_userspace import sign as sign_supplicant
 from target import (
     BUILD,
     DEVICE,
@@ -348,7 +350,6 @@ def resign_addon_binaries(files, info, pagesize):
             if not old_hash_m or not id_m or not ps_m:
                 raise RuntimeError(f'Missing codesign metadata for {key}:\n{old_info}')
             if key == keep_hal:
-                from build_marble_haptics import build_driver
                 def sdk_path(name):
                     return Path(subprocess.check_output(
                         ['xcrun', '--sdk', name, '--show-sdk-path'], text=True).strip())
@@ -387,11 +388,6 @@ def resign_addon_binaries(files, info, pagesize):
 FIRMWARE = ('amss.bin', 'board-2.bin', 'm3.bin', 'regdb.bin')
 
 
-def _no_signature(target, identifier):
-    """Signer of an unsigned build: the CDHash stays unknown."""
-    return None
-
-
 def _signer():
     from marble_native_metal import sign_binary
     return lambda target, identifier: sign_binary(target, identifier, pagesize=PAGE_SIZE)
@@ -419,12 +415,19 @@ def unsigned_macho(data):
     return True
 
 
-def signing_required(files):
-    """The board binaries that still need an ad-hoc signature. Apple's signed files keep theirs."""
-    required = [key for key, (mode, data) in sorted(files.items()) if unsigned_macho(data)]
-    if 'xpc/launchd.plist' in files:
-        required.append('xpc/launchd.plist.sig')
-    return required
+def write_owner(records, info):
+    """Write the owner trust module and record its digest."""
+    owner = runtime/'owner.trustcache'
+    owner.write_bytes(trust_module(records))
+    info['trust_cache_sha256'] = digest(owner)
+    save(runtime/'report.json', info)
+
+
+def trust_records(info, added):
+    """Hash type 2 records of every binary this build signed."""
+    hashes = {bytes.fromhex(value) for value in (info['power_threads_cdhash'], info['phone_ui_cdhash'],
+                                                 info['cdhash'], info['launchd_signature']['cdhash'])}
+    return {value + bytes([2, 0, 0, 0]) for value in hashes | added}
 
 
 def require_runtime_files(files, bluetooth=False):
@@ -459,8 +462,6 @@ def native_metal_bundle(files, compiler, sign):
     """Build the NativeMetal bundle into `files` and return its build identity."""
     from build_phone_ui import build_phone_ui_dylib
     from marble_native_metal import NM_REPO, build_plugin
-    # The first runtime set stays unsigned: no CDHash is recorded.
-    sign = sign or _no_signature
     bundle = 'addons/NativeAdrenoMetal.bundle/'
     nm_bundle = build_plugin(BUILD/'metal')
     for key in list(files):
@@ -492,9 +493,8 @@ def native_metal_bundle(files, compiler, sign):
     identity = sign(exe, 'org.unixnu.marble.power-threads')
     nm_rev = subprocess.check_output(['git', '-C', NM_REPO, 'rev-parse', '--short', 'HEAD'], text=True).strip()
     record = {'build': SYSTEM['build'], 'driver': 'NativeAdrenoMetalV2',
-              'native_metal_commit': nm_rev, 'abi': 'submit-manifest', 'zero_vulkan': True}
-    if ui_hash:
-        record['phone_ui_cdhash'] = ui_hash
+              'native_metal_commit': nm_rev, 'abi': 'submit-manifest', 'zero_vulkan': True,
+              'phone_ui_cdhash': ui_hash}
     save(nm_bundle/'gpu-build.json', record)
     nm_cdhash = sign(nm_bundle, 'org.blu-sharky.NativeAdrenoMetal')
     for path in sorted(nm_bundle.rglob('*')):
@@ -507,20 +507,17 @@ def native_metal_bundle(files, compiler, sign):
             'native_metal_commit': nm_rev}
 
 
-def launchd_cache(files, info, bluetooth, sign, added):
+def launchd_cache(files, info, bluetooth, added):
     """Merge the board services into the OS launchd cache and sign it."""
     cache = configure_jobs(files['xpc/launchd.plist'][1], bluetooth)
-    if sign:
-        from marble_ssh import install_ssh
-        install_ssh(files, cache, added)
+    from marble_ssh import install_ssh
+    install_ssh(files, cache, added)
     info['poster_providers'] = register_posters(cache, files)
     path = runtime/'launchd.plist'
     path.write_bytes(plistlib.dumps(cache,sort_keys=False))
     subprocess.run(['plutil','-convert','binary1',path],check=True)
     assert plistlib.loads(path.read_bytes()) == cache
     files['xpc/'+path.name] = (0o644, path.read_bytes())
-    if not sign:
-        return None
     boot = runpy.run_path(str(boot_runtime_script()))
     sig_path = path.with_suffix('.plist.sig')
     subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE),
@@ -531,21 +528,18 @@ def launchd_cache(files, info, bluetooth, sign, added):
             'detached_signature_sha256': digest(sig_path)}
 
 
-def runtime_finish(files, info, compiler, bluetooth, sign, added):
+def runtime_finish(files, info, compiler, bluetooth, added):
     """Build the board payload and report that both runtime producers share."""
     from marble_native_metal import pack_addon
-    gpu = native_metal_bundle(files, compiler, sign)
-    info.update(seed_sha256=gpu['seed_sha256'], native_metal_commit=gpu['native_metal_commit'])
-    if gpu['cdhash']:
-        info.update(cdhash=gpu['cdhash'], phone_ui_cdhash=gpu['phone_ui_cdhash'],
-                    power_threads_cdhash=gpu['power_threads_cdhash'])
-    sig = launchd_cache(files, info, bluetooth, sign, added)
+    info.update(native_metal_bundle(files, compiler, _signer()))
+    sig = launchd_cache(files, info, bluetooth, added)
     for section in (info, info['cellular']):
         section['launchd'].update(output_sha256=digest(runtime/'launchd.plist'),
                                   removed_jobs=sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS),
                                   original_entries_preserved=False)
-    if sig:
-        info['cellular']['signature'] = info['launchd_signature'] = sig
+    info['cellular']['signature'] = info['launchd_signature'] = sig
+    if unsigned := [key for key, (mode, data) in sorted(files.items()) if unsigned_macho(data)]:
+        raise ValueError(f'Unsigned board binaries: {unsigned}')
     info.pop('ui_flags', None)
     info.update(files=len(files), page_size=PAGE_SIZE, bluetooth=bluetooth)
     addon = runtime/'runtime.gpuaddon'
@@ -594,19 +588,12 @@ def runtime_build(compiler, bluetooth=False):
     retired = {bytes.fromhex(info['launchd_signature']['cdhash']),
                bytes.fromhex(info['phone_ui_cdhash']),
                bytes.fromhex(info['cdhash'])} | resigned_retired
-    runtime_finish(files, info, compiler, bluetooth, _signer(), resigned_added)
-    owner = runtime/'owner.trustcache'
+    runtime_finish(files, info, compiler, bluetooth, resigned_added)
     tc = base/'owner.trustcache'
     records = {r[0] for r in struct.iter_unpack('24s',tc.read_bytes()[24:])}
     assert retired <= {row[:20] for row in records}, f'Retired CDHashes missing from trustcache: {len(retired - {row[:20] for row in records})}'
     records = {row for row in records if row[:20] not in retired}
-    for h in resigned_added:
-        records.add(h + bytes([2,0,0,0]))
-    for h in (info['power_threads_cdhash'], info['phone_ui_cdhash'], info['cdhash'], info['launchd_signature']['cdhash']):
-        records.add(bytes.fromhex(h)+bytes([2,0,0,0]))
-    owner.write_bytes(trust_module(records))
-    info['trust_cache_sha256'] = digest(owner)
-    save(runtime/'report.json', info)
+    write_owner(records | trust_records(info, resigned_added), info)
 
 
 def pinned_firmware():
@@ -624,12 +611,15 @@ def pinned_firmware():
     return files
 
 
-def board_services(files):
-    """Build the board's own runtime services and stage their launchd jobs."""
+def board_services(files, added):
+    """Build and ad-hoc sign the board's own services, then stage their launchd jobs."""
+    sign = _signer()
     with tempfile.TemporaryDirectory(dir=runtime) as temporary:
         out = Path(temporary)
-        files['bin/marble-cellular'] = (0o755, build_agent(out).read_bytes())
-        build_supplicant(DEVICE/'shared/sources/Ath12kWifi', out)
+        agent = build_agent(out)
+        added.add(bytes.fromhex(sign(agent, CELLULAR)))
+        files['bin/marble-cellular'] = (0o755, agent.read_bytes())
+        added.add(bytes.fromhex(sign_supplicant(build_supplicant(DEVICE/'shared/sources/Ath12kWifi', out))))
         for key in ('bin/unixnu-wpa_supplicant', 'etc/wifi/wpa_supplicant.conf',
                     'daemons/org.unixnu.wifi.supplicant.plist'):
             files[key] = (0o755 if key.startswith('bin/') else 0o644, (out/key).read_bytes())
@@ -637,8 +627,8 @@ def board_services(files):
         mac = subprocess.check_output(['xcrun','--sdk','macosx','--show-sdk-path'],text=True).strip()
         hal = out/'hal'
         hal.mkdir()
-        bundle = compile_driver(hal, Path(sdk), Path(mac)).parent
-        for path in sorted(bundle.rglob('*')):
+        added.add(bytes.fromhex(build_driver(hal, Path(sdk), Path(mac))))
+        for path in sorted(hal.rglob('*')):
             if path.is_file():
                 mode = 0o755 if path.name == 'MarbleHaptics' else 0o644
                 files['wired-hal/' + path.relative_to(hal).as_posix()] = (mode, path.read_bytes())
@@ -652,8 +642,7 @@ def runtime_source(compiler, bluetooth=False):
     """Build the first runtime set for the installed system from the board sources.
 
     runtime_build transforms an installed set; this produces the set it starts
-    from. The binaries stay unsigned: report.json lists them under
-    signing_required and no owner.trustcache is written until they are signed.
+    from. Only board binaries are ad-hoc signed; Apple's files keep their own signatures.
     """
     runtime.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -661,20 +650,20 @@ def runtime_source(compiler, bluetooth=False):
             'launchd': {}, 'cellular': {'launchd': {}},
             # The HAL is compiled with -DMARBLE_CELLULAR=1 and the agent is packed.
             'cellular_voice': True}
-    board_services(files)
+    added = set()
+    board_services(files, added)
     if bluetooth:
         bt.stage(files)
     files.update(pinned_firmware())
     install_wallpapers(files, info)
     stock_hal(files, bluetooth)
     require_runtime_files(files, bluetooth)
-    runtime_finish(files, info, compiler, bluetooth, None, set())
-    info['signing_required'] = signing_required(files)
-    save(runtime/'report.json', info)
+    runtime_finish(files, info, compiler, bluetooth, added)
+    write_owner(trust_records(info, added), info)
 
 
 def build_first_runtime(bluetooth=False):
-    """Produce the unsigned first runtime set from the board sources."""
+    """Produce the first runtime set from the board sources."""
     from marble_native_metal import build_air_precompiler
     from prepare_shaders import prepare
     compiler = build_air_precompiler(BUILD/'metal-host')
