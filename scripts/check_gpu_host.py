@@ -18,6 +18,7 @@ CASES = {
                    'NativeAdrenoRing', 'NativeAdrenoPreempt', 'NativeAdrenoSubmit', 'NativeAdrenoUserClient',
                    'NativeAdrenoTimer'],
 }
+CASES['obs3_manifest'] = CASES['userclient']
 
 
 def main():
@@ -61,7 +62,7 @@ def main():
                             smmu / (stem + '.c'), '-o', obj], check=True, timeout=90)
             objects.append(obj)
     pm4 = OUT / 'AdrenoPM4.o'
-    if any(name in selected for name in ('submit', 'userclient')):
+    if any(name in selected for name in ('submit', 'userclient', 'obs3_manifest')):
         subprocess.run(['clang', '-std=c11', *FLAGS, '-c',
                         ROOT / 'shared/sources/AdrenoPM4/AdrenoPM4.c', '-o', pm4], check=True, timeout=90)
     includes = [value for path in [include, driver / 'tests', driver, smmu, ROOT / 'shared/sources/AdrenoPM4']
@@ -69,7 +70,7 @@ def main():
     for name in selected:
         binary = OUT / ('test_' + name)
         linked = objects if name != 'memory' else []
-        if name in ('submit', 'userclient'):
+        if name in ('submit', 'userclient', 'obs3_manifest'):
             linked = [*linked, pm4]
         test = driver / 'tests' / ('test_' + name + '.cpp')
         if name == 'vm':

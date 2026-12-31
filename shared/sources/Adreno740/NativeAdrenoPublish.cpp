@@ -1151,6 +1151,27 @@ static IOReturn dispatchWithScanoutWait(const bool &live,NativeAdrenoUserClient 
            (method!=NativeAdrenoMethodSubmitManifest && method!=NativeAdrenoMethodSubmitManifestFlex))
             return rc;
         const uint64_t key=client->blockedScanoutSurface();
+        if(const uint32_t fence=key?0:client->blockedSurfaceFence()) {
+            /* The rings run apart, so this one must not start before the other has written the surface (msm_gem_submit waits for the
+             * writers in the object's reservation). Other processes' calls go on meanwhile. */
+            const uint64_t start=mach_absolute_time();
+            uint64_t surface_deadline=0;
+            clock_interval_to_deadline(250,NSEC_PER_MSEC,&surface_deadline);
+            bool pending=true;
+            while(live && pending && mach_absolute_time()<surface_deadline) {
+                unlockTimed(lockWait);
+                IOSleep(1);
+                lockTimed(lockWait);
+                pending=g.submit && g.submit->fencePending(fence);
+            }
+            if(!live || !client)return kIOReturnNotReady;
+            if(pending)client->surfaceWaitOver();
+            const uint32_t elapsed=microseconds(start,mach_absolute_time());
+            native_adreno_surface_waits[0]=native_adreno_surface_waits[0]+1;
+            if(elapsed>native_adreno_surface_waits[1])native_adreno_surface_waits[1]=elapsed;
+            if(pending)native_adreno_surface_waits[2]=native_adreno_surface_waits[2]+1;
+            continue;
+        }
         if(!key || !g.wake_lock || !&native_adreno_scanout_busy)return rc;
         volatile uint32_t *stats=native_adreno_scanout_waits;
         __atomic_fetch_add(stats,1u,__ATOMIC_RELAXED);

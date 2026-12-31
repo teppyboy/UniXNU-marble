@@ -15,7 +15,7 @@
  * first and then releases the backing object; both steps must succeed.
  * Objects, queues and jobs are limited by memory and ring space only (msm's are: a fixed 4096-entry table crashed backboardd, i567). */
 class NativeAdrenoUserClient final {
-    struct Queue {uint32_t id=0;bool active=false;};
+    struct Queue {uint32_t id=0;bool active=false;bool surfaces=false;};   /* surfaces: it has reached memory other processes see */
     struct Entry {
         NativeAdrenoMemory memory;
         uint64_t handle=0;
@@ -76,6 +76,13 @@ class NativeAdrenoUserClient final {
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
     NativeAdrenoAbiSubmitManifest submit_manifest_request_{}; /* Method 19 wire record, off kernel stack */
     uint64_t blocked_scanout_surface_=0;
+    bool manifest_surfaces_=false;          /* the submission reaches imported memory */
+    uint32_t blocked_surface_fence_=0;      /* the submission on the other ring that still writes a surface this one reaches */
+    bool surface_wait_over_=false;          /* its wait timed out: submit all the same */
+public:
+    uint32_t blockedSurfaceFence() const {return blocked_surface_fence_;}
+    void surfaceWaitOver() {surface_wait_over_=true;}
+private:
     NativeAdrenoSubmitManifest submit_manifest_snapshot_{};   /* Method 19 resolved snapshot, off kernel stack */
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t next_handle_=1;

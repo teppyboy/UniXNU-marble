@@ -2,6 +2,7 @@
 #include "NativeGpuTrace.h"
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
+extern "C" {volatile uint32_t native_adreno_surface_waits[5];}
 #include "NativeAdrenoSubmitDiagnostic.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
@@ -545,6 +546,37 @@ unsigned NativeAdrenoSubmit::ringForPriority() const
     const int32_t p=next_priority_;
     return p==2 || p==3 || (preempt_setup_.mode>=2 && (p==1 || p<0))?1:0;
 }
+/* The ring the next submission of `queue` goes to. A priority change cannot overtake this queue's earlier submissions: it moves
+ * rings once its outstanding prefix has completed. Queue IDs are globally scoped. */
+unsigned NativeAdrenoSubmit::ringForNext(uint64_t queue) const
+{
+    if(!preemption())return 0;
+    for(const auto &earlier:jobs_)if(earlier.active && earlier.queue==queue)return earlier.ring;
+    return next_first_ring_?0:ringForPriority();
+}
+uint32_t NativeAdrenoSubmit::surfaceWriter(const NativeAdrenoVm *vm,const NativeAdrenoSubmitManifest &manifest,uint64_t queue)
+{
+    if(!attached_ || !vm || !preemption())return 0;
+    const unsigned index=ringForNext(queue);
+    uint32_t newest=0;
+    for(unsigned other=0;other<ring_count_;++other) {
+        uint32_t done=0;
+        if(other==index || !ring(other) || ring(other)->fenceValue(&done))continue;
+        for(const auto &job:jobs_) {
+            if(!job.active || job.ring!=other || !job.surfaces || (int32_t)(job.fence-done)<=0 ||
+               (newest && (int32_t)(job.fence-newest)<=0))continue;
+            bool match=!job.writes_complete || !manifest.complete;
+            for(uint32_t i=0;i<manifest.count && !match;++i) {
+                NativeAdrenoWriteTarget use{};
+                if(!vm->describeSurfaceTarget(manifest.entries[i].vm_handle,&use))continue;
+                for(uint8_t k=0;k<job.write_count && !match;++k)
+                    match=job.writes[k].first_pa==use.first_pa || job.writes[k].mid_pa==use.mid_pa || job.writes[k].last_pa==use.last_pa;
+            }
+            if(match)newest=job.fence;
+        }
+    }
+    return newest;
+}
 const NativeAdrenoSubmit::Job *NativeAdrenoSubmit::pendingOn(unsigned index)
 {
     NativeAdrenoRing *const r=ring(index);
@@ -1076,11 +1108,11 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     }
     lap(3);
     /* The ring this job goes to (the first ring alone unless the board turned the switch on). */
-    unsigned index=preemption()?ringForPriority():0;
-    /* A priority change cannot overtake this queue's earlier submissions. It moves
-     * rings once its outstanding prefix has completed. Queue IDs are globally scoped. */
-    for(const auto &earlier:jobs_)
-        if(earlier.active && earlier.queue==queue) {index=earlier.ring;break;}
+    const unsigned index=ringForNext(queue);
+    if(!index && next_first_ring_ && ringForPriority()) {
+        native_adreno_surface_waits[3]=native_adreno_surface_waits[3]+1;
+        if(next_owner_)native_adreno_surface_waits[4]=uint32_t(next_owner_);
+    }
     NativeAdrenoRing *const target=ring(index);
     if(diag_on) {
         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28]={};
@@ -1132,6 +1164,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
     job->owner=next_owner_;next_owner_=0;
     job->is_ws=is_ws;
+    job->surfaces=next_surfaces_;
     job->write_count=0;
     job->writes_complete=vm_->collectWriteTargets(pending_manifest_,job->writes,Job::JobWriteMax,&job->write_count);
     recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);
