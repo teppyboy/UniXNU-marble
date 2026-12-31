@@ -62,6 +62,16 @@ class CollectInputsTests(unittest.TestCase):
             chosen = next(node[0] for node in tree[1] if node[0]['name'] == b'chosen\0')
             self.assertEqual(chosen['unique-chip-id'], (0xCAFEBABE1234).to_bytes(8, 'little'))
 
+    def test_identity_cli_rejects_bad_seed_without_echo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with patch('sys.stdin', io.StringIO('private-value\n')), patch('sys.stderr', stderr), \
+                    self.assertRaises(SystemExit) as error:
+                collect_inputs.main(['--output-dir', tmp, 'identity'])
+            self.assertEqual(error.exception.code, 2)
+            self.assertNotIn('private-value', stderr.getvalue())
+            self.assertFalse((Path(tmp) / 'identity.adt').exists())
+
     def test_board_cli_uses_tracked_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

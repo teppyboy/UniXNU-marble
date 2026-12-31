@@ -65,7 +65,11 @@ def main(argv=None):
         path.write_text(json.dumps(record, indent=2) + '\n')
     else:
         path = directory / 'identity.adt'
-        data = write_adt(identity_tree(parse_seed(sys.stdin.read())))
+        try:
+            seed = parse_seed(sys.stdin.read())
+        except ValueError as error:
+            parser.error(str(error))
+        data = write_adt(identity_tree(seed))
         with open(path, 'wb', opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(data)
