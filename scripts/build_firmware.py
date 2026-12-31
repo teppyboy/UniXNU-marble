@@ -3,8 +3,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-from build_pac_uefi import build_applications, build_firmware_volume, DEVICE
-from marble_sources import stage_shared_build, stage_shared
+from build_pac_uefi import DEVICE, build_applications, build_firmware_volume
+from marble_sources import stage_shared, stage_shared_build
 
 
 def apply_patch(directory, patch):
