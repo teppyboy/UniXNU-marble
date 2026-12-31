@@ -46,7 +46,7 @@ git fetch --no-tags upstream
 
 常规构建在准备板级源码时也会检查 QcomIris 的 Linux 依赖。缓存缺失或校验不符时需要联网下载，下载内容按 `shared/sources/QcomIris/tools/source-lock.json` 校验。
 
-构建主机使用 macOS、Xcode 与 iPhoneOS SDK、Python 3.11 或以上、Homebrew LLVM、LLD、dtc、mtools、Rust 1.98.0 和 rust-src。USB 工具使用工作区 `tools/marble-build/venv`、libusb 与 Android Platform Tools。构建依赖设备配套输入，克隆两个代码仓后需配置下列本机资源。
+构建主机使用 macOS、Xcode 与 iPhoneOS SDK、Python 3.11 或以上、Homebrew LLVM、LLD、dtc、mtools、Rust 1.98.0 和 rust-src。USB 工具使用工作区 `tools/marble-build/venv`、libusb 与 Android Platform Tools。固件构建由 `scripts/prepare_firmware.py` 把 `clang`、`lld-link`、`llvm-lib`、`llvm-objcopy` 与 `llvm-rc` 链接到工作区 `tools/marble-build/bin`，并用 `make` 编译 Mu_Basecore 的 BaseTools。构建依赖设备配套输入，克隆两个代码仓后需配置下列本机资源。
 
 | inputs 下的路径 | 内容 |
 | --- | --- |
