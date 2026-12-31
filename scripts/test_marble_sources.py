@@ -84,7 +84,8 @@ class SourceTests(unittest.TestCase):
             self.assertTrue(patch.is_file(), path)
             text += patch.read_text()
         for banned in ('native_root_block_authorized', 'native_marble_bindfs_allowed',
-                       'BINDFS_ENTITLEMENT', 'bsd/miscfs/bindfs/'):
+                       'BINDFS_ENTITLEMENT', 'bsd/miscfs/bindfs/',
+                       'native_marble_cellular_text_fixup', 'cs_text_fixup'):
             self.assertNotIn(banned, text)
 
     def test_feeds(self):

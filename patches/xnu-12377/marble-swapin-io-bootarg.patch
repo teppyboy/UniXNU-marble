@@ -1,0 +1,14 @@
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 228b629..f50f13e 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -1007,6 +1007,9 @@ vm_compressor_init(void)
+ 	if (!vm_swapin_iotier_boost_enabled) {
+ 		vm_swapin_iotier_boost_enabled = PE_parse_boot_argn("native-ufs-root", &native_root, sizeof(native_root)) && native_root != 0;
+ 	}
++	if (!vm_swapin_iotier_boost_enabled) {
++		vm_swapin_iotier_boost_enabled = PE_parse_boot_argn("marble-ufs", &native_root, sizeof(native_root)) && native_root != 0;
++	}
+ 	PE_parse_boot_argn("vm-swapin-io", &vm_swapin_iotier_boost_enabled,
+ 	    sizeof(vm_swapin_iotier_boost_enabled));
+ 	vm_swapin_iotier_boost_enabled = vm_swapin_iotier_boost_enabled != 0;

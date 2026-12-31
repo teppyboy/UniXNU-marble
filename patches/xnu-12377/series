@@ -14,3 +14,5 @@ marble-ui-exit.patch
 marble-boot-args.patch
 # feat(xnu): prepare the SystemOS mount in load_init_program
 marble-systemos-mount.patch
+# fix(xnu): honor marble-ufs for demand swap-in I/O priority
+marble-swapin-io-bootarg.patch
