@@ -112,7 +112,14 @@ def build_rust_ffi(out_dir: Path) -> Path:
 
 def air_flags(mesa_build: Path) -> list[str]:
     air_dir = NM_REPO / 'cpp/air-to-nir'
+    # One revision for the system seed, app pipelines and on-device AIR.
+    revision = hashlib.sha256()
+    for path in [DEVICE / 'scripts/build_marble_mesa.py', DEVICE / 'patches/mesa/native-metal.patch',
+                 *sorted((air_dir / 'src').glob('*.*')), *sorted((air_dir / 'include/air_to_nir').glob('*.h*'))]:
+        if path.is_file():
+            revision.update(path.name.encode() + bytes.fromhex(sha(path)))
     return [
+        f'-DNM_AIR_BUILD_ID="{revision.hexdigest()[:20]}"',
         '-DHAVE_FUNC_ATTRIBUTE_PACKED=1',
         '-DNM_AIR_HAS_MESA=1',
         '-DNDEBUG',

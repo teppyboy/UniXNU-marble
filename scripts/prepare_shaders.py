@@ -74,7 +74,7 @@ def prepare(root, compiler=None):
             if rel in restored:
                 return rel, restored[rel]
             try:
-                result = subprocess.run([compiler, path, '--cache-dir', staging, '--chip', 'a725', '--fs-desc-set-1', '--with-binning'],
+                result = subprocess.run([compiler, path, '--cache-dir', staging, '--chip', 'a725', '--fs-desc-set-1'],
                                         env=compiler_env, capture_output=True, text=True, errors='replace',
                                         timeout=1800)
             except subprocess.TimeoutExpired:
