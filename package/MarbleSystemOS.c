@@ -405,7 +405,7 @@ static int prepareData(proc_t process, user_addr_t scratch, vnode_t *staged_root
 
 int native_marble_prepare_systemos(proc_t process, user_addr_t scratch, user_addr_t *environment)
 {
-    const char *uuid = "9F1E9F09-B2A0-4844-98CB-E1025B99C4CE";
+    const char *uuid = "46885FBD-E14C-4630-805A-8AC4BFD8D326";
     const char *mountpoint = "/";
     vnode_t original_root = rootvnode;
     mount_t root = vnode_mount(rootvnode);
