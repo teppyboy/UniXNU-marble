@@ -24,6 +24,89 @@ LATE = {'MarbleBattery', 'MarbleBootWatchdog', 'MarbleUsb', 'NativeHomeInput',
         'IOBlockStorageDevice', 'VtParavirt', 'coachz_baseband', 'MarbleCodecDevice'}
 INCLUDES = [PKG/'MarblePkg/Include', SRC/'ArmSmmu4K', SRC/'Ath12kWifi/include',
             SRC/'QcomGeniSpi', IRIS/'include', IRIS/'shim', IRIS/'kernel', LINUX]
+PREPARED = ('MarbleAdsp', 'NativeResident')
+# Board boot units: source paths relative to DEVICE; PREPARED units compile the
+# staged copy in OUT. board_sources() still accepts extra legacy BOOT records.
+BOOT_UNITS = (
+    'package/BootProcessProbe.c',
+    'package/BootUiTraceProbe.c',
+    'package/GeniI2c.c',
+    'package/HidHomeProbe.cpp',
+    'package/KeyStoreEvents.cpp',
+    'package/LegacyDisplayProbe.cpp',
+    'package/MarbleAdsp.cpp',
+    'package/MarbleAppPublication.c',
+    'package/MarbleAppsSmmu.c',
+    'package/MarbleAudio.cpp',
+    'package/MarbleBacklight.cpp',
+    'package/MarbleBattery.cpp',
+    'package/MarbleBatteryProbe.cpp',
+    'package/MarbleBattmgr.c',
+    'package/MarbleBootWatchdog.cpp',
+    'package/MarbleButtons.cpp',
+    'package/MarbleCharging.cpp',
+    'package/MarbleCpu.cpp',
+    'package/MarbleCpuSleep.c',
+    'package/MarbleDisplay.cpp',
+    'package/MarbleHaptics.cpp',
+    'package/MarbleHapticsRuntime.cpp',
+    'package/MarbleHid18.cpp',
+    'package/MarbleMetal.c',
+    'package/MarbleNativePanel.cpp',
+    'package/MarblePanel.cpp',
+    'package/MarblePanic27.c',
+    'package/MarblePerfHud.cpp',
+    'package/MarblePmgr.cpp',
+    'package/MarbleQrtr.c',
+    'package/MarbleRtc.cpp',
+    'package/MarbleRuntime18.cpp',
+    'package/MarbleScanout.cpp',
+    'package/MarbleSetupPolicy.c',
+    'package/MarbleSsc.c',
+    'package/MarbleTouch.cpp',
+    'package/MarbleUsb.cpp',
+    'package/MarbleVideo.cpp',
+    'package/MarbleVideoCc.c',
+    'package/MarbleVideoFirmware.c',
+    'package/MarbleVideoToolbox.cpp',
+    'package/MarbleWifi.cpp',
+    'package/MarbleWifiFirmware.c',
+    'package/MarbleWifiNet.cpp',
+    'package/MarbleWifiRuntime.cpp',
+    'package/NativeHomeInput.cpp',
+    'package/NativeLegacyDisplayHelpers.cpp',
+    'package/NativeResident.cpp',
+    'package/QcomGlink.c',
+    'package/QcomMdt.c',
+    'package/QcomQmp.c',
+    'package/QcomQrtr.c',
+    'package/QcomRpmh.c',
+    'package/QcomSmem.c',
+    'package/QcomSmp2p.c',
+    'package/RootUiSnapshot.cpp',
+    'package/RootWatchdogPolicy.c',
+    'package/RuntimeUsb.cpp',
+    'package/audio/ShengAudioReach.c',
+    'package/audio/ShengGpr.c',
+    'package/runtime/MarbleUiPolicy27.c',
+    'shared/sources/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+    'shared/sources/GopFramebuffer/NativeLegacyDisplay.cpp',
+    'shared/sources/GopFramebuffer/NativeMobileDisplay.cpp',
+    'shared/sources/QcomGeniSpi/GeniSpi.c',
+    'shared/sources/QcomIris/deps/linux/drivers/media/platform/qcom/iris/iris_vpu_buffer.c',
+    'shared/sources/QcomIris/kernel/IrisMedia.cpp',
+    'shared/sources/QcomIris/kernel/VtHost.cpp',
+    'shared/sources/QcomIris/kernel/VtParavirt.cpp',
+    'shared/sources/QcomIris/src/IrisBuffers.c',
+    'shared/sources/QcomIris/src/IrisCore.c',
+    'shared/sources/QcomIris/src/IrisHfi.c',
+    'shared/sources/QcomIris/src/IrisIova.c',
+    'shared/sources/QcomIris/src/IrisMmu.c',
+    'shared/sources/QcomIris/src/IrisSession.c',
+    'shared/sources/QcomIris/src/IrisSystem.c',
+    'shared/sources/QcomIris/src/IrisVpu.c',
+    'shared/sources/SoftwareAES/NativeAES.cpp',
+)
 
 
 def check_units(units):
@@ -37,6 +120,16 @@ def check_units(units):
 
 
 def board_sources():
+    seen = set()
+    for relative in BOOT_UNITS:
+        source = Path(relative)
+        if source.stem in PREPARED:
+            source = OUT/source.name
+        else:
+            source = DEVICE/relative
+        record = BOOT/(source.stem + '.command.json')
+        yield k.unit_record(record if record.is_file() else None, source.stem), source
+        seen.add(source.stem)
     for record in sorted(BOOT.glob('*.command.json')):
         try:
             recipe = json.loads(record.read_text().strip().removesuffix(','))
@@ -55,32 +148,26 @@ def board_sources():
             source = SRC/group/old.name
         if old.stem == 'NativeLegacyDisplayHelpers':
             source = PKG/old.name
-            yield k.unit_record(record, source.stem), source
-            continue
-        if old.stem == 'MarbleCpuPowerProfile':
+        elif old.stem == 'MarbleCpuPowerProfile':
             source = PKG/'MarbleCpuSleep.c'
-        if old.stem.startswith(('MarbleBluetooth', 'qbt_', 'btqca')):
+        elif old.stem.startswith(('MarbleBluetooth', 'qbt_', 'btqca')):
             continue
-        if old.stem == 'MarbleUiPolicy27':
+        elif old.stem == 'MarbleUiPolicy27':
             source = PKG/'runtime/MarbleUiPolicy27.c'
         elif group.endswith(('-runtime', '-display', '-ioav')) or old.stem in ('MarbleSurfaceClock', 'MarbleSystemOS', 'MarbleUiPolicy'):
             continue
+        if source.stem in seen:
+            continue
         yield k.unit_record(record, source.stem), source
-    for name in ('MarblePerfHud.cpp', 'MarbleSsc.c', 'MarbleVideoCc.c', 'MarbleAppsSmmu.c', 'MarbleVideoFirmware.c',
-                 'MarbleVideo.cpp', 'MarbleVideoToolbox.cpp'):
-        yield None, PKG/name
-    yield None, LINUX/'iris_vpu_buffer.c'
-    for name in ('IrisBuffers', 'IrisCore', 'IrisHfi', 'IrisIova', 'IrisMmu', 'IrisSession', 'IrisSystem', 'IrisVpu'):
-        yield None, IRIS/'src'/(name + '.c')
-    for name in ('IrisMedia', 'VtHost', 'VtParavirt'):
-        yield None, IRIS/'kernel'/(name + '.cpp')
+        seen.add(source.stem)
 
 
-def compile_unit(pair, cellular, incremental=False, bluetooth=False):
-    record, source = pair
-    if not record:
-        record = BOOT/('MarbleMetal.command.json' if source.suffix == '.c' else 'MarbleDisplay.command.json')
-    record = k.unit_record(record, source.stem)
+def unit_late(source):
+    return source.stem in LATE or source.stem in (
+        'MarbleBacklight', 'NativeAdrenoAccelerator', 'NativeLegacyDisplay', 'NativeGOPPresenter')
+
+
+def unit_flags(source, cellular, bluetooth=False):
     flags = ['-I'+str(folder) for folder in INCLUDES] + ['-I'+str(OUT)]
     if source.stem in ('MarbleBacklight', 'MarbleQrtr', 'MarbleAdsp', 'MarbleSsc', 'NativeHomeInput', 'MarbleHid18'):
         flags += ['-DMARBLE_ALS_BRIDGE=1']
@@ -88,7 +175,7 @@ def compile_unit(pair, cellular, incremental=False, bluetooth=False):
         flags.append('-DMARBLE_BLUETOOTH=1')
     if source.stem.startswith(('MarbleBluetooth', 'qbt_', 'btqca')):
         flags += ['-I'+str(SRC/'QcaBluetooth'/folder) for folder in ('include', 'src', 'shim', 'out/linux')]
-    qcom, slots = cellular
+    qcom, _ = cellular
     flags += ['-I'+str(folder) for folder in (PKG, PKG/'audio', qcom/'baseband', qcom/'ipa', source.parent)]
     if source.stem == 'MarbleUiPolicy27' and SYSTEM['build'] == '24C101':
         flags.append('-DMARBLE_CACHE_24C101=1')
@@ -98,13 +185,22 @@ def compile_unit(pair, cellular, incremental=False, bluetooth=False):
         flags += ['-DMARBLE_VOICE_INPUTS=1', '-Oz']
     if source.stem == 'coachz_baseband':
         flags += ['-DCBS_CHIP_ID=0x001FE0E1u', '-Oz']
-    if source.stem == 'MarbleCodecDevice':
-        return k.compile_source(record, source, flags, late_init=True, audio_slots=slots, incremental=incremental)
     if source.stem == 'MarbleBootWatchdog':
         flags += ['-Dmarble_original_watchdog_start=marble_original_watchdog_initialize']
     if source.is_relative_to(IRIS) or source.stem.startswith('MarbleVideo'):
         flags += ['-Wno-error']
-    return k.compile_source(record, source, flags, source.stem in LATE, incremental=incremental)
+    return flags
+
+
+def compile_unit(pair, cellular, incremental=False, bluetooth=False):
+    record, source = pair
+    if not record:
+        record = BOOT/('MarbleMetal.command.json' if source.suffix == '.c' else 'MarbleDisplay.command.json')
+    record = k.unit_record(record, source.stem)
+    flags = unit_flags(source, cellular, bluetooth)
+    if source.stem == 'MarbleCodecDevice':
+        return k.compile_source(record, source, flags, late_init=True, audio_slots=cellular[1], incremental=incremental)
+    return k.compile_source(record, source, flags, unit_late(source), incremental=incremental)
 
 
 def archive_replace(target, objects):

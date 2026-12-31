@@ -99,7 +99,7 @@ def validate_native(args, source, output, cwd):
             or source.startswith('-') or any(a.startswith('@') or '\0' in a for a in args)):
         raise ValueError('Invalid local clang invocation')
     allowed = {
-        '-c', '-std=gnu++2b', '-fsized-deallocation', '-fapple-kext', '-g', '-nostdlibinc',
+        '-c', '-std=gnu++2b', '-std=gnu11', '-fsized-deallocation', '-fapple-kext', '-g', '-nostdlibinc',
         '-ferror-limit=10000', '-fno-builtin', '-fno-common', '-ftrivial-auto-var-init=zero',
         '-fsigned-bitfields', '-fmerge-all-constants', '-fc++-static-destructors=none', '-mno-implicit-sme',
         '-momit-leaf-frame-pointer', '-fno-strict-aliasing', '-mkernel', '-O2', '-Oz', '-mlinker-version=1166.2',

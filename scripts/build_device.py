@@ -60,7 +60,8 @@ def _seed_archives():
         if not dst.is_file() or src.stat().st_mtime_ns > dst.stat().st_mtime_ns:
             shutil.copy2(src, dst)
 
-def poster_provider_table():
+def poster_provider_table(out=None):
+    out = Path(out or work)
     cache = stock_launchd()
     register_posters(cache, None)
     directory = '/System/Library/ExtensionKit/Extensions/'
@@ -74,7 +75,7 @@ def poster_provider_table():
         if executable != bundle + '/' + info['CFBundleExecutable']:
             raise ValueError(f'Unexpected poster executable: {executable}')
         records.append('    {' + json.dumps(info['CFBundleIdentifier']) + ', ' + json.dumps(executable) + '},')
-    (work / 'MarblePosterProviders.inc').write_text('\n'.join(records) + '\n')
+    (out / 'MarblePosterProviders.inc').write_text('\n'.join(records) + '\n')
 
 
 def _read_json(path: Path):
@@ -99,15 +100,45 @@ def stock_bindings(abi, family):
     return objects
 
 
-def kernel_build(bluetooth=False):
-    work.mkdir(parents=True, exist_ok=True)
-    # Never reuse development controller objects in a subsequent default build.
-    _seed_archives()
-    board.generate(work)
+RUNTIME_UNITS = ('runtime/MarbleExecutableDirectory27.c', 'runtime/MarbleImage4Monitor27.c',
+                 'runtime/MarbleTrustQuery27.c', 'runtime/MarbleVfsPolicy27.c',
+                 'MarbleSurfaceClock.c', 'MarbleSystemOS.c')
+STORAGE_UNITS = ('MarbleRootDisk', 'MarbleUfs')
+
+
+def storage_units(root=None, storage=None):
+    root = Path(root or DEVICE)
+    storage = Path(storage or SDK / 'marble-storage')
+    units = [(storage / (name + '.command.json'), root / 'package' / (name + '.cpp'))
+             for name in STORAGE_UNITS]
+    units.append((storage / 'IOBlockStorageDevice.command.json',
+                  storage / 'generated/IOBlockStorageDevice.cpp'))
+    return units
+
+
+def kernel_gpu_sources(work_dir=None, root=None):
+    root = Path(root or DEVICE)
+    work_dir = Path(work_dir or work)
+    return board.gpu_sources(root / 'package', root / 'shared/sources', root / 'shared/sources',
+                             work_dir / 'NativeAdrenoAccelerator.cpp')
+
+
+def stage_kernel_inputs(out=None, voice_dir=None, bluetooth=False):
+    """Stage every generated kernel input into *out*.
+
+    Returns (units, cellular, audio, abi): the extra boot units, the (qcom, slots)
+    pair and the build_ioaudio/audio_abi modules. kernel_build and
+    generate_compile_records.py share this staging path.
+    """
+    out = Path(out or work)
+    out.mkdir(parents=True, exist_ok=True)
+    board.generate(out)
+    import abi_headers
+    abi_headers.generate(output=out)
     from marble_board_sources import prepare_board_sources
-    prepare_board_sources(work)
+    prepare_board_sources(out)
     vendor_bin = SDK / 'sensor-work/registry/vendor.bin'
-    vendor_inc = work / 'MarbleVendorData.inc'
+    vendor_inc = out / 'MarbleVendorData.inc'
     if not vendor_inc.is_file() or vendor_bin.stat().st_mtime_ns > vendor_inc.stat().st_mtime_ns:
         data = vendor_bin.read_bytes()
         lines = [f'static const uint8_t vendorBytes[{len(data)}] = {{']
@@ -115,17 +146,25 @@ def kernel_build(bluetooth=False):
             lines.append('    ' + ','.join(f'0x{b:02x}' for b in data[i:i+16]) + ',')
         lines.append('};')
         vendor_inc.write_text('\n'.join(lines) + '\n')
-    poster_provider_table()
-    units: list[tuple[Path | None, Path]] = list(board.board_sources())
+    poster_provider_table(out)
+    voice = Path(voice_dir or os.environ.get(
+        'MARBLE_VOICE_DIR', WORKSPACE / 'cache/marble-voice-local/packs'))
+    extra_units, cellular, audio_mod, abi_mod = board.prepare_cellular(out, voice)
+    units: list[tuple[Path | None, Path]] = []
     if bluetooth:
         units.extend(bt.kernel_units(board.BOOT))
     units.extend((board.BOOT / (Path(name).stem + '.command.json'), board.PKG / name)
-                 for name in ('runtime/MarbleExecutableDirectory27.c', 'runtime/MarbleImage4Monitor27.c',
-                              'runtime/MarbleTrustQuery27.c', 'runtime/MarbleVfsPolicy27.c',
-                              'MarbleSurfaceClock.c'))
-    voice_dir = os.environ.get('MARBLE_VOICE_DIR', WORKSPACE / 'cache/marble-voice-local/packs')
-    extra_units, cellular, audio_mod, abi_mod = board.prepare_cellular(work, voice_dir)
+                 for name in RUNTIME_UNITS)
     units.extend(extra_units)
+    return units, cellular, audio_mod, abi_mod
+
+
+def kernel_build(bluetooth=False):
+    work.mkdir(parents=True, exist_ok=True)
+    # Never reuse development controller objects in a subsequent default build.
+    _seed_archives()
+    extra_units, cellular, audio_mod, abi_mod = stage_kernel_inputs(work, bluetooth=bluetooth)
+    units: list[tuple[Path | None, Path]] = list(board.board_sources()) + extra_units
     board.check_units(units)
     with ThreadPoolExecutor(max_workers=8) as pool:
         objects = list(pool.map(lambda u: board.compile_unit(u, cellular, incremental=True, bluetooth=bluetooth), units))
@@ -136,15 +175,12 @@ def kernel_build(bluetooth=False):
         objects.append(obj)
     objects.extend(stock_bindings(abi_mod, 'marble-boot'))
     board.archive_replace(work / 'libMarbleBoot.a', objects)
-    storage_units = [(board.STORAGE / (s + '.command.json'), board.PKG / (s + '.cpp'))
-                     for s in ('MarbleRootDisk', 'MarbleUfs')]
-    storage_units.append((board.STORAGE / 'IOBlockStorageDevice.command.json',
-                          SDK / 'marble-storage/generated/IOBlockStorageDevice.cpp'))
-    board.check_units(storage_units)
+    storage_pairs = storage_units()
+    board.check_units(storage_pairs)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        storage_objs = list(pool.map(lambda u: board.compile_unit(u, cellular, incremental=True), storage_units))
+        storage_objs = list(pool.map(lambda u: board.compile_unit(u, cellular, incremental=True), storage_pairs))
     board.archive_replace(work / 'libMarbleStorage.a', storage_objs)
-    gpu_sources = board.gpu_sources(board.PKG, board.SRC, board.SRC, work / 'NativeAdrenoAccelerator.cpp')
+    gpu_sources = kernel_gpu_sources()
     gpu_units = [(k.gpu_record(source), source) for source in gpu_sources]
     board.check_units(gpu_units)
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -179,7 +215,7 @@ def kernel_build(bluetooth=False):
 def finish_kernel(fileset):
     import patch_swap_end as swap
     sys.path.insert(0, str(DEVICE / 'shared/sources/XnuPrelink'))
-    from kc_image import Image
+    from kc_image import Image  # pyright: ignore[reportMissingImports]
     collection = Image(fileset.read_bytes())
     kernel = Image(collection.data, collection.entries['com.apple.kernel'][1])
     stub = next(section for section in kernel.sections

@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "templates": {
+    "iokit": "build/xnu/ios-release-obj/RELEASE_ARM64_BCM2837/iokit/RELEASE/IOPlatformExpert.cpo.json",
+    "bsd": "build/xnu/ios-release-obj/RELEASE_ARM64_BCM2837/bsd/RELEASE/kern_proc.o.json",
+    "bsd_exit": "build/xnu/ios-release-obj/RELEASE_ARM64_BCM2837/bsd/RELEASE/kern_exit.o.json",
+    "osfmk": "build/xnu/ios-release-obj/RELEASE_ARM64_BCM2837/osfmk/RELEASE/thread.o.json",
+    "c": "build/xnu/ios-release-obj/RELEASE_ARM64_BCM2837/iokit/RELEASE/IOStringFuncs.o.json"
+  },
+  "units": {
+    "BootProcessProbe": {"template": "osfmk"},
+    "BootUiTraceProbe": {"template": "osfmk"},
+    "MarbleAppPublication": {"template": "bsd"},
+    "MarbleCpuSleep": {"template": "osfmk"},
+    "MarbleMetal": {"template": "bsd"},
+    "MarbleSetupPolicy": {"template": "bsd"},
+    "MarbleSystemOS": {"template": "bsd_exit"},
+    "MarbleTrustQuery27": {"template": "bsd_exit"},
+    "MarbleVfsPolicy27": {"template": "bsd_exit"},
+    "RootWatchdogPolicy": {"template": "bsd"}
+  }
+}
