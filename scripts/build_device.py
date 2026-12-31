@@ -40,7 +40,15 @@ system = OS_VOLUME
 
 
 def _seed_archives():
+    boot = INPUTS / 'kernel/libMarbleBoot.a'
+    target = work / 'libMarbleBoot.a'
+    if boot.is_file():
+        shutil.copy2(boot, target)
+    else:
+        target.unlink(missing_ok=True)
     for src in (INPUTS/'kernel').glob('lib*.a'):
+        if src.name == 'libMarbleBoot.a':
+            continue
         dst = work / src.name
         if not dst.is_file() or src.stat().st_mtime_ns > dst.stat().st_mtime_ns:
             shutil.copy2(src, dst)
@@ -87,7 +95,6 @@ def stock_bindings(abi, family):
 def kernel_build(bluetooth=False):
     work.mkdir(parents=True, exist_ok=True)
     # Never reuse development controller objects in a subsequent default build.
-    shutil.copy2(INPUTS/'kernel/libMarbleBoot.a', work/'libMarbleBoot.a')
     _seed_archives()
     board.generate(work)
     from marble_board_sources import prepare_board_sources

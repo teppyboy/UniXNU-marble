@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,35 @@ class BuildParsing(unittest.TestCase):
                 build.stock_bindings(SimpleNamespace(RECORDS=path.parent), 'test')
             self.assertIn(str(path), str(error.exception))
             self.assertEqual((error.exception.lineno, error.exception.colno), (2, 1))
+
+    def test_boot_archive_without_seed(self):
+        with tempfile.TemporaryDirectory() as root:
+            inputs, work = Path(root) / 'inputs', Path(root) / 'work'
+            (inputs / 'kernel').mkdir(parents=True)
+            work.mkdir()
+            stale = work / 'libMarbleBoot.a'
+            stale.write_bytes(b'stale')
+            with patch.object(build, 'INPUTS', inputs), patch.object(build, 'work', work):
+                build._seed_archives()
+                self.assertFalse(stale.exists())
+                obj = work / 'unit.o'
+                subprocess.run(['cc', '-x', 'c', '-c', '-', '-o', obj], input=b'int unit;', check=True)
+                build.board.archive_replace(work / 'libMarbleBoot.a', [obj])
+                members = subprocess.check_output(['ar', 't', work / 'libMarbleBoot.a'], text=True).splitlines()
+                self.assertIn('unit.o', members)
+
+    def test_boot_seed_resets_archive(self):
+        with tempfile.TemporaryDirectory() as root:
+            inputs, work = Path(root) / 'inputs', Path(root) / 'work'
+            (inputs / 'kernel').mkdir(parents=True)
+            work.mkdir()
+            seed = inputs / 'kernel/libMarbleBoot.a'
+            seed.write_bytes(b'seed')
+            target = work / 'libMarbleBoot.a'
+            target.write_bytes(b'stale')
+            with patch.object(build, 'INPUTS', inputs), patch.object(build, 'work', work):
+                build._seed_archives()
+            self.assertEqual(target.read_bytes(), b'seed')
 
     def test_invalid_resigned_hash(self):
         old = 'CDHash=' + 'a' * 40 + '\nIdentifier=test\nPage size=4096'

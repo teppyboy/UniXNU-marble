@@ -51,7 +51,7 @@ git fetch --no-tags upstream
 | inputs 下的路径 | 内容 |
 | --- | --- |
 | `sdk/` | XNU 源码与发布构建树、导出表、内核集合、板级编译记录、传感器注册表 |
-| `kernel/` | XNU 的 `core.a` 与板级初始静态库 |
+| `kernel/` | XNU 的 `core.a` 与可选的板级初始静态库（缺失时由编译记录生成 `libMarbleBoot.a`） |
 | `system/ipsw/` | 系统磁盘、设备树与系统信任缓存 |
 | `system/os`、`system/cryptex` | 指向挂载卷根目录的链接 |
 | `system/libraries.json`、`system/dyld-pins.json` | 系统 Metal 库索引与动态链接缓存数据 |

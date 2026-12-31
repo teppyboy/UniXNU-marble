@@ -79,7 +79,7 @@ def system_volume_errors(os_volume, cache):
 def check_build_inputs():
     from target import DYLD_CACHE, INPUTS, OS_VOLUME, storage
     files = ('sdk/marble-boot/obj/MarbleCpu.command.json', 'sdk/sensor-work/registry/vendor.bin',
-             'kernel/libMarbleBoot.a', 'firmware/uefi/UniXNU.efi', 'firmware/uefi/DarwinBoot.efi',
+             'firmware/uefi/UniXNU.efi', 'firmware/uefi/DarwinBoot.efi',
              'firmware/uefi/MarbleBootstrap.efi',
              'runtime/runtime.gpuaddon', 'runtime/owner.trustcache', 'runtime/report.json',
              'firmware/adsp2.mbn', 'firmware/slpi2.mbn', 'board.json', 'identity.adt')

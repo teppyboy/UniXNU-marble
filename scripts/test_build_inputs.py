@@ -45,6 +45,7 @@ class BuildInputsTests(unittest.TestCase):
                              'system/ipsw/141-82131-106.dmg', 'system/ipsw/141-81313-113.dmg',
                              'system/cryptex', 'runtime/runtime.gpuaddon', 'firmware/slpi2.mbn'):
                     self.assertIn(name, result.stderr)
+                self.assertNotIn('kernel/libMarbleBoot.a', result.stderr)
                 self.assertIn('system/os/System/Library/CoreServices/SystemVersion.plist', result.stderr)
                 self.assertNotIn('build-boot-runtime.py', result.stderr)
                 for loader in ('UniXNU.efi', 'DarwinBoot.efi', 'MarbleBootstrap.efi'):
