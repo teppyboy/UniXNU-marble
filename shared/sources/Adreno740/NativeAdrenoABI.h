@@ -34,6 +34,8 @@ enum {
     NativeAdrenoMethodSubmitManifest = 19,
     NativeAdrenoMethodGetSurfaceGen = 20,
     NativeAdrenoMethodSubmitManifestFlex = 21,
+    NativeAdrenoMethodMapCompanion = 22,
+    NativeAdrenoMethodUnmapCompanion = 23,
     NativeAdrenoAbiMaxManifestAccesses = 40,
     NativeAdrenoAbiMaxManifestLegacyAccesses = 60,
     NativeAdrenoAbiMaxManifestFlexBuffers = 32,
@@ -60,6 +62,7 @@ enum {
     NativeAdrenoParamsImportRwCoherent = 128,  /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
     NativeAdrenoParamsImportUncachedProbe = 256, /* BoMap reserved=NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are verified ownerUncached (WC/NC) */
     NativeAdrenoParamsImportAutoUncached = 512,  /* BoMap reserved=NativeAdrenoMapFlagAutoUncached auto-maps ownerUncached imports RW non-coherent and sets bit0 in reply->iova */
+    NativeAdrenoParamsMapCompanion = 1u << 16,
     NativeAdrenoParamsDpuUbwcModeShift = 10,     /* 2-bit DPU UBWC 4.0 direct-scanout mode (0=off, 1=apps, 2=all) */
     NativeAdrenoParamsDpuUbwcModeMask = 3
 };
@@ -228,6 +231,20 @@ struct NativeAdrenoAbiSubmitManifestFlexHdr {
 struct NativeAdrenoAbiSurfaceGenQuery {
     uint64_t handle;          /* client BO handle from BoImport */
 };
+/* The UBWC companion its producer paired with a surface (SetMetadata "UBWC"), for a consumer in another process: mapped read-only into the
+ * caller, which imports it like any surface. The same companion has one mapping per connection; every map call is undone by an unmap. */
+struct NativeAdrenoAbiMapCompanion {
+    uint64_t surface;         /* page aligned address of the surface in the caller */
+};
+struct NativeAdrenoAbiMapCompanionReply {
+    uint64_t address;
+    uint64_t bytes;
+    uint32_t pixel_offset, pixel_pitch, flag_pitch, reserved;
+};
+struct NativeAdrenoAbiUnmapCompanion {
+    uint64_t address;
+};
+static_assert(sizeof(NativeAdrenoAbiMapCompanionReply) == 32, "ABI companion map reply layout");
 struct NativeAdrenoAbiSurfaceGenReply {
     uint64_t gen;             /* ((uint64_t)overflow_gen << 32) | entry_gen; 0 if untracked/unmapped */
 };

@@ -244,6 +244,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
         (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|
         NativeAdrenoParamsImportUncachedProbe|
         NativeAdrenoParamsImportAutoUncached|
+        (ubwcBits?NativeAdrenoParamsMapCompanion:0u)|
         ubwcBits;
     params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
