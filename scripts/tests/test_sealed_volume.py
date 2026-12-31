@@ -130,9 +130,8 @@ class SealedVolume(unittest.TestCase):
         self.assertEqual(sealed_volume_properties(self.write_metadata(snapshot_name='\u00e9' * 127), UUID)[1][1],
                          '\u00e9'.encode() * 127 + b'\0')
         for name in ('a' * 256, '\u00e9' * 128, 'a\0b'):
-            with self.subTest(bytes=len(name.encode())):
-                with self.assertRaisesRegex(Error, 'snapshot_name'):
-                    sealed_volume_properties(self.write_metadata(snapshot_name=name), UUID)
+            with self.subTest(bytes=len(name.encode())), self.assertRaisesRegex(Error, 'snapshot_name'):
+                sealed_volume_properties(self.write_metadata(snapshot_name=name), UUID)
 
     def test_volume_uuid_case_insensitive(self):
         props = sealed_volume_properties(self.write_metadata(volume_uuid=UUID.lower()), UUID)
