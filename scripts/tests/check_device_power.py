@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from build_device import base, DEVICE, runtime, work
+from build_device import configure_jobs, base, DEVICE, runtime, work
 from target import BUILD, KERNEL, OUTPUT as output, SYSTEM, storage
 from marble_native_metal import NM_REPO
 from prepare_phone_resources import unpack_addon
@@ -42,11 +42,16 @@ assert struct.unpack('<I', product['artwork-device-subtype']) == (KERNEL['ui_ide
 new = json.loads((output / 'image.json').read_text())
 assert storage()['data_volume_uuid'].upper() == new['data_uuid'].upper()
 before, after = [unpack_addon(d / 'runtime.gpuaddon') for d in (base, runtime)]
-cache, updated = [plistlib.loads(d['xpc/launchd.plist'][1]) for d in (before, after)]
+# The cellular addon supplies board services. System extensions come from the mounted OS.
+cache = configure_jobs(before['xpc/launchd.plist'][1])
+updated = plistlib.loads(after['xpc/launchd.plist'][1])
 jobs = cache['LaunchDaemons']
-for label in ('mediaanalysisd', 'mediaanalysisd.service', 'photoanalysisd',
-              'bluetoothd', 'bluetoothuserd', 'bluetoothaudiod', 'sensorkitd'):
-    del jobs[f'/System/Library/LaunchDaemons/com.apple.{label}.plist']
+bt = json.loads((runtime / 'bluetooth-userland/report.json').read_text())
+jobs['/System/Library/LaunchDaemons/com.apple.BlueTool.plist'].update(
+    bt['launchd_job_overrides']['com.apple.BlueTool'])
+ssh = plistlib.loads(after['daemons/org.unixnu.marble.ssh.plist'][1])
+assert ssh['Label'] == 'org.unixnu.marble.ssh' and '-s' in ssh['ProgramArguments']
+jobs['/System/Library/LaunchDaemons/org.unixnu.marble.ssh.plist'] = ssh
 providers = set(updated['AppExtensions']) - set(cache['AppExtensions'])
 assert len(providers) == 10
 for path in providers:
@@ -63,6 +68,9 @@ for path in providers:
 assert cache == updated
 labels = {j['Label'] for j in jobs.values()}
 assert {'com.apple.powerexperienced', 'com.apple.assetsd', 'com.apple.cloudphotod', 'org.unixnu.marble.cellular'} <= labels
+assert not {'com.apple.mediaanalysisd', 'com.apple.mediaanalysisd.service',
+            'com.apple.photoanalysisd', 'com.apple.sensorkitd'} & labels
+assert {'com.apple.bluetoothd', 'com.apple.bluetoothuserd', 'com.apple.bluetoothaudiod'} <= labels
 assert not any('MarbleMediaCPU' in name for name in after)
 tc = (BUILD / 'package/stage/EFI/UniXNU/Payloads/kernel.macho.trustcache').read_bytes()
 bundle = 'addons/NativeAdrenoMetal.bundle/'
@@ -76,13 +84,24 @@ assert seed_info['libraries']['System/Library/Frameworks/Metal.framework/MTLBVHB
 assert json.loads(after[bundle+'gpu-build.json'][1])['native_metal_commit'] == json.loads((runtime / 'report.json').read_text())['native_metal_commit']
 magic, count, reserved = struct.unpack_from('<8sII', seed)
 assert magic == b'NMAIRPK1' and count and not reserved
+host = (BUILD/'metal-host/nm_air_precompile').read_bytes()
+assert hashlib.sha256(host).hexdigest() == seed_info['compiler']
+revisions = set()
 end, previous = 16 + count * 48, b''
 for i in range(count):
     key, offset, size = struct.unpack_from('<32sQQ', seed, 16 + i * 48)
     assert previous < key and offset == end and 128 <= size <= len(seed) - offset
     assert seed[offset:offset+4] == b'NMAC' and seed[offset+64:offset+96] == key
+    entry = seed[offset:offset+size]
+    fmt, abi, chip, payload, rev_size = struct.unpack_from('<5I', entry, 4)
+    assert (fmt, abi, chip, payload) == (13, 6, 0x07030002, size-128)
+    assert 0 < rev_size <= payload
+    assert hashlib.sha256(entry[:96] + entry[128:]).digest() == entry[96:128]
+    revisions.add(entry[128:128+rev_size].split(b'-tpcap', 1)[0])
     previous, end = key, offset + size
-assert end == len(seed)
+assert end == len(seed) and len(revisions) == 1
+revision = revisions.pop()
+assert b'-b' in revision and revision in host and revision in after[bundle+'NativeAdrenoMetal'][1]
 print(f'PASS: kernel, UBWC mode, NativeMetal and {count} indexed shaders')
 with tempfile.TemporaryDirectory() as tmp:
     pm = NM_REPO/'cpp/pm4-a740'
