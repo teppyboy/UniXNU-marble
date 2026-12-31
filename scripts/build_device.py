@@ -105,8 +105,10 @@ def kernel_build(bluetooth=False):
     units: list[tuple[Path | None, Path]] = list(board.board_sources())
     if bluetooth:
         units.extend(bt.kernel_units(board.BOOT))
-    units.append((board.BOOT / 'MarbleExecutableDirectory27.command.json',
-                  board.PKG / 'runtime/MarbleExecutableDirectory27.c'))
+    units.extend((board.BOOT / (Path(name).stem + '.command.json'), board.PKG / name)
+                 for name in ('runtime/MarbleExecutableDirectory27.c', 'runtime/MarbleImage4Monitor27.c',
+                              'runtime/MarbleTrustQuery27.c', 'runtime/MarbleVfsPolicy27.c',
+                              'MarbleSurfaceClock.c'))
     voice_dir = os.environ.get('MARBLE_VOICE_DIR', WORKSPACE / 'cache/marble-voice-local/packs')
     extra_units, cellular, audio_mod, abi_mod = board.prepare_cellular(work, voice_dir)
     units.extend(extra_units)

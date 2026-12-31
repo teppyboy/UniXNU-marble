@@ -30,6 +30,7 @@ extern int native_marble_metal_prepare(proc_t, user_addr_t);
 extern volatile int native_bindfs_boot_mount;
 /* CoreEntitlements retains its 16 KiB allocation and stack-window ABI. */
 __attribute__((used)) const unsigned int native_ios18_ce_page_shift = 14;
+__attribute__((used)) const unsigned int native_ios27_ce_page_shift = 14;
 int native_marble_prepare_systemos(proc_t, user_addr_t, user_addr_t *);
 int native_marble_bindfs_allowed(void);
 void native_marble_storage_register_data(mount_t);
