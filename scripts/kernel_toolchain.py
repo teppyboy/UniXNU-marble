@@ -345,19 +345,41 @@ def compile_source(record, override=None, extra=(), late_init=False, audio_slots
     return final_obj
 
 
+def archive_members(archive):
+    listing = subprocess.check_output(['xcrun', 'ar', 't', str(archive)], text=True)
+    return [line.strip() for line in listing.splitlines()
+            if line.strip() and not line.strip().startswith('__.SYMDEF')]
+
+
 def link(families=('marble-gpu', 'marble-boot'), core=None):
     def saved(ext):
         return LINK/(NAME + '.' + ext)
     flags, archives = link_inputs((BASE/'.LDFLAGS').read_text().strip('\0\n'), saved('linkarchives').read_text())
+    core = Path(core or saved('a'))
+    # XNU writes the justlto.o member and the LTO link flags only together
+    # when the release tree was built with BUILD_LTO=1.
+    pre_lto = 'justlto.o' in archive_members(core)
+    lto_flags = [any(key in s for s in flags) for key in ('object_path_lto', '-dead_strip')]
+    if pre_lto and not all(lto_flags):
+        raise ValueError('PRE_LTO core archive requires the LTO dead_strip link flags')
+    if not pre_lto and any(lto_flags):
+        raise ValueError('LTO link flags require a PRE_LTO core archive')
     flags = ['-Wl,-object_path_lto,' + str(OUT/'lto.o') if 'object_path_lto' in s else s for s in flags]
     exports = str(ROOT / 'board-release.exports')
     flags = [f'-Wl,-exported_symbols_list,{exports}' if s.startswith('-Wl,-exported_symbols_list,') else s for s in flags]
+    if not any(s.startswith('-Wl,-exported_symbols_list,') for s in flags):
+        flags.append(f'-Wl,-exported_symbols_list,{exports}')
+    mapped = set()
     for i, token in enumerate(archives):
         prefix, sep, path = token.rpartition(',')
         for family in families:
             for base in (BUILD, BUILD.resolve()):
                 if Path(path).is_relative_to(base/family):
                     archives[i] = prefix+sep+str(OUT/Path(path).relative_to(base/family))
+                    mapped.add(family)
+    missing = [family for family in families if family not in mapped]
+    if missing:
+        raise ValueError('Link archives omit board families: ' + ', '.join(missing))
     # Give ld the arm64e.kernel subtype before it opens the archives.
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', '-arch', 'arm64e', '-mkernel', '-xc',
                     '-c', '/dev/null', '-o', OUT/'abi.o'], check=True)
@@ -367,6 +389,6 @@ def link(families=('marble-gpu', 'marble-boot'), core=None):
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang', *flags, OUT/'abi.o',
                     '-Wl,-sectcreate,__TEXT_EXEC,__swap_end,' + str(swap_space),
                     '-Wl,-sectalign,__TEXT_EXEC,__swap_end,10',
-                    '-Wl,-force_load,' + str(core or saved('a')),
+                    '-Wl,-force_load,' + str(core),
                     *archives, '-o', OUT/'kernel.unstripped'], cwd=TREE, check=True)
     subprocess.run(['xcrun', 'strip', '-S', OUT/'kernel.unstripped', '-o', OUT/'kernel.native.macho'], check=True)

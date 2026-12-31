@@ -160,6 +160,61 @@ class Records(unittest.TestCase):
         with self.assertRaises(ValueError):
             k.link_inputs('clang /a/outputs/sdk/tree/build/x', '/b/outputs/sdk/tree/build/y')
 
+    def test_link_requires_lto_consistency(self):
+        sdk = self.root / 'sdk'
+        build = sdk / 'tree/build'
+        out = self.root / 'work/kernel'
+        out.mkdir(parents=True)
+        link_dir = build / 'xnu/ios-release-obj/RELEASE_ARM64_BCM2837/mach.release.bcm2837.link'
+        link_dir.mkdir(parents=True)
+        anchor = '/old/outputs/sdk/tree/build'
+        export = '-Wl,-exported_symbols_list,' + anchor + '/all-kpi.exp'
+        lto_flags = ('-Wl,-object_path_lto,' + anchor + '/xnu/lto.o '
+                     '-Wl,-dead_strip,-no_dead_strip_inits_and_terms ' + export)
+        archives = ('-Wl,-force_load,' + anchor + '/marble-gpu/libMarbleGpu.a '
+                    + anchor + '/marble-boot/libMarbleBoot.a')
+        flags_file = link_dir.parent / '.LDFLAGS'
+        archives_file = link_dir / 'mach.release.bcm2837.linkarchives'
+        flags_file.write_text('clang ' + lto_flags)
+        archives_file.write_text(archives)
+        for name, value in (('ROOT', sdk), ('BUILD', build), ('OUT', out), ('TREE', sdk / 'tree'),
+                            ('BASE', link_dir.parent), ('LINK', link_dir)):
+            self.enterContext(patch.object(k, name, value))
+        core = link_dir / 'mach.release.bcm2837.a'
+        ok = k.subprocess.CompletedProcess([], 0)
+        with patch.object(k, 'archive_members', return_value=['justlto.o', 'a.o']), \
+                patch.object(k.subprocess, 'run', return_value=ok) as run:
+            k.link(('marble-gpu', 'marble-boot'), core)
+        final = ' '.join(map(str, next(call.args[0] for call in run.call_args_list
+                     if any('swap_end' in str(arg) for arg in call.args[0]))))
+        self.assertIn('-Wl,-object_path_lto,' + str(out / 'lto.o'), final)
+        self.assertIn('-Wl,-exported_symbols_list,' + str(sdk / 'board-release.exports'), final)
+        self.assertIn('-Wl,-force_load,' + str(out / 'libMarbleGpu.a'), final)
+        self.assertIn(str(out / 'libMarbleBoot.a'), final)
+        self.assertIn('-Wl,-force_load,' + str(core), final)
+
+        flags_file.write_text('clang ' + export)
+        with patch.object(k, 'archive_members', return_value=['justlto.o', 'a.o']), \
+                self.assertRaisesRegex(ValueError, 'PRE_LTO'):
+            k.link(('marble-gpu', 'marble-boot'), core)
+        flags_file.write_text('clang ' + lto_flags)
+        with patch.object(k, 'archive_members', return_value=['a.o']), \
+                self.assertRaisesRegex(ValueError, 'PRE_LTO'):
+            k.link(('marble-gpu', 'marble-boot'), core)
+        archives_file.write_text('-Wl,-force_load,' + anchor + '/marble-gpu/libMarbleGpu.a')
+        with patch.object(k, 'archive_members', return_value=['justlto.o', 'a.o']), \
+                self.assertRaisesRegex(ValueError, 'marble-boot'):
+            k.link(('marble-gpu', 'marble-boot'), core)
+
+        flags_file.write_text('clang ' + lto_flags.replace(export, ''))
+        archives_file.write_text(archives)
+        with patch.object(k, 'archive_members', return_value=['justlto.o', 'a.o']), \
+                patch.object(k.subprocess, 'run', return_value=ok) as run:
+            k.link(('marble-gpu', 'marble-boot'), core)
+        final = ' '.join(map(str, next(call.args[0] for call in run.call_args_list
+                     if any('swap_end' in str(arg) for arg in call.args[0]))))
+        self.assertIn('-Wl,-exported_symbols_list,' + str(sdk / 'board-release.exports'), final)
+
     def test_invalid(self):
         for change in ({'arguments': [str(self.root/'clang'), *self.args[1:]]}, {'directory': '.'},
                        {'output': 'wrong'}, {'arguments': self.args[:-6]}, {'file': 'wrong'}):
