@@ -1,4 +1,5 @@
 """Build the board speaker, cellular audio and actuator HAL."""
+import os
 import plistlib
 import re
 import subprocess
@@ -8,8 +9,10 @@ from pathlib import Path
 from target import DEPLOYMENT_TARGET, DEVICE, IOS_TARGET, PAGE_SIZE
 
 
-def compile_driver(hal, ios, mac):
+def compile_driver(hal, ios, mac, diagnostics=None):
     """Compile the actuator HAL bundle and its Info.plist; unsigned."""
+    if diagnostics is None:
+        diagnostics = os.environ.get('MARBLE_HAPTIC_SERVER_DIAGNOSTICS') == '1'
     bundle = hal / 'MarbleHaptics.driver'
     bundle.mkdir(exist_ok=True)
     binary = bundle / 'MarbleHaptics'
@@ -20,6 +23,7 @@ def compile_driver(hal, ios, mac):
             (headers / name).symlink_to(mac / 'System/Library/Frameworks/CoreAudio.framework/Headers' / name)
         subprocess.run(['xcrun', 'clang', '-target', IOS_TARGET, '-isysroot', ios,
             '-DMARBLE_CELLULAR=1', '-DMARBLE_VIRTUAL_ACTUATOR=1',
+            *(['-DMARBLE_HAPTIC_SERVER_DIAGNOSTICS'] if diagnostics else []),
             '-I', temporary, '-I', str(DEVICE / 'package'), '-O2', '-g0', '-Wall', '-Wextra', '-Werror',
             '-bundle', '-fvisibility=hidden',
             '-framework', 'CoreFoundation',
@@ -36,8 +40,8 @@ def compile_driver(hal, ios, mac):
     return binary
 
 
-def build_driver(hal, ios, mac):
-    bundle = compile_driver(hal, ios, mac).parent
+def build_driver(hal, ios, mac, diagnostics=None):
+    bundle = compile_driver(hal, ios, mac, diagnostics).parent
     subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE), '--identifier',
         'org.unixnu.marble.haptics', bundle], check=True)
     subprocess.run(['codesign', '--verify', '--strict', bundle], check=True)

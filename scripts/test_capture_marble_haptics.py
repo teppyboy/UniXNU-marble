@@ -4,12 +4,15 @@ import capture_marble_haptics as haptics
 
 
 class HapticsDecodeTests(unittest.TestCase):
-    def test_runtime_names_only_the_known_prefix(self):
+    def test_runtime_names_all_32_words(self):
         runtime = haptics.decode_runtime(list(range(32)))
-        self.assertEqual(len(runtime), 20)
+        self.assertEqual(len(runtime), 32)
         self.assertEqual(runtime['amplitude'], 19)
+        self.assertEqual(runtime['open_flag'], 14)
+        self.assertEqual(runtime['write_lateness_ms'], 26)
+        self.assertEqual(runtime['reserved31'], 31)
         with self.assertRaises(ValueError):
-            haptics.decode_runtime(list(range(19)))
+            haptics.decode_runtime(list(range(31)))
 
     def test_probe_pin_groups(self):
         probe = haptics.decode_audio_probe(list(range(64)))

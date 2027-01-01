@@ -17,7 +17,10 @@ from root_ui import memory_for
 DEVICE = Path(__file__).resolve().parents[1]
 RUNTIME_FIELDS = ('ready', 'opens', 'writes', 'frames', 'loud_frames', 'queued_segments', 'consumed_segments',
     'hardware_starts', 'hardware_stops', 'rejected_packets', 'last_error', 'peak_pcm', 'queue_high_water',
-    'active', 'clients', 'stop_requests', 'late_segments', 'generation', 'start_requests', 'amplitude')
+    'active', 'open_flag', 'stop_requests', 'late_segments', 'generation', 'start_requests', 'amplitude',
+    'delayed_power_downs', 'input_peak', 'output_peak', 'pulse_duration_us', 'sustained_amplitude',
+    'write_peak', 'write_lateness_ms', 'late_silence_discards', 'reserved28', 'reserved29',
+    'reserved30', 'reserved31')
 
 def decode_audio_route_snapshots(words, count):
     """Decode committed ring rows; discard rows overwritten during USB reads."""
