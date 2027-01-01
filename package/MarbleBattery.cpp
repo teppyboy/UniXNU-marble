@@ -252,7 +252,7 @@ OSDefineMetaClassAndStructors(AppleHDQGasGaugeControlUserClient, IOUserClient)
 // on the battery work loop, including during a cable or authentication change.
 // Clear the AP-visible battery state after a GLINK reset: connection, charge
 // and capacity must not stay latched from the last sample.
-extern "C" void marble_battery_clear_lost(int32_t stats[16])
+extern "C" void marble_battery_clear_lost(volatile int32_t stats[16])
 {
     stats[1] = 0;   // percent
     stats[2] = 0;   // mV

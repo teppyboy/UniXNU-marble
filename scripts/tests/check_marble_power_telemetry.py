@@ -52,7 +52,7 @@ for call in ('self->setExternalConnected(false);', 'self->setIsCharging(false);'
 assert 'native_marble_battery_wake' in battery
 assert 'native_marble_battery_wake' in sleep
 
-start = battery.index('extern "C" void marble_battery_clear_lost(int32_t stats[16])')
+start = battery.index('extern "C" void marble_battery_clear_lost(volatile int32_t stats[16])')
 end = battery.index('\n}', start) + 2
 clear_fn = battery[start:end]
 source = r'''#include <assert.h>
