@@ -56,7 +56,6 @@ def main():
         mount = Path(next(entry['mount-point'] for entry in attached['system-entities'] if entry.get('mount-point')))
         try:
             for current, dirs, files in os.walk(source, followlinks=False):
-                dirs[:] = [name for name in dirs if name != 'staged_system_apps']
                 dest = mount / Path(current).relative_to(source)
                 dest.mkdir(exist_ok=True)
                 dest.chmod(stat.S_IMODE(Path(current).stat().st_mode))

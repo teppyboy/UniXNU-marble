@@ -253,8 +253,8 @@ class DataContainerTests(unittest.TestCase):
                 self.assertEqual(volume.read(volume.lookup('db/empty')), b'')
                 self.assertEqual(volume.xattr(volume.lookup('db/timezone/localtime'), 'com.apple.fs.symlink'),
                                  b'/usr/share/zoneinfo/UTC\0')
-                # the apps stay on the OS volume; new directories follow their parent's owner
-                self.assertEqual(volume.children[volume.lookup('staged_system_apps')], {})
+                # the staged apps come from the OS template; new directories follow their parent's owner
+                self.assertEqual(sorted(volume.children[volume.lookup('staged_system_apps')]), ['Large.app'])
                 self.assertEqual(owner('mobile/tmp'), (0o40755, 501, 501))
                 self.assertEqual(owner('containers/Bundle'), (0o40755, 0, 0))
                 self.assertEqual(owner('tmp'), (0o41777, 0, 0))

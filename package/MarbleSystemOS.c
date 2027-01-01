@@ -363,7 +363,7 @@ void native_marble_storage_getattr(mount_t mp, struct vfs_attr *result, vfs_cont
 
 static int prepareData(proc_t process, user_addr_t scratch, vnode_t *staged_root)
 {
-    *staged_root = captureStagedAppsRoot();
+    *staged_root = NULLVP;
     dev_t selected = NODEV;
     char path[64] = {0};
     if (!native_marble_data_volume(&selected, path, sizeof(path))) return ENOENT;
@@ -397,7 +397,12 @@ static int prepareData(proc_t process, user_addr_t scratch, vnode_t *staged_root
         !strcmp(vfs_statfs(mounted)->f_fstypename, "apfs");
     if (accepted) native_marble_storage_register_data(mounted);
     vnode_put(data_root);
-    return accepted ? 0 : EAUTH;
+    if (!accepted) return EAUTH;
+    /* Capture the union source after the Data mount: /private/var is Data from here on, and
+     * the sealed OS volume cannot serve the staged apps' decmpfs xattr dstreams
+     * (apfs_get_verification_info returns EINVAL). */
+    *staged_root = captureStagedAppsRoot();
+    return 0;
 }
 
 int native_marble_prepare_systemos(proc_t process, user_addr_t scratch, user_addr_t *environment)

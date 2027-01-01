@@ -15,8 +15,9 @@ from unixnu import apfs_verify as apfs
 OID = (1 << 60) - 1
 INODE, XATTR, EXTENT, DIR_REC = 3, 4, 8, 9
 STREAM = 1                                      # XATTR_DATA_STREAM
-# The OS volume publishes these itself (package/MarbleSystemOS.c); Data only needs the directory.
-EMPTY = {'staged_system_apps'}
+# The staged system apps live on Data like the rest of /private/var: on the sealed OS
+# volume their decmpfs xattr dstreams fail apfs_get_verification_info (EINVAL).
+EMPTY = set()
 DISPLAY = {'CAEnableDeepFramebuffer': False, 'CAEnableFramebufferCompression': False,
            'CAEnableIOSurfaceCompression': False}
 
