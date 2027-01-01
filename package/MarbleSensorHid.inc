@@ -315,13 +315,14 @@ static void marbleSensorWorker(void *arg,wait_result_t) {
             unsigned detail[8]={};marble_slpi_rpc_detail(detail);
             for (unsigned i=0;i<8;i++) h->put(16+i,detail[i]);
         }
-        uint32_t s[115]={};
+        uint32_t s[MarbleSensorHid::kDiagnosticWords]={};
         const bool valid=native_slpi_stats[0]==13 && marble_ssc_diagnostics(s);
         if (valid || native_slpi_stats[0]!=13) motionUpdate(valid?s:nullptr);
         if (valid) {
             for (unsigned i=0;i<5;++i) {
                 const unsigned bit=1u<<i;
-                if (!(attempted&bit) && (s[28]&s[108]&bit) && s[80+7*i+3]) {
+                const unsigned sampleWord=i<4?80+7*i+3:115+3;
+                if (!(attempted&bit) && (s[28]&s[108]&bit) && s[sampleWord]) {
                     attempted|=bit;
                     auto *d=new MarbleSensorInput;
                     if (!d) continue;

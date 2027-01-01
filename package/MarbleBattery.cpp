@@ -293,7 +293,7 @@ extern "C" void marble_battery_display_power(bool on) {
 extern "C" uint32_t marble_slpi_stats[128];
 extern "C" char marble_slpi_channels[96];
 extern "C" volatile int32_t native_adsp_stats[16], native_qrtr_stats[16];
-extern "C" volatile int32_t native_slpi_stats[16], native_ssc_stats[16], native_ssc_samples[28];
+extern "C" volatile int32_t native_slpi_stats[16], native_ssc_stats[16], native_ssc_samples[35];
 extern "C" int32_t native_slpi_survey[2][10];
 extern "C" char native_adsp_text[96], native_qrtr_text[96];
 extern "C" void marble_cpu_idle_snapshot(uint64_t *);

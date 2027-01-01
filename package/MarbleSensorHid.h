@@ -2,6 +2,7 @@
 #pragma once
 #include <stdint.h>
 namespace MarbleSensorHid {
+enum { kDiagnosticWords = 128u };
 // Apple motion services use g (opposite to proper acceleration) and rad/s.
 // Signed decimal HID units keep conversion out of kernel floating point.
 inline int32_t axis(unsigned index,int32_t raw) {
@@ -14,7 +15,7 @@ inline int32_t axis(unsigned index,int32_t raw) {
 }
 inline bool decode(unsigned i, const uint32_t *s, uint64_t last, uint64_t &ticks, int32_t (&value)[3]) {
     if (i>=5 || !s || s[16]!=1 || !(s[28]&s[108]&(1u<<i))) return false;
-    const auto *uid=s+32+i*4;
+    const auto *uid=i<4?s+32+i*4:s+124;
     const auto *v=i<4?s+80+i*7:s+115;
     uint64_t time=uint64_t(v[2])<<32|v[1];
     if (!(uid[0]|uid[1]|uid[2]|uid[3]) || !v[0] || (v[0]&1) || time<=last) return false;

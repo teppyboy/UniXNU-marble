@@ -269,7 +269,7 @@ for name, data in frames.items():
         continue
     source += f'    uint8_t {name}[] = {{{",".join(map(str, data))}}};\n'
 source += r'''
-    uint32_t s[124];
+    uint32_t s[128];
     marble_ssc_enable_capture();
     marble_qrtr_start();
     marble_qrtr_slpi_start();

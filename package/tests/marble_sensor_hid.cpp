@@ -80,7 +80,7 @@ static ParsedDesc parseDescriptor(const uint8_t *desc, unsigned len) {
 int main() {
     assert(axis(0,9807)==-1000 && axis(0,-9807)==1000 && axis(0,0)==0);
     assert(axis(0,INT32_MIN)==32767 && axis(1,INT32_MAX)==32767 && axis(1,-1024)==-1024);
-    uint32_t s[124]={};s[16]=1;s[28]=s[108]=31;
+    uint32_t s[kDiagnosticWords]={};s[16]=1;s[28]=s[108]=31;
     int32_t out[3]={};uint64_t t=0;
     for (unsigned i=0;i<4;++i) {
         auto *p=s+80+i*7;
@@ -102,7 +102,7 @@ int main() {
         auto *p=s+115;
         p[0]=2;p[1]=200;p[2]=1;p[3]=(1025u<<8)|3;
         p[4]=125;p[5]=uint32_t(-250);p[6]=7;
-        s[32+16]=1;
+        s[124]=1;
         assert(decode(4,s,0,t,out) && t==(1ull<<32)+200);
         assert(out[0]==125 && out[1]==-250 && out[2]==7);
         uint8_t bytes[6]={};encode(4,out,bytes);

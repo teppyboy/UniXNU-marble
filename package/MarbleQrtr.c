@@ -34,7 +34,7 @@ enum {kSscPort = 2, kSensorCount = 5};
  * failed or absent SLPI cannot make the existing audio locator look healthy. */
 struct MarbleSscPublication {
     uint32_t generation;
-    uint32_t words[124]; /* original 80 words, five samples, requests, rates and streams */
+    uint32_t words[128]; /* original 80 words, five samples, requests, rates, streams and mag SUID */
 };
 #if !defined(KERNEL)
 static struct MarbleSscPublication gHostSscPublication;
@@ -68,11 +68,11 @@ static int copy_snapshot(uint32_t *out, unsigned count)
 }
 
 int marble_ssc_snapshot(uint32_t *out) { return copy_snapshot(out, 80); }
-int marble_ssc_diagnostics(uint32_t *out) { return copy_snapshot(out, 124); }
+int marble_ssc_diagnostics(uint32_t *out) { return copy_snapshot(out, 128); }
 
 int marble_ssc_samples_copy(int32_t *out)
 {
-    uint32_t snapshot[124];
+    uint32_t snapshot[128];
     if (!out || !marble_ssc_diagnostics(snapshot)) return 0;
     memcpy(out, snapshot + 80, 28 * sizeof(*out));
     memcpy(out + 28, snapshot + 115, 7 * sizeof(*out));
@@ -696,7 +696,8 @@ static void publish(void)
     for (unsigned i = 0; i < kSensorCount; ++i) {
         MarbleSscSuid id = gSensors[i].suid;
         uint32_t w[4] = {(uint32_t)id.low, (uint32_t)(id.low >> 32), (uint32_t)id.high, (uint32_t)(id.high >> 32)};
-        for (unsigned k = 0; k < 4; ++k) __atomic_store_n(&gSscPublication->words[32+4*i+k], w[k], __ATOMIC_RELAXED);
+        unsigned base = i < 4 ? 32 + 4 * i : 124;
+        for (unsigned k = 0; k < 4; ++k) __atomic_store_n(&gSscPublication->words[base + k], w[k], __ATOMIC_RELAXED);
     }
     QcomQrtr *sq = sensor_qrtr();
     for (unsigned i = 0; i < 32; ++i)
