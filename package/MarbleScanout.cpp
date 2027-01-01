@@ -669,8 +669,8 @@ extern "C" void native_marble_panic_display(void) {
 
 bool native_gop_direct_scale_supported(uint32_t width, uint32_t height)
 {
-    // Locked single display mode: 786x1704 @ 2x (393x852 pt, 3x UI size).
-    const bool displayMode = (width == 786 && height == 1704);
+    // Temporary single display mode: 1179x2556 @ 3x (393x852 pt).
+    const bool displayMode = (width == 1179 && height == 2556);
     return displayMode && ready && mailbox->pipe_mask == 1 &&
            mailbox->width == 1080 && mailbox->height == 2400 &&
            marble_scanout_registers[0][1] == 0 &&
