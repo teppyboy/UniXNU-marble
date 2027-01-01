@@ -28,19 +28,10 @@ def gpt_blocks(sector, entries_bytes):
     return (max(16384, entries_bytes) + sector - 1) // sector
 
 
-def patch_gpt(primary, backup, sector, entries, userdata_index, free_index,
-              new_last, new_first, last, fresh):
-    """Shorten userdata and add unixnu in both GPT copies, with fresh CRCs."""
+def finish_gpt(primary, backup, sector, entries):
+    """Write both copies of the entry table and recompute the entry and header CRCs."""
     blocks = gpt_blocks(sector, len(entries))
     primary, backup = bytearray(primary), bytearray(backup)
-    struct.pack_into('<Q', entries, userdata_index * 128 + 40, new_last)
-    entry = bytearray(entries[free_index * 128:(free_index + 1) * 128])
-    if fresh:
-        entry[:16] = LINUX_DATA
-        entry[16:32] = uuid.uuid4().bytes_le
-    struct.pack_into('<QQ', entry, 32, new_first, last)
-    entry[56:68] = 'unixnu'.encode('utf-16le')
-    entries[free_index * 128:(free_index + 1) * 128] = entry
     for data, at in ((primary, sector), (backup, blocks * sector)):
         struct.pack_into('<I', data, at + 88, zlib.crc32(entries))
         struct.pack_into('<I', data, at + 16, 0)
@@ -49,6 +40,33 @@ def patch_gpt(primary, backup, sector, entries, userdata_index, free_index,
     primary[2 * sector:2 * sector + len(entries)] = entries
     backup[:len(entries)] = entries
     return bytes(primary), bytes(backup)
+
+
+def patch_gpt(primary, backup, sector, entries, userdata_index, free_index,
+              new_last, new_first, last, fresh):
+    """Shorten userdata and add unixnu in both GPT copies, with fresh CRCs."""
+    struct.pack_into('<Q', entries, userdata_index * 128 + 40, new_last)
+    entry = bytearray(entries[free_index * 128:(free_index + 1) * 128])
+    if fresh:
+        entry[:16] = LINUX_DATA
+        entry[16:32] = uuid.uuid4().bytes_le
+    struct.pack_into('<QQ', entry, 32, new_first, last)
+    entry[56:68] = 'unixnu'.encode('utf-16le')
+    entries[free_index * 128:(free_index + 1) * 128] = entry
+    return finish_gpt(primary, backup, sector, entries)
+
+
+def patch_gpt_ios_only(primary, backup, sector, entries, userdata_index, unixnu_index, first, last):
+    """Replace userdata with unixnu over its whole range; drop any earlier unixnu entry."""
+    if unixnu_index is not None:
+        entries[unixnu_index * 128:(unixnu_index + 1) * 128] = bytes(128)
+    entry = bytearray(128)
+    entry[:16] = LINUX_DATA
+    entry[16:32] = uuid.uuid4().bytes_le
+    struct.pack_into('<QQ', entry, 32, first, last)
+    entry[56:68] = 'unixnu'.encode('utf-16le')
+    entries[userdata_index * 128:(userdata_index + 1) * 128] = entry
+    return finish_gpt(primary, backup, sector, entries)
 
 
 def minimum_bytes(storage, system):
@@ -101,20 +119,36 @@ def plan_allocation(first, last, old_userdata_last, size_gib, old_blocks, sectio
             'unixnu_bytes': unixnu_bytes}
 
 
+def plan_ios_only(first, userdata_last, last, minimum, sector=4096):
+    """iOS-only layout: userdata and any earlier unixnu become one unixnu partition."""
+    unixnu_bytes = (last - first + 1) * sector
+    if unixnu_bytes < minimum:
+        raise RuntimeError(f'UnixNU allocation ({unixnu_bytes} bytes) is below the profile lower bound '
+                           f'({minimum} bytes)')
+    return {'mode': 'ios-only', 'userdata_first': first, 'userdata_old_last': userdata_last,
+            'unixnu_first': first, 'unixnu_last': last, 'unixnu_bytes': unixnu_bytes}
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--cache', required=True, type=Path)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--size-gib', type=int, required=True)
+    parser.add_argument('--mode', choices=('dual', 'ios-only'), default='dual')
+    parser.add_argument('--size-gib', type=int)
     args = parser.parse_args(argv)
     if not args.serial.strip():
         parser.error('--serial must not be blank')
-    if args.size_gib <= 0:
-        parser.error('--size-gib must be positive')
     minimum = profile_minimum()
-    if args.size_gib * 1024**3 < minimum:
-        parser.error(f'--size-gib is below the profile lower bound ({minimum} bytes); '
-                     'actual KernelSeed size may require additional space')
+    if args.mode == 'dual':
+        if args.size_gib is None:
+            parser.error('--size-gib is required for the dual layout')
+        if args.size_gib <= 0:
+            parser.error('--size-gib must be positive')
+        if args.size_gib * 1024**3 < minimum:
+            parser.error(f'--size-gib is below the profile lower bound ({minimum} bytes); '
+                         'actual KernelSeed size may require additional space')
+    elif args.size_gib is not None:
+        parser.error('--size-gib is only used by the dual layout')
     return args
 
 
@@ -123,10 +157,6 @@ def main():
     minimum = profile_minimum()
     cache = args.cache.resolve()
     cache.mkdir(parents=True, exist_ok=True)
-    linker=Path(__file__).resolve().parents[1]/'firmware/bin/ld.lld'
-    subprocess.run(['clang','--target=aarch64-linux-gnu','-O2','-ffreestanding','-fno-stack-protector',
-                    '-nostdlib','-static','-fuse-ld='+str(linker),str(Path(__file__).with_name('f2fs_resize.c')),
-                    '-o',str(cache/'f2fs_resize')],check=True)
     def read(command):
         return subprocess.check_output(['adb','-s',args.serial,'exec-out','su -c '+shlex.quote(command)])
     sector=int(read('blockdev --getss /dev/block/sda'))
@@ -156,16 +186,29 @@ def main():
     check_device_fit(first, last, minimum, sector)
     backup_lba=total-1-blocks
     backup=read(f'dd if=/dev/block/sda bs={sector} skip={backup_lba} count={1+blocks} 2>/dev/null')
-    superblock=read('dd if=/dev/block/mapper/userdata bs=4096 count=1 2>/dev/null')
-    if struct.unpack_from('<I',superblock,1024)[0]!=0xf2f52010:
-        raise RuntimeError('Android userdata requires F2FS')
-    old_blocks=struct.unpack_from('<Q',superblock,1060)[0]
-    log_seg,segs_per_sec=struct.unpack_from('<II',superblock,1044)
-    section=(1<<log_seg)*segs_per_sec
-    plan = plan_allocation(first, last, userdata_old_last, args.size_gib, old_blocks, section,
-                           minimum, sector)
-    new_first = plan['unixnu_first']
-    for name,data in [('sda_gpt_primary.bin',primary),('sda_gpt_backup.bin',backup),('f2fs_superblock.bin',superblock)]:
+    saved=[('sda_gpt_primary.bin',primary),('sda_gpt_backup.bin',backup)]
+    if args.mode == 'dual':
+        linker=Path(__file__).resolve().parents[1]/'firmware/bin/ld.lld'
+        subprocess.run(['clang','--target=aarch64-linux-gnu','-O2','-ffreestanding','-fno-stack-protector',
+                        '-nostdlib','-static','-fuse-ld='+str(linker),str(Path(__file__).with_name('f2fs_resize.c')),
+                        '-o',str(cache/'f2fs_resize')],check=True)
+        superblock=read('dd if=/dev/block/mapper/userdata bs=4096 count=1 2>/dev/null')
+        if struct.unpack_from('<I',superblock,1024)[0]!=0xf2f52010:
+            raise RuntimeError('Android userdata requires F2FS')
+        old_blocks=struct.unpack_from('<Q',superblock,1060)[0]
+        log_seg,segs_per_sec=struct.unpack_from('<II',superblock,1044)
+        section=(1<<log_seg)*segs_per_sec
+        plan = plan_allocation(first, last, userdata_old_last, args.size_gib, old_blocks, section,
+                               minimum, sector)
+        new_first = plan['unixnu_first']
+        saved.append(('f2fs_superblock.bin',superblock))
+        free=unixnu_index if unixnu_index is not None else next(i for i in range(count) if entries[i*128:i*128+16]==bytes(16))
+        primary,backup=patch_gpt(primary,backup,sector,entries,index,free,new_first-1,new_first,last,unixnu_index is None)
+    else:
+        plan = plan_ios_only(first, userdata_old_last, last, minimum, sector)
+        primary,backup=patch_gpt_ios_only(primary,backup,sector,entries,index,unixnu_index,first,last)
+    plan['mode'] = args.mode
+    for name,data in saved:
         path=cache/name
         if path.exists() and path.read_bytes()!=data:
             raise RuntimeError('Existing backup differs: '+str(path))
@@ -175,8 +218,6 @@ def main():
         if path.exists():continue
         with path.open('wb') as stream:
             subprocess.run(['adb','-s',args.serial,'exec-out','su -c '+shlex.quote(f'dd if=/dev/block/by-name/{name} bs=1048576 2>/dev/null')],check=True,stdout=stream)
-    free=unixnu_index if unixnu_index is not None else next(i for i in range(count) if entries[i*128:i*128+16]==bytes(16))
-    primary,backup=patch_gpt(primary,backup,sector,entries,index,free,new_first-1,new_first,last,unixnu_index is None)
     (cache/'sda_gpt_primary_new.bin').write_bytes(primary);(cache/'sda_gpt_backup_new.bin').write_bytes(backup)
     plan['gpt_backup_lba'] = backup_lba
     plan['gpt_blocks'] = blocks

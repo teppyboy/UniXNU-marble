@@ -22,6 +22,11 @@ F2FS_MAGIC = 0xf2f52010
 SECTOR = 4096
 
 
+def disk_identity(gpt, total_bytes, sector):
+    """Hash of the disk GUID, size and sector size; unchanged by any plan."""
+    return hashlib.sha256(f'{uuid.UUID(bytes_le=gpt.h["guid"])} {total_bytes} {sector}'.encode()).hexdigest()
+
+
 def gpt_identity(gpt, total_bytes, sector):
     users = [e for e in gpt.entries if e['name'] == 'userdata']
     require(len(users) == 1, 'expected exactly one userdata partition')
@@ -129,25 +134,8 @@ def load(cache):
     return plan, files
 
 
-def check_plan(plan, files, sector, total_bytes):
-    """Revalidate the plan and both GPT copies without touching a disk."""
-    total_sectors = total_bytes // sector
-    old = GPT(files['sda_gpt_primary.bin'], files['sda_gpt_backup.bin'], sector, total_sectors)
-    new = GPT(files['sda_gpt_primary_new.bin'], files['sda_gpt_backup_new.bin'], sector, total_sectors)
-    blocks = old.h['blocks']
-    require(plan.get('sector') == sector and plan.get('total_bytes') == total_bytes,
-            'plan geometry differs from the disk')
-    require(plan.get('gpt_blocks') == blocks, 'plan GPT region differs from the disk')
-    require(plan.get('gpt_backup_lba') == total_sectors - 1 - blocks,
-            'plan backup LBA differs from the disk')
-    identity = plan.get('identity')
-    require(isinstance(identity, str) and len(identity) == 64, 'plan carries no device identity')
-    require(gpt_identity(old, total_bytes, sector) == identity,
-            'plan identity differs from the saved GPT')
-    require(gpt_identity(new, total_bytes, sector) == identity, 'new GPT changes the device identity')
-    for key in ('first', 'last', 'guid', 'count', 'blocks'):
-        require(old.h[key] == new.h[key], 'new GPT changes ' + key)
-    require(new.h['crc'] != old.h['crc'], 'new GPT entry table is unchanged')
+def check_dual(plan, old, new, sector):
+    """Dual layout: userdata shortens and unixnu takes the freed tail."""
     old_entries = {e['index']: e for e in old.entries}
     new_entries = {e['index']: e for e in new.entries}
     added = set(new_entries) - set(old_entries)
@@ -175,10 +163,68 @@ def check_plan(plan, files, sector, total_bytes):
             'unixnu must end at the old userdata last LBA')
     require((unixnu['end'] - unixnu['start'] + 1) * sector == plan['unixnu_bytes'],
             'unixnu size differs from the plan')
-    require(plan['unixnu_bytes'] >= plan['minimum_bytes'],
-            'unixnu is below the profile lower bound')
+
+
+def check_ios_only(plan, old, new, sector):
+    """iOS-only layout: userdata is removed and unixnu takes its whole range."""
+    old_entries = {e['index']: e for e in old.entries}
+    new_entries = {e['index']: e for e in new.entries}
+    users = [e for e in old.entries if e['name'] == 'userdata']
+    require(len(users) == 1, 'expected exactly one userdata partition')
+    user = users[0]
+    require(plan['userdata_first'] == user['start'] and plan['userdata_old_last'] == user['end'],
+            'plan userdata range differs from the saved GPT')
+    added = [e for e in new.entries if e['name'] == 'unixnu']
+    require(len(added) == 1, 'new GPT must have exactly one unixnu partition')
+    unixnu = added[0]
+    require(not any(e['name'] == 'userdata' for e in new.entries),
+            'userdata must be removed from the new GPT')
+    require(unixnu['start'] == plan['unixnu_first'] == user['start'],
+            'unixnu must start at the old userdata first LBA')
+    require(unixnu['end'] == plan['unixnu_last'] == max(e['end'] for e in old.entries),
+            'unixnu must end at the last occupied partition')
+    require((unixnu['end'] - unixnu['start'] + 1) * sector == plan['unixnu_bytes'],
+            'unixnu size differs from the plan')
+    for index, entry in old_entries.items():
+        if entry['name'] in ('userdata', 'unixnu'):
+            continue
+        require(new_entries.get(index) == entry, f'unexpected GPT change at entry {index}')
+    for index, entry in new_entries.items():
+        if entry['name'] == 'unixnu':
+            continue
+        require(old_entries.get(index) == entry, f'unexpected GPT change at entry {index}')
+
+
+def check_plan(plan, files, sector, total_bytes):
+    """Revalidate the plan and both GPT copies without touching a disk."""
+    total_sectors = total_bytes // sector
+    old = GPT(files['sda_gpt_primary.bin'], files['sda_gpt_backup.bin'], sector, total_sectors)
+    new = GPT(files['sda_gpt_primary_new.bin'], files['sda_gpt_backup_new.bin'], sector, total_sectors)
+    blocks = old.h['blocks']
+    require(plan.get('sector') == sector and plan.get('total_bytes') == total_bytes,
+            'plan geometry differs from the disk')
+    require(plan.get('gpt_blocks') == blocks, 'plan GPT region differs from the disk')
+    require(plan.get('gpt_backup_lba') == total_sectors - 1 - blocks,
+            'plan backup LBA differs from the disk')
+    identity = plan.get('identity')
+    require(isinstance(identity, str) and len(identity) == 64, 'plan carries no device identity')
+    require(gpt_identity(old, total_bytes, sector) == identity,
+            'plan identity differs from the saved GPT')
+    require(disk_identity(new, total_bytes, sector) == disk_identity(old, total_bytes, sector),
+            'new GPT changes the device identity')
+    for key in ('first', 'last', 'guid', 'count', 'blocks'):
+        require(old.h[key] == new.h[key], 'new GPT changes ' + key)
+    require(new.h['crc'] != old.h['crc'], 'new GPT entry table is unchanged')
     require(files['sda_gpt_primary_new.bin'][:sector] == files['sda_gpt_primary.bin'][:sector],
             'the protective MBR must not change')
+    mode = plan.get('mode', 'dual')
+    require(mode in ('dual', 'ios-only'), 'unknown plan mode')
+    if mode == 'dual':
+        check_dual(plan, old, new, sector)
+    else:
+        check_ios_only(plan, old, new, sector)
+    require(plan['unixnu_bytes'] >= plan['minimum_bytes'],
+            'unixnu is below the profile lower bound')
     return old, new
 
 
@@ -253,9 +299,13 @@ def describe(writes):
 def apply(disk, plan, files, sector, total_bytes, backup_path, confirm):
     old, new = check_plan(plan, files, sector, total_bytes)
     writes = plan_writes(plan, files, sector, total_bytes)
-    print('Partitions destroyed: Android userdata shrinks from LBA '
-          f'{plan["userdata_first"]}..{plan["userdata_old_last"]} to '
-          f'..{plan["userdata_new_last"]}; unixnu takes LBA {plan["unixnu_first"]}..{plan["unixnu_last"]}')
+    if plan.get('mode', 'dual') == 'dual':
+        print('Partitions destroyed: Android userdata shrinks from LBA '
+              f'{plan["userdata_first"]}..{plan["userdata_old_last"]} to '
+              f'..{plan["userdata_new_last"]}; unixnu takes LBA {plan["unixnu_first"]}..{plan["unixnu_last"]}')
+    else:
+        print('Partitions destroyed: Android userdata is removed; unixnu takes LBA '
+              f'{plan["unixnu_first"]}..{plan["unixnu_last"]}')
     describe(writes)
     if not confirm:
         print('Dry run: no device or image was written. Re-run with --confirm and --backup PATH.')
@@ -273,7 +323,7 @@ def apply(disk, plan, files, sector, total_bytes, backup_path, confirm):
         require(disk.read(offset, len(data)) == data, label + ' readback mismatch; run --restore')
     final = GPT(disk.read(primary_offset, primary_len), disk.read(backup_offset, backup_len),
                 sector, total_bytes // sector)
-    require(gpt_identity(final, total_bytes, sector) == plan['identity'],
+    require(disk_identity(final, total_bytes, sector) == disk_identity(old, total_bytes, sector),
             'device identity changed after writing; run --restore')
     print('Verified: backup GPT, primary GPT and the disk identity match the plan.')
 
@@ -328,7 +378,7 @@ def main(argv=None):
             if args.restore:
                 restore(disk, args.backup, sector, total_bytes, args.confirm)
             else:
-                if args.mapped is not None:
+                if args.mapped is not None and plan.get('mode', 'dual') == 'dual':
                     check_f2fs(ImageDisk(args.mapped, total_bytes, sector) if args.image is not None
                                else AdbDisk(args.serial, str(args.mapped), sector), plan)
                 apply(disk, plan, files, sector, total_bytes, args.backup, args.confirm)

@@ -67,7 +67,7 @@ def gpt_bytes(table):
 class Synthetic:
     """A sparse disk image with the measured marble GPT geometry and a plan for it."""
 
-    def __init__(self, root, disk_guid=DISK_GUID, size_gib=80):
+    def __init__(self, root, disk_guid=DISK_GUID, size_gib=80, mode='dual'):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.image = self.root / 'disk.img'
@@ -80,16 +80,22 @@ class Synthetic:
             stream.seek((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR)
             stream.write(backup)
         self.primary, self.backup = primary, backup
-        plan = prepare_storage.plan_allocation(
-            USERDATA_FIRST, USERDATA_LAST, USERDATA_LAST, size_gib, OLD_BLOCKS, 512, MINIMUM)
         entries = bytearray(table)
-        new_primary, new_backup = prepare_storage.patch_gpt(
-            primary, backup, SECTOR, entries, 32, 33,
-            plan['userdata_new_last'], plan['unixnu_first'], plan['unixnu_last'], True)
+        if mode == 'dual':
+            plan = prepare_storage.plan_allocation(
+                USERDATA_FIRST, USERDATA_LAST, USERDATA_LAST, size_gib, OLD_BLOCKS, 512, MINIMUM)
+            new_primary, new_backup = prepare_storage.patch_gpt(
+                primary, backup, SECTOR, entries, 32, 33,
+                plan['userdata_new_last'], plan['unixnu_first'], plan['unixnu_last'], True)
+            plan.update(f2fs_old_blocks=OLD_BLOCKS, f2fs_new_blocks=plan['f2fs_new_blocks'])
+        else:
+            plan = prepare_storage.plan_ios_only(
+                USERDATA_FIRST, USERDATA_LAST, USERDATA_LAST, MINIMUM)
+            new_primary, new_backup = prepare_storage.patch_gpt_ios_only(
+                primary, backup, SECTOR, entries, 32, None, USERDATA_FIRST, USERDATA_LAST)
         plan.update(
             sector=SECTOR, total_bytes=TOTAL_BYTES, gpt_blocks=BLOCKS,
             gpt_backup_lba=TOTAL_SECTORS - 1 - BLOCKS, minimum_bytes=MINIMUM,
-            f2fs_old_blocks=OLD_BLOCKS, f2fs_new_blocks=plan['f2fs_new_blocks'],
             identity=apply_storage_plan.device_identity(
                 disk_guid.bytes_le, TOTAL_BYTES, SECTOR, USERDATA_FIRST,
                 table[32 * 128 + 16:32 * 128 + 32]))
@@ -287,6 +293,50 @@ class ApplierTests(unittest.TestCase):
             stream.truncate(TOTAL_BYTES - SECTOR)
         with self.assertRaisesRegex(ValueError, 'backup size differs'):
             self.run_restore(self.open_disk())
+
+    def test_ios_only_replaces_userdata_and_keeps_every_other_entry(self):
+        ios = Synthetic(self.tmp.name + '/ios', mode='ios-only')
+        self.run_apply(ios.disk(), ios)
+        disk = ios.disk()
+        self.addCleanup(disk.close)
+        primary = ios.read(0, len(ios.new_primary))
+        backup = ios.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR, len(ios.new_backup))
+        self.assertEqual(primary, ios.new_primary)
+        self.assertEqual(backup, ios.new_backup)
+        gpt = apply_storage_plan.GPT(primary, backup, SECTOR, TOTAL_SECTORS)
+        names = [e['name'] for e in gpt.entries]
+        self.assertNotIn('userdata', names)
+        self.assertEqual(names.count('unixnu'), 1)
+        unixnu = next(e for e in gpt.entries if e['name'] == 'unixnu')
+        self.assertEqual((unixnu['start'], unixnu['end']), (USERDATA_FIRST, USERDATA_LAST))
+        self.assertEqual(ios.plan['unixnu_bytes'], 112774328320)
+        # The other 32 entries are byte-identical to the original table.
+        old = apply_storage_plan.GPT(ios.primary, ios.backup, SECTOR, TOTAL_SECTORS)
+        before = [e for e in old.entries if e['name'] != 'userdata']
+        after = [e for e in gpt.entries if e['name'] != 'unixnu']
+        self.assertEqual(before, after)
+        self.assertEqual(len(after), 32)
+
+    def test_ios_only_interrupted_writes_roll_back(self):
+        for fail_at in (0, 1):
+            with self.subTest(fail_at=fail_at):
+                ios = Synthetic(self.synthetic.root / f'ios{fail_at}', mode='ios-only')
+                disk = ios.disk(fail_at=fail_at)
+                with self.assertRaises(OSError):
+                    self.run_apply(disk, ios)
+                disk.close()
+                self.run_restore(self.open_disk(ios), ios)
+                self.assertEqual(ios.read(0, len(ios.primary)), ios.primary)
+                self.assertEqual(ios.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR,
+                                          len(ios.backup)), ios.backup)
+
+    def test_ios_only_refuses_a_plan_that_does_not_cover_all_userdata(self):
+        ios = Synthetic(self.tmp.name + '/ios-short', mode='ios-only')
+        plan, files = apply_storage_plan.load(ios.cache)
+        plan['unixnu_bytes'] = plan['unixnu_bytes'] - SECTOR
+        with self.assertRaisesRegex(ValueError, 'unixnu size differs from the plan'):
+            apply_storage_plan.apply(self.open_disk(ios), plan, files, SECTOR, TOTAL_BYTES,
+                                     ios.backup_path, True)
 
     def test_main_is_a_dry_run_by_default(self):
         out = io.StringIO()

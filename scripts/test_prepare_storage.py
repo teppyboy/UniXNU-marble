@@ -106,6 +106,26 @@ class StoragePlanTests(unittest.TestCase):
             'unixnu_first': 9666560, 'unixnu_last': self.LAST, 'unixnu_bytes': 85907714048})
         self.assertEqual((plan['userdata_new_last'] + 1 - self.FIRST) * 4096, 26866614272)
 
+    def test_ios_only_plan_covers_the_whole_userdata_range(self):
+        plan = prepare_storage.plan_ios_only(
+            self.FIRST, self.LAST, self.LAST, 16188*MIB + 64*GIB)
+        self.assertEqual(plan, {
+            'mode': 'ios-only', 'userdata_first': self.FIRST,
+            'userdata_old_last': self.LAST, 'unixnu_first': self.FIRST,
+            'unixnu_last': self.LAST, 'unixnu_bytes': 112774328320})
+        with self.assertRaisesRegex(RuntimeError, 'below the profile lower bound'):
+            prepare_storage.plan_ios_only(self.FIRST, self.LAST, self.LAST, 112774328321)
+
+    def test_ios_only_parse_args_needs_no_size(self):
+        argv = ['--serial', 'dummy', '--cache', 'synthetic', '--mode', 'ios-only']
+        self.assertEqual(prepare_storage.parse_args(argv).mode, 'ios-only')
+        with self.assertRaises(SystemExit) as error:
+            prepare_storage.parse_args(argv + ['--size-gib', '80'])
+        self.assertEqual(error.exception.code, 2)
+        with self.assertRaises(SystemExit) as error:
+            prepare_storage.parse_args(['--serial', 'dummy', '--cache', 'synthetic'])
+        self.assertEqual(error.exception.code, 2)
+
     def test_512_byte_sector_plan_uses_the_device_block_size(self):
         # The same 512-byte-sector disk: 8x as many blocks for the same bytes.
         first, last = self.FIRST * 8, (self.LAST + 1) * 8 - 1
