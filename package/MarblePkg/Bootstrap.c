@@ -145,6 +145,8 @@ BootReturn(EFI_STATUS Status, UINTN Checkpoint)
   Print(L"Marble boot checkpoint %u: %r\r\n", Checkpoint, Status);
   gBS->SetWatchdogTimer(0, 0, 0, NULL);
   MarbleWatchdogCall(0x86000005, 2, 0, NULL);
+  // The USB upload serves this buffer while the kernel is stopped.
+  CaptureBootScreen(mFirmwareLog + 65536, sizeof(mFirmwareLog) - 65536);
   VOID *Log = AllocatePages(EFI_SIZE_TO_PAGES(0x100000));
   if (Log) {
     ZeroMem(Log, 0x100000);
