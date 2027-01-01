@@ -26,3 +26,7 @@ marble-lockdown-mode-public.patch
 marble-executable-directory-search.patch
 # fix(xnu): wire native_marble_haptics_vnode for /dev/marble-haptics and /dev/marble-speaker
 marble-haptics-device-access.patch
+# feat(xnu): inject libunixnu_apple_auth_store.dylib into allowlisted Apple auth/store daemons (operator-authorized AppleAuthStore integration)
+apple-auth-store-inject.patch
+# feat(xnu): opt-in in-kernel FairPlay pager (unixnu-fp-pager=1) from AppleAuthStore
+fairplay-pager.patch
