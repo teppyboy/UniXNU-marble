@@ -169,7 +169,7 @@ def recorded_roots(tokens):
 
 def records_of(objroot):
     """The seed records that name absolute paths."""
-    return [path for pattern in ('*.d', '*.json') for path in objroot.rglob(pattern)]
+    return [path for pattern in ('*.d', '*.cpd', '*.json') for path in objroot.rglob(pattern)]
 
 
 def record_tokens(objroot):
@@ -334,9 +334,14 @@ def expected_commands(base, source, objroot, switches):
             if match:
                 pending = match.group(1)
                 continue
-            if pending in names and line.startswith('/Applications/') and '/clang' in line:
-                expected[folder / pending] = shlex.split(line)
-                pending = None
+            if pending in names and line.startswith('/') and '/clang' in line:
+                try:
+                    tokens = shlex.split(line)
+                except ValueError:
+                    tokens = []
+                if tokens and Path(tokens[0]).name.startswith('clang'):
+                    expected[folder / pending] = tokens
+                    pending = None
         missing = [name for name in goals if folder / name not in expected]
         if missing:
             raise RuntimeError(f'{part}: make -n produced no compile command for {missing[:5]}')
