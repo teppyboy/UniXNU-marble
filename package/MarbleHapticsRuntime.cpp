@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Actuator PCM envelope to the board's 170 Hz DIRECT_PLAY carrier. The board
-// voltage cap stays 1450 mV. Each segment carries two milliseconds of envelope;
-// the worker owns every SPMI write and stops on silence, close and underflow.
+// Actuator PCM envelope to the HAP520 DIRECT_PLAY carrier. The board voltage
+// cap stays 1450 mV. Each segment carries two milliseconds of envelope and the
+// carrier period derived from the packet's zero crossings; the worker owns
+// every SPMI write and stops on silence, close and underflow.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
@@ -13,10 +14,11 @@
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
 #include "MarbleHapticsAbi.h"
+#include "MarbleHapticsMath.h"
 
 extern "C" {
 extern volatile uint32_t marble_haptics_play_count;
-int native_marble_haptics_drive(unsigned amplitude);
+int native_marble_haptics_drive(unsigned amplitude, unsigned periodUs);
 unsigned native_marble_haptics_period_us(void);
 int native_marble_haptics_quiet(void);
 int native_marble_haptics_power_down(void);
@@ -32,7 +34,7 @@ volatile uint32_t marble_haptics_runtime_stats[32];
 
 namespace {
 constexpr unsigned kSegments = 512, kFramesPerSegment = 96;
-struct Segment { uint64_t at, end; uint32_t amplitude, generation; };
+struct Segment { uint64_t at, end; uint32_t amplitude, generation, periodUs; };
 Segment queue[kSegments];
 IOLock *lock;
 unsigned head, count, generation;
@@ -121,6 +123,7 @@ int deviceWrite(dev_t, struct uio *uio, int) {
                     if (sample) ++marble_haptics_runtime_stats[4];
                 }
                 if (packetPeak > marble_haptics_runtime_stats[11]) marble_haptics_runtime_stats[11] = packetPeak;
+                const unsigned periodUs = marble_haptics_estimate_period_us(samples, packet->frames, MARBLE_HAPTICS_RATE);
                 ++marble_haptics_runtime_stats[2];
                 marble_haptics_runtime_stats[3] += packet->frames;
                 // Avoid waking the worker thread or arming 2 ms segment timers for
@@ -139,7 +142,7 @@ int deviceWrite(dev_t, struct uio *uio, int) {
                         }
                         Segment &segment = queue[(head + count) % kSegments];
                         segment = {at + frameTicks(offset), at + frameTicks(offset + frames),
-                            peak < 128 ? 0u : (peak * 255u + 16384u) / 32768u, generation};
+                            marble_haptics_segment_amplitude(peak), generation, periodUs};
                         ++count;
                     }
                     marble_haptics_runtime_stats[5] += needed;
@@ -179,9 +182,6 @@ extern "C" void native_marble_haptics_runtime(void) {
     IOLog("MarbleHaptics: Actuator endpoint ready, PCM16 48000 Hz, envelope 2 ms\n");
     unsigned activeGeneration = generation, applied = 0;
     uint64_t expires = 0, powerDeadline = 0, onset = 0;
-    // HAP520, factory-calibrated period. Give short UI transients three cycles to build
-    // displacement, then return to the original envelope over two cycles.
-    const uint64_t cycle = ticksPerSecond * native_marble_haptics_period_us() / 1000000;
     // MiCode marble-s-oss BOOST_VREG_OFF_DELAY_SECONDS. Stop PLAY at
     // the requested edge, but keep the supply ready between short taps.
     auto quiet = [&]() {
@@ -222,24 +222,23 @@ extern "C" void native_marble_haptics_runtime(void) {
             }
             expires = segment.end + ticksPerSecond / 125; // 8 ms underflow deadline
             const unsigned input = segment.amplitude;
+            // HAP520, factory-calibrated period unless the packet carries a
+            // measurable carrier. Give short UI transients three cycles to build
+            // displacement, then return to the original envelope over two cycles.
+            const unsigned periodUs = segment.periodUs ? segment.periodUs : native_marble_haptics_period_us();
+            const uint64_t cycle = ticksPerSecond * periodUs / 1000000;
             if (input) {
                 if (!applied) {
                     onset = segment.at;
                     for (unsigned i = 21; i <= 24; ++i) marble_haptics_runtime_stats[i] = 0;
                 }
                 const uint64_t age = segment.at > onset ? segment.at - onset : 0;
-                if (age < 5 * cycle) {
-                    // 3x below quarter scale. Compress the upper range
-                    // monotonically to retain headroom for strong effects.
-                    const unsigned extra = input <= 64 ? 2 * input : (255 - input) * 128 / 191;
-                    const uint64_t remaining = age <= 3 * cycle ? 2 * cycle : 5 * cycle - age;
-                    segment.amplitude += unsigned(extra * remaining / (2 * cycle));
-                }
+                segment.amplitude = marble_haptics_onset_amplitude(input, age, cycle);
             }
             if (applied != segment.amplitude) {
                 IOLockUnlock(lock);
                 if (segment.amplitude) powerDeadline = 0;
-                int result = segment.amplitude ? native_marble_haptics_drive(segment.amplitude) :
+                int result = segment.amplitude ? native_marble_haptics_drive(segment.amplitude, segment.periodUs) :
                     quiet();
                 IOLockLock(lock);
                 if (result) {
