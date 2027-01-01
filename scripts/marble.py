@@ -82,7 +82,11 @@ def check_build_inputs():
              'runtime/runtime.gpuaddon', 'runtime/owner.trustcache', 'runtime/report.json',
              'firmware/adsp2.mbn', 'firmware/slpi2.mbn', 'board.json', 'identity.adt')
     files += ('sdk/kernelcache.decompressed',)
-    files += tuple('system/' + image['path'] for image in SYSTEM['images'].values())
+    for image in SYSTEM['images'].values():
+        files += ('system/' + image['path'],)
+        sealed = image.get('sealed')
+        if sealed:
+            files += ('system/' + sealed['path'], 'system/' + sealed['metadata'])
     files += tuple('system/ipsw/' + name for name in SYSTEM['sha256'])
     missing = [name for name in files if not (INPUTS / name).is_file()]
     errors = system_volume_errors(OS_VOLUME, DYLD_CACHE) + build_tool_errors()
