@@ -589,11 +589,24 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
             stages[0], status[0], stages[1], status[1], stages[2], status[2], stages[3], status[3]);
         for (unsigned i = 1; i < 4; ++i) if (status[i]) return status[i];
     }
+    uint32_t auth_compat = 0;
+    PE_parse_boot_argn("ios-auth-compat", &auth_compat, sizeof(auth_compat));
+    if (auth_compat == 1 && bluetooth != 1 && appsync != 1) {
+        static const char auth_library[] = "/private/var/ngpu/appleauth-lib";
+        static volatile int auth_stage = 0, auth_status = -1;
+        native_gpu_addon_mount(process, scratch, 0x400, auth_library, sizeof(auth_library),
+            "/usr/lib", sizeof("/usr/lib"), "/usr/lib/dyld", "/usr/lib/libunixnu_apple_auth_store.dylib",
+            &auth_stage, &auth_status);
+        printf("MarbleAppleAuth: library=%d/%d\n", auth_stage, auth_status);
+        if (auth_status) return auth_status;
+    }
     uint32_t wifi_service = 0;
     PE_parse_boot_argn("marble-wifi-service", &wifi_service, sizeof(wifi_service));
     if (wifi_service) {
         static const char wifi_xpc[] = "/private/var/ngpu/xpc";
         static const char wifi_bin[] = "/private/var/ngpu/bin";
+        /* appleauth binaries also land in bin/ (unixnu-anisetted/nacd/sapd); the
+         * wpa_supplicant own check still proves the overlay is mounted. */
         volatile int wifi_stage = 0, wifi_status = -1;
         native_gpu_addon_mount(process, scratch, 0x400, wifi_bin, sizeof(wifi_bin),
             "/usr/libexec", sizeof("/usr/libexec"),

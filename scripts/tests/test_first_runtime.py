@@ -1,5 +1,5 @@
-import json
 import hashlib
+import json
 import plistlib
 import struct
 import sys
@@ -22,6 +22,38 @@ def detached_signature(command, **kwargs):
     """Write the detached launchd cache signature that codesign would produce."""
     if '--detached' in command:
         Path(command[command.index('--detached') + 1]).write_bytes(b'signature')
+
+
+APPLE_AUTH_HASHES = {'libunixnu_apple_auth_store.dylib': '5' * 40,
+                     'unixnu-anisetted': '6' * 40, 'unixnu-nacd': '7' * 40}
+
+
+def apple_auth_fixture(root):
+    """Minimal AppleAuthStore staging tree with valid manifests and signed artifacts."""
+    staging = Path(root) / 'appleauth'
+    groups = {
+        'compat': {
+            'libunixnu_apple_auth_store.dylib': SIGNED,
+            'unixnu-anisetted': SIGNED,
+            'org.unixnu.anisetted.plist': plistlib.dumps({'Label': 'org.unixnu.anisetted'}),
+        },
+        'daemons': {
+            'unixnu-nacd': SIGNED,
+            'org.unixnu.nacd.plist': plistlib.dumps({'Label': 'org.unixnu.nacd'}),
+        },
+    }
+    for group, items in groups.items():
+        folder = staging / group
+        folder.mkdir(parents=True)
+        components = {}
+        for name, data in items.items():
+            (folder / name).write_bytes(data)
+            entry = {'path': name, 'sha256': hashlib.sha256(data).hexdigest()}
+            if name in APPLE_AUTH_HASHES:
+                entry['cdhash'] = APPLE_AUTH_HASHES[name]
+            components[name] = entry
+        (folder / 'manifest.json').write_text(json.dumps({'components': components}))
+    return staging
 
 
 def board_jobs():
@@ -121,11 +153,12 @@ class FirstRuntime(unittest.TestCase):
                     patch.object(build.runpy, 'run_path',
                                  return_value={'verified_cdhash': lambda path, sig: 'd' * 40}), \
                     patch.object(build, 'INPUTS', Path(root)), patch('marble_ssh.INPUTS', Path(root)), \
+                    patch.object(build, 'APPLE_AUTH_STAGING', apple_auth_fixture(root)), \
                     patch.object(build.subprocess, 'run', side_effect=detached_signature) as run:
                 build.runtime_source(Path('/compiler'))
 
             records = {row for (row,) in struct.iter_unpack('24s', (runtime / 'owner.trustcache').read_bytes()[24:])}
-            self.assertEqual(records, {bytes.fromhex(value * 40) + bytes([2, 0, 0, 0]) for value in 'abcde'})
+            self.assertEqual(records, {bytes.fromhex(value * 40) + bytes([2, 0, 0, 0]) for value in 'abcde567'})
             report = json.loads((runtime / 'report.json').read_text())
             self.assertEqual(report['build'], '24C101')
             self.assertEqual(report['abi'], 'submit-manifest')
@@ -138,7 +171,11 @@ class FirstRuntime(unittest.TestCase):
             cache = plistlib.loads(files['xpc/launchd.plist'][1])
             self.assertEqual({job['Label'] for job in cache['LaunchDaemons'].values()}
                              - {f'com.apple.{name}' for name in build.ANALYSIS_JOBS} - {'com.apple.assetsd'},
-                             {'org.unixnu.marble.cellular', 'org.unixnu.wifi.supplicant'})
+                             {'org.unixnu.marble.cellular', 'org.unixnu.wifi.supplicant',
+                              'org.unixnu.anisetted', 'org.unixnu.nacd'})
+            self.assertEqual(files['appleauth-lib/libunixnu_apple_auth_store.dylib'], (0o755, SIGNED))
+            self.assertIn('bin/unixnu-anisetted', files)
+            self.assertIn('bin/unixnu-nacd', files)
             self.assertEqual(run.call_args_list[0].args[0][0], 'plutil')
             self.assertEqual(files['xpc/launchd.plist.sig'][1], b'signature')
 
@@ -250,6 +287,7 @@ class InstalledRuntime(unittest.TestCase):
                     patch.object(build, 'install_wallpapers', lambda files, info: None), \
                     patch.object(build.runpy, 'run_path',
                                  return_value={'verified_cdhash': lambda path, sig: 'd' * 40}), \
+                    patch.object(build, 'APPLE_AUTH_STAGING', apple_auth_fixture(root)), \
                     patch.object(build.subprocess, 'run', side_effect=detached_signature):
                 build.runtime_build(Path('/compiler'))
 
@@ -257,7 +295,13 @@ class InstalledRuntime(unittest.TestCase):
                 '24s', (runtime / 'owner.trustcache').read_bytes()[24:])}
             self.assertFalse(records & {bytes.fromhex(value) for value in old})
             self.assertEqual(records, {bytes.fromhex(value) for value in
-                                       ('a' * 40, 'b' * 40, 'c' * 40, 'd' * 40)})
+                                       ('a' * 40, 'b' * 40, 'c' * 40, 'd' * 40,
+                                        '5' * 40, '6' * 40, '7' * 40)})
+            files = unpack_addon(runtime / 'runtime.gpuaddon')
+            self.assertIn('appleauth-lib/libunixnu_apple_auth_store.dylib', files)
+            cache = plistlib.loads(files['xpc/launchd.plist'][1])
+            labels = {job['Label'] for job in cache['LaunchDaemons'].values()}
+            self.assertTrue({'org.unixnu.anisetted', 'org.unixnu.nacd'} <= labels)
             report = json.loads((runtime / 'report.json').read_text())
             self.assertEqual(report['cdhash'], 'a' * 40)
             self.assertEqual(report['launchd_signature']['cdhash'], 'd' * 40)

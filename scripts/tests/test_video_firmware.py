@@ -64,6 +64,11 @@ class VideoFirmware(unittest.TestCase):
             'daemons/org.unixnu.wifi.supplicant.plist': (0o644, b'x'),
             'wired-hal/MarbleHaptics.driver/MarbleHaptics': (0o755, b'x'),
             'wp-local/DefaultWallpapers~iphone.plist': (0o644, b'x'),
+            'appleauth-lib/libunixnu_apple_auth_store.dylib': (0o755, b'x'),
+            'bin/unixnu-anisetted': (0o755, b'x'),
+            'bin/unixnu-nacd': (0o755, b'x'),
+            'daemons/org.unixnu.anisetted.plist': (0o644, b'x'),
+            'daemons/org.unixnu.nacd.plist': (0o644, b'x'),
             **{f'firmware/ath11k/WCN6855/hw2.1/{name}': (0o644, b'x') for name in build.FIRMWARE},
         }
         with self.assertRaisesRegex(ValueError, 'firmware/qcom/sm7475/marble/vpu20_4v.mbn'):

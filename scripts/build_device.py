@@ -314,6 +314,25 @@ def stock_launchd():
 # kernel only mounts xpc/ and bin/ overlays).
 BOARD_JOBS = ('marble.cellular', 'wifi.supplicant')
 
+# AppleAuthStore runtime components, staged from the worker build modules or
+# reused from prebuilt manifests. Host tests point this at a fixture tree.
+APPLE_AUTH_STAGING_ENV = 'MARBLE_APPLEAUTH_STAGING'
+APPLE_AUTH_STAGING = DEVICE / 'outputs/UniXNU_marble/build/first-boot/appleauth-impl'
+APPLE_AUTH_GROUPS = (
+    ('compat', 'apple_auth_store', {
+        'libunixnu_apple_auth_store.dylib': 'appleauth-lib/libunixnu_apple_auth_store.dylib',
+        'unixnu-anisetted': 'bin/unixnu-anisetted',
+        'org.unixnu.anisetted.plist': 'daemons/org.unixnu.anisetted.plist',
+    }, ('libunixnu_apple_auth_store.dylib', 'unixnu-anisetted', 'org.unixnu.anisetted.plist')),
+    ('daemons', 'apple_auth_daemons', {
+        'unixnu-nacd': 'bin/unixnu-nacd',
+        'unixnu-sapd': 'bin/unixnu-sapd',
+        'org.unixnu.nacd.plist': 'daemons/org.unixnu.nacd.plist',
+        'org.unixnu.sapd.plist': 'daemons/org.unixnu.sapd.plist',
+    }, ('unixnu-nacd', 'org.unixnu.nacd.plist')),
+)
+APPLE_AUTH_MACHO = ('appleauth-lib/libunixnu_apple_auth_store.dylib', 'bin/unixnu-anisetted',
+                    'bin/unixnu-nacd', 'bin/unixnu-sapd')
 
 def configure_jobs(data, bluetooth=False):
     cache = stock_launchd()
@@ -491,14 +510,81 @@ def trust_records(info, added):
     return {value + bytes([2, 0, 0, 0]) for value in hashes | added}
 
 
+def _apple_auth_artifact(folder, name, entry):
+    if not isinstance(entry, dict) or 'path' not in entry or 'sha256' not in entry:
+        raise ValueError(f'AppleAuthStore manifest entry incomplete: {name}')
+    path = Path(entry['path'])
+    if not path.is_absolute():
+        path = folder / path
+    if not path.is_file():
+        raise FileNotFoundError(f'AppleAuthStore artifact missing: {name} ({path})')
+    if digest(path) != entry['sha256']:
+        raise ValueError(f'AppleAuthStore artifact digest mismatch: {name} ({path})')
+    return path
+
+
+def _apple_auth_components(staging, group, module_name):
+    folder = staging / group
+    manifest_path = folder / 'manifest.json'
+    if manifest_path.is_file():
+        manifest = _read_json(manifest_path)
+    else:
+        import importlib
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError as exc:
+            raise RuntimeError(
+                f'AppleAuthStore manifest missing ({manifest_path}) and module {module_name} is unavailable'
+            ) from exc
+        manifest = module.build(folder)
+    components = manifest.get('components') if isinstance(manifest, dict) else None
+    if not isinstance(components, dict) or not components:
+        raise ValueError(f'Invalid AppleAuthStore manifest: {manifest_path}')
+    for name, entry in components.items():
+        _apple_auth_artifact(folder, name, entry)
+    return components
+
+
+def stage_apple_auth(files, added):
+    """Stage the AppleAuthStore components into the addon and trust their CDHashes."""
+    staging = Path(os.environ.get(APPLE_AUTH_STAGING_ENV) or APPLE_AUTH_STAGING)
+    for group, module_name, mapping, required in APPLE_AUTH_GROUPS:
+        components = _apple_auth_components(staging, group, module_name)
+        manifest_path = staging / group / 'manifest.json'
+        missing = [name for name in required if name not in components]
+        if missing:
+            raise ValueError(f'AppleAuthStore manifest missing components {missing}: {manifest_path}')
+        if len([name for name in ('unixnu-sapd', 'org.unixnu.sapd.plist') if name in components]) == 1:
+            raise ValueError(f'AppleAuthStore sapd binary and plist must be staged together: {manifest_path}')
+        for name, entry in sorted(components.items()):
+            if name not in mapping:
+                raise ValueError(f'Unexpected AppleAuthStore component {name}: {manifest_path}')
+            path = Path(entry['path'])
+            if not path.is_absolute():
+                path = staging / group / path
+            key = mapping[name]
+            if key in APPLE_AUTH_MACHO:
+                cdhash = entry.get('cdhash')
+                if not isinstance(cdhash, str) or len(cdhash) != 40:
+                    raise ValueError(f'AppleAuthStore component lacks a CDHash: {name}')
+                added.add(bytes.fromhex(cdhash))
+            files[key] = (0o644 if key.endswith('.plist') else 0o755, path.read_bytes())
+
+
 def require_runtime_files(files, bluetooth=False):
     """Check the board services that the packed runtime must carry."""
     required = {
         'bin/marble-cellular', 'bin/unixnu-wpa_supplicant',
         'daemons/org.unixnu.wifi.supplicant.plist',
+        'appleauth-lib/libunixnu_apple_auth_store.dylib',
+        'bin/unixnu-anisetted', 'bin/unixnu-nacd',
+        'daemons/org.unixnu.anisetted.plist', 'daemons/org.unixnu.nacd.plist',
         'wired-hal/MarbleHaptics.driver/MarbleHaptics',
         'wp-local/DefaultWallpapers~iphone.plist',
     }
+    # sapd is an optional fallback; require it only when either half was staged.
+    if {'bin/unixnu-sapd', 'daemons/org.unixnu.sapd.plist'} & files.keys():
+        required.update(('bin/unixnu-sapd', 'daemons/org.unixnu.sapd.plist'))
     if bluetooth:
         plugin = 'wired-hal/BTAudioHALPlugin.driver/'
         required.add(plugin + 'Info.plist')
@@ -574,6 +660,16 @@ def launchd_cache(files, info, bluetooth, added):
     cache = configure_jobs(files['xpc/launchd.plist'][1], bluetooth)
     from marble_ssh import install_ssh
     install_ssh(files, cache, added)
+    for key in sorted(files):
+        if not (key.startswith('daemons/org.unixnu.') and key.endswith('.plist')):
+            continue
+        target = '/System/Library/LaunchDaemons/' + Path(key).name
+        if target in cache['LaunchDaemons']:
+            continue
+        job = plistlib.loads(files[key][1])
+        if job.get('Label') != Path(key).stem:
+            raise ValueError(f'Unexpected launchd label in {key}')
+        cache['LaunchDaemons'][target] = job
     info['poster_providers'] = register_posters(cache, files)
     path = runtime/'launchd.plist'
     path.write_bytes(plistlib.dumps(cache,sort_keys=False))
@@ -647,6 +743,7 @@ def runtime_build(compiler, bluetooth=False):
             if key.startswith('haptics-hal/MarbleHaptics.driver/'):
                 files[key.replace('haptics-hal/', 'wired-hal/')] = entry
     stock_hal(files, bluetooth)
+    stage_apple_auth(files, resigned_added)
     require_runtime_files(files, bluetooth)
     retired = {bytes.fromhex(info['launchd_signature']['cdhash']),
                bytes.fromhex(info['phone_ui_cdhash']),
@@ -721,6 +818,7 @@ def runtime_source(compiler, bluetooth=False):
     video.stage(files)
     install_wallpapers(files, info)
     stock_hal(files, bluetooth)
+    stage_apple_auth(files, added)
     require_runtime_files(files, bluetooth)
     runtime_finish(files, info, compiler, bluetooth, added)
     write_owner(trust_records(info, added), info)
