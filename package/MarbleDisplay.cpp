@@ -560,7 +560,7 @@ void native_marble_display_start(void)
     data->release(); armio->release();
     IOService *display = native_legacy_display_allocate();
     if (!display || !display->init()) panic("MarbleDisplay: display initialization");
-    OSString *grant = OSString::withCString("backboardd,SpringBoard,mediaserverd");
+    OSString *grant = OSString::withCString("backboardd,SpringBoard,PosterBoard,audiomxd,mediaplaybackd,splashboardd");
     if (!grant || !display->setProperty("NativeSandboxGrantProcess", grant)) panic("MarbleDisplay: access policy");
     grant->release();
     // Report registered sources separately from board features with working providers.
