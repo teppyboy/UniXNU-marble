@@ -59,6 +59,7 @@ extern "C" void native_marble_hid_start(void)
         "<key>DeviceUsagePage</key><integer>65280</integer><key>DeviceUsage</key><integer>9</integer></dict><dict>"
         "<key>DeviceUsagePage</key><integer>65280</integer><key>DeviceUsage</key><integer>8</integer></dict><dict>"
         "<key>DeviceUsagePage</key><integer>32</integer><key>DeviceUsage</key><integer>65</integer></dict><dict>"
+        "<key>DeviceUsagePage</key><integer>32</integer><key>DeviceUsage</key><integer>18</integer></dict><dict>"
 #endif
         "<key>DeviceUsagePage</key><integer>13</integer>"
         "<key>DeviceUsage</key><integer>4</integer></dict><dict>"
