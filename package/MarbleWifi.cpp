@@ -57,6 +57,18 @@ void pin(Window &tlmm, unsigned gpio, uint32_t config, int level) {
     if (level >= 0) tlmm.write(gpio * 0x1000 + 4, level ? 2 : 0);
     tlmm.write(gpio * 0x1000, config);
 }
+void tlmmPinRaw(volatile uint32_t *tlmm, unsigned gpio, uint32_t config, int level) {
+    if (level >= 0) {
+        tlmm[(gpio * 0x1000 + 4) / 4] = level ? 2 : 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    tlmm[(gpio * 0x1000) / 4] = config;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+void wlanEnablePin(void *context) {
+    auto *tlmm = static_cast<Window *>(context);
+    pin(*tlmm, 80, 3u | (7u << 6) | (1u << 9), 1);
+}
 uint32_t halted(const Window &gcc) {
     uint32_t bits=0;
     for (unsigned i=0; i<sizeof(kBranches)/sizeof(kBranches[0]); ++i)
@@ -185,11 +197,10 @@ void run(void *arg, wait_result_t) {
     pin(tlmm,80,3u|(7u<<6)|(1u<<9),0);
     IOSleep(150);
     // QCA6490 requires XO asserted before WLAN_EN, then latched for 2–5 ms.
-    pin(tlmm,204,1u<<9,1);
-    IODelay(200);
-    pin(tlmm,80,3u|(7u<<6)|(1u<<9),1);
-    IOSleep(4);
-    pin(tlmm,204,1u<<9,0);
+    if (marble_wcn_xo_latch(MARBLE_WCN_WLAN, tlmm.va, wlanEnablePin, &tlmm, 4)) {
+        fail(StRails, EIO);
+        return;
+    }
     IOSleep(60);
     gcc.clear(0x62128,1u);
     if (!waitBits(gcc,0x7b004,1u<<31,1u<<31,10)) {fail(StClocks,ETIMEDOUT); return;}
@@ -252,7 +263,9 @@ void run(void *arg, wait_result_t) {
 }
 namespace {
 IOLock *wcnPowerLock;
+unsigned wcnPowerRefs[2];
 unsigned wcnPowerOwners;
+unsigned wcnXoRefs;
 bool wcnPowerReady;
 IOLock *wcnLock() {
     IOLock *created=IOLockAlloc();
@@ -272,7 +285,11 @@ extern "C" int marble_wcn_power_get(unsigned radio) {
     // Preserve the board rail setpoints and serialize the shared TCS0 votes.
     // A radio retains its supplies while the other radio changes state.
     if(!wcnPowerReady)wcnPowerReady=power();
-    if(wcnPowerReady)wcnPowerOwners|=1u<<radio;
+    if(wcnPowerReady) {
+        if(wcnPowerRefs[radio]==~0u){IOLockUnlock(gate);return EOVERFLOW;}
+        ++wcnPowerRefs[radio];
+        __atomic_store_n(&wcnPowerOwners,wcnPowerOwners|(1u<<radio),__ATOMIC_RELEASE);
+    }
     bool ready=wcnPowerReady;
     IOLockUnlock(gate);
     return ready?0:EIO;
@@ -281,11 +298,35 @@ extern "C" int marble_wcn_power_put(unsigned radio) {
     if(radio>MARBLE_WCN_BLUETOOTH)return EINVAL;
     IOLock *gate=__atomic_load_n(&wcnPowerLock,__ATOMIC_ACQUIRE);
     if(!gate)return 0;
-    IOLockLock(gate);wcnPowerOwners&=~(1u<<radio);IOLockUnlock(gate);
+    IOLockLock(gate);
+    if(wcnPowerRefs[radio]) {
+        if(--wcnPowerRefs[radio]==0)
+            __atomic_store_n(&wcnPowerOwners,wcnPowerOwners&~(1u<<radio),__ATOMIC_RELEASE);
+    }
+    IOLockUnlock(gate);
     return 0;
 }
 extern "C" unsigned marble_wcn_power_owners(void) {
     return __atomic_load_n(&wcnPowerOwners,__ATOMIC_ACQUIRE);
+}
+extern "C" int marble_wcn_xo_latch(unsigned radio, volatile unsigned int *tlmm,
+                                   marble_wcn_enable_fn enable, void *context,
+                                   unsigned hold_ms) {
+    if(radio>MARBLE_WCN_BLUETOOTH || !tlmm || !enable)return EINVAL;
+    IOLock *gate=__atomic_load_n(&wcnPowerLock,__ATOMIC_ACQUIRE);
+    if(!gate)gate=wcnLock();
+    if(!gate)return ENOMEM;
+    IOLockLock(gate);
+    if(!wcnPowerRefs[radio]){IOLockUnlock(gate);return EACCES;}
+    // Serialize the shared TLMM GPIO 204 (kXo) latch pulse across WLAN and BT
+    // so concurrent bring-up cannot truncate the other radio's XO hold window.
+    if(wcnXoRefs++==0)tlmmPinRaw(tlmm,204,1u<<9,1);
+    IODelay(200);
+    enable(context);
+    IOSleep(hold_ms);
+    if(--wcnXoRefs==0)tlmmPinRaw(tlmm,204,1u<<9,0);
+    IOLockUnlock(gate);
+    return 0;
 }
 extern "C" void marble_wifi_start(void) {
     unsigned stage=0;

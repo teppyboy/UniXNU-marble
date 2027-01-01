@@ -526,9 +526,9 @@ int powerOn() {
     if(!bt.wake_irq){e=armcpu_spi_share(240,rxIrq,nullptr);if(e)return -EIO;bt.wake_irq=true;}
     if(bt.log>=2){e=loopbackCheck();if(e)return e;}
     // Stock btpower asserts XO 100-200 us before BT_EN and holds it for 4-6 ms.
-    pin(kXo,1u<<9,1);IODelay(200);
-    pin(kBtEnable,kBtEnableCfg,1);IOSleep(5);
-    pin(kXo,1u<<9,0);IOSleep(60);
+    e=marble_wcn_xo_latch(MARBLE_WCN_BLUETOOTH,bt.tlmm.va,[](void *){pin(kBtEnable,kBtEnableCfg,1);},nullptr,5);
+    if(e)return -e;
+    IOSleep(60);
     for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,(1u<<2)|(gpio>=78?3u:1u));
     disarmRxWake();
     e=qbt_geni_start(&bt.geni);if(e)return e;
@@ -739,8 +739,7 @@ void processWatch(void *,wait_result_t) {
 }
 extern "C" void native_marble_bluetooth_start(void) {
     unsigned enabled=0;
-    if(!PE_parse_boot_argn("qbt",&enabled,sizeof(enabled)))
-        PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled));
+    PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled));
     if(!enabled)return;
     uint32_t expected=0;if(!__atomic_compare_exchange_n(&bt.started,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
     native_bluetooth_stats[0]=1;
