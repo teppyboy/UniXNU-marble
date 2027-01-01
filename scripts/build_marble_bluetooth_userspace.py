@@ -392,6 +392,8 @@ def main():
     if plistlib.loads(destination.read_bytes()) != cache:
         raise ValueError('Launchd cache serialization changed its contents')
     spec = importlib.util.spec_from_file_location('boot_runtime', DEVICE / 'shared/source/scripts/build-boot-runtime.py')
+    if spec is None or spec.loader is None:
+        raise ImportError('Cannot load build-boot-runtime.py')
     runtime = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(runtime)
     cache_signature = runtime.sign_launchd_cache(destination)
