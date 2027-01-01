@@ -2,12 +2,13 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 00000000..00000000 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -5739,6 +5739,20 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -5739,6 +5739,21 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		 * entirely safe, as we have a real process backing us.
  		 */
  		if (error) {
 +			static uint32_t spawn_fail_log_count;
 +			if (os_atomic_inc(&spawn_fail_log_count, relaxed) <= 32) {
++				extern void IOLog(const char *, ...);
 +				char spawn_path[128];
 +				size_t spawn_path_len = 0;
 +				if (UIO_SEG_IS_USER_SPACE(imgp->ip_seg)) {
@@ -17,7 +18,7 @@ index 00000000..00000000 100644
 +				} else {
 +					strlcpy(spawn_path, "<non-user>", sizeof(spawn_path));
 +				}
-+				printf("posix_spawn failed: pid=%d name=%s error=%d path=%s\n",
++				IOLog("posix_spawn failed: pid=%d name=%s error=%d path=%s\n",
 +				    proc_getpid(p), p->p_name, error, spawn_path);
 +			}
  			proc_list_lock();

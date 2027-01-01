@@ -1,0 +1,17 @@
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 00000000..00000000 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -1443,6 +1443,12 @@ update:
+ 		}
+ 		mp->mnt_kern_flag |= MNTK_WANTRDWR;
+ 	}
++	/* Userspace mount_apfs -u on '/' cannot pass MNT_UNION (EPERM in ___mac_mount);
++	 * preserve the kernel-established SystemOS union mount covering VROOT. */
++	if ((flags & MNT_UPDATE) && !kernelmount && (mp->mnt_flag & MNT_UNION) &&
++	    mp->mnt_vnodecovered != NULLVP && (mp->mnt_vnodecovered->v_flag & VROOT)) {
++		flags |= MNT_UNION;
++	}
+ 	mp->mnt_flag &= ~(MNT_NOSUID | MNT_NOEXEC | MNT_NODEV |
+ 	    MNT_SYNCHRONOUS | MNT_UNION | MNT_ASYNC |
+ 	    MNT_UNKNOWNPERMISSIONS | MNT_DONTBROWSE |
