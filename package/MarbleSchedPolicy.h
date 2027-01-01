@@ -420,9 +420,9 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
         } else if (dom_valid && domain_mc >= 106000) {
             pct = 50u - (uint32_t)(((uint64_t)(domain_mc - 106000) * 20ull) / 4000ull);
         } else if (dom_valid && domain_mc >= 95000) {
-            pct = 70u - (uint32_t)(((uint64_t)(domain_mc - 95000) * 20ull) / 11000ull);
+            pct = 58u - (uint32_t)(((uint64_t)(domain_mc - 95000) * 8ull) / 11000ull);
         } else if (dom_valid && domain_mc >= 85000) {
-            pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 85000) * 30ull) / 10000ull);
+            pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 85000) * 42ull) / 10000ull);
         }
         if (mem_thermal_active && pct > 85u) pct = 85u;
         if (sensor_fault && pct > MARBLE_THERM_D1_FAULT_PCT) pct = MARBLE_THERM_D1_FAULT_PCT;

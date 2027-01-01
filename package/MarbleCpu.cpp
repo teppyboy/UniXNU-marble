@@ -795,6 +795,8 @@ static void governorThread(void *, wait_result_t)
     unsigned primeUpStreak = 0, primeDownStreak = 0, l3UpStreak = 0;
     bool primeActive = false;
     bool primeThermPark = false;
+    uint64_t hotLogAccumNs = 0;
+    unsigned hotLogCount = 0;
     marble_quiet_state brightSt = {}, l3QuietSt = {};
     marble_mem_state memSt = {};
     marble_thermal_safety_state thermSt = {};
@@ -957,11 +959,13 @@ static void governorThread(void *, wait_result_t)
         }
         if (&marble_edge_prime_cpu && gPrimeCpuId >= 0) {
             const bool primeEmerg = (thermSt.emerg_latch[2] != 0u) || (thermSt.sensor_fault != 0u);
-            if (marble_thermal_valid_mc(d2Mc)) {
-                if (d2Mc >= 85000) primeThermPark = true;
-                else if (d2Mc < 80000) primeThermPark = false;
+            // d1 (A710) and d2 (X2) share the tsens0 die bank; park Prime when either
+            // big/prime cluster hits 85 C so X2 stops pouring heat into an already-hot d1.
+            if (marble_thermal_valid_mc(pHotMc)) {
+                if (pHotMc >= 85000) primeThermPark = true;
+                else if (pHotMc < 80000) primeThermPark = false;
             }
-            const bool primeHot = (marble_thermal_valid_mc(d2Mc) && d2Mc >= 75000) ||
+            const bool primeHot = (marble_thermal_valid_mc(pHotMc) && pHotMc >= 75000) ||
                                   (batC100 >= 4300);
             const bool allowPrime = onNow && !lpmOn && !gpuBound && !primeEmerg && !primeThermPark &&
                                     (!primeHot || utilPm[1] >= 750u);
@@ -1141,6 +1145,23 @@ static void governorThread(void *, wait_result_t)
         __atomic_store_n(&voteLock, 0u, __ATOMIC_RELEASE);
         ml_set_interrupts_enabled(interrupts);
 
+        if (hotLogCount < 16u &&
+            marble_thermal_any_hot(preTemps, memSt.mem_thermal_active) != 0) {
+            hotLogAccumNs += ns;
+            if (hotLogAccumNs >= 5000000000ull) {
+                hotLogAccumNs = 0;
+                ++hotLogCount;
+                IOLog("MarbleCPU: hot d0=%d d1=%d d2=%d gpu=%d ddr=%d cap=%u/%u/%u bat=%d park=%u prime=%d\n",
+                      d0Mc, d1Mc, d2Mc, gpuMc,
+                      __atomic_load_n(&marble_thermal_now[4], __ATOMIC_RELAXED),
+                      marble_cpu_thermal_diag[6] / 1000u,
+                      marble_cpu_thermal_diag[7] / 1000u,
+                      marble_cpu_thermal_diag[8] / 1000u,
+                      batC100, primeThermPark ? 1u : 0u, primeActive ? 1 : 0);
+            }
+        } else {
+            hotLogAccumNs = 0;
+        }
         if (!epssPostBootSnapshotLogged && frequencyRegisters) {
             uint64_t nowNs = 0;
             absolutetime_to_nanoseconds(now, &nowNs);
