@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Read one HackiOS camera frame (or a saved record on stdin), emit half-size BGRA.
 #include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -11,8 +13,28 @@ static bool valid_header(const struct hakios_camera_frame *h)
 {
     return !memcmp(h->magic, HAKIOS_CAMERA_MAGIC, 8) && h->header_bytes == sizeof(*h) &&
            h->sensor < sizeof(marble_camera_routes)/sizeof(marble_camera_routes[0]) &&
-           h->sequence && isp_frame_readable(h) && h->width <= 8192 && h->height <= 8192 &&
+           h->sequence && h->bayer <= 3 && h->black < 1023 &&
+           h->width && h->height && !(h->width & 1u) && !(h->height & 1u) && h->stride &&
+           isp_frame_readable(h) && h->width <= 8192 && h->height <= 8192 &&
            (uint64_t)h->stride * h->height <= (64u << 20);
+}
+
+static bool read_exact(int fd, void *buffer, size_t bytes, bool from_stdin)
+{
+    uint8_t *p = (uint8_t *)buffer;
+    size_t done = 0;
+    while (done < bytes) {
+        if (from_stdin) {
+            const size_t got = fread(p + done, 1, bytes - done, stdin);
+            if (!got) return false;
+            done += got;
+        } else {
+            const ssize_t got = read(fd, p + done, bytes - done);
+            if (got <= 0) return false;
+            done += (size_t)got;
+        }
+    }
+    return true;
 }
 
 int main(int argc, char **argv)
@@ -24,8 +46,7 @@ int main(int argc, char **argv)
     int fd = argc == 1 ? open(HAKIOS_CAMERA_DEVICE, O_RDONLY) : STDIN_FILENO;
     if (fd < 0) { perror(HAKIOS_CAMERA_DEVICE); return 1; }
     struct hakios_camera_frame h;
-    bool complete = argc == 1 ? read(fd, &h, sizeof(h)) == sizeof(h)
-                              : fread(&h, 1, sizeof(h), stdin) == sizeof(h);
+    bool complete = read_exact(fd, &h, sizeof(h), argc != 1);
     if (!complete || !valid_header(&h)) {
         if (argc == 1) close(fd);
         fputs("Invalid or unavailable RAW10 header\n", stderr);
@@ -37,12 +58,12 @@ int main(int argc, char **argv)
     int result = 1;
     if (argc == 1) {
         // Every device read starts a new record. A second opener can change modes.
-        if (read(fd, frame, size) != (ssize_t)size || !valid_header(frame) ||
+        if (!read_exact(fd, frame, size, false) || !valid_header(frame) ||
             frame->sensor != h.sensor || frame->width != h.width || frame->height != h.height ||
-            frame->stride != h.stride) goto done;
+            frame->stride != h.stride || frame->bayer != h.bayer || frame->black != h.black) goto done;
     } else {
         *frame = h;
-        if (fread(frame + 1, 1, size - sizeof(h), stdin) != size - sizeof(h)) goto done;
+        if (!read_exact(fd, frame + 1, size - sizeof(h), true)) goto done;
     }
     const unsigned width = h.width / 2, height = h.height / 2;
     size_t bytes = (size_t)width * height * 4;

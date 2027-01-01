@@ -1,10 +1,14 @@
 """Check marble's RAW10 preview adapter against the real HackiOS ISP."""
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 repo = Path(__file__).resolve().parents[2]
 isp = repo.parent / 'hackios/components/camera/src'
+if not isp.is_dir():
+    print(f'SKIP camera_isp: sibling HackiOS checkout missing at {isp}')
+    sys.exit(0)
 with tempfile.TemporaryDirectory() as tmp:
     binary = Path(tmp)/'camera'
     subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror',

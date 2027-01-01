@@ -10,7 +10,9 @@ static inline bool marble_preview(const struct isp *isp, const struct hakios_cam
 {
     if (!isp || !frame || !raw || !bgra || memcmp(frame->magic, HAKIOS_CAMERA_MAGIC, 8) ||
         frame->header_bytes != sizeof(*frame) || frame->bayer > 3 || frame->black >= 1023 ||
-        !isp_frame_readable(frame) || frame->width > 8192 || frame->height > 8192 ||
+        !isp_frame_readable(frame) || !frame->width || !frame->height ||
+        (frame->width & 1u) || (frame->height & 1u) || !frame->stride ||
+        frame->width > 8192 || frame->height > 8192 ||
         frame->height > bytes / frame->stride || !width || !height || width > 8192 || height > 8192 ||
         height > capacity / (width * 4u))
         return false;
