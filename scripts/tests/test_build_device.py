@@ -28,13 +28,17 @@ class BuildParsing(unittest.TestCase):
             work.mkdir()
             stale = work / 'libMarbleBoot.a'
             stale.write_bytes(b'stale')
+            stage = work / 'stage'
+            stage.mkdir()
             with patch.object(build, 'INPUTS', inputs), patch.object(build, 'work', work):
                 build._seed_archives()
-                self.assertFalse(stale.exists())
+                self.assertEqual(stale.read_bytes(), b'stale')
+                staged = build._prepare_staged_archive('libMarbleBoot.a', stage)
+                self.assertFalse(staged.exists())
                 obj = work / 'unit.o'
                 subprocess.run(['cc', '-x', 'c', '-c', '-', '-o', obj], input=b'int unit;', check=True)
-                build.board.archive_replace(work / 'libMarbleBoot.a', [obj])
-                members = subprocess.check_output(['ar', 't', work / 'libMarbleBoot.a'], text=True).splitlines()
+                build.board.archive_replace(staged, [obj])
+                members = subprocess.check_output(['ar', 't', staged], text=True).splitlines()
                 self.assertIn('unit.o', members)
 
     def test_boot_seed_resets_archive(self):
@@ -46,9 +50,13 @@ class BuildParsing(unittest.TestCase):
             seed.write_bytes(b'seed')
             target = work / 'libMarbleBoot.a'
             target.write_bytes(b'stale')
+            stage = work / 'stage'
+            stage.mkdir()
             with patch.object(build, 'INPUTS', inputs), patch.object(build, 'work', work):
                 build._seed_archives()
-            self.assertEqual(target.read_bytes(), b'seed')
+                self.assertEqual(target.read_bytes(), b'stale')
+                staged = build._prepare_staged_archive('libMarbleBoot.a', stage)
+            self.assertEqual(staged.read_bytes(), b'seed')
 
     def test_invalid_resigned_hash(self):
         old = 'CDHash=' + 'a' * 40 + '\nIdentifier=test\nPage size=4096'

@@ -50,18 +50,21 @@ system = OS_VOLUME
 
 
 def _seed_archives():
-    boot = INPUTS / 'kernel/libMarbleBoot.a'
-    target = work / 'libMarbleBoot.a'
-    if boot.is_file():
-        shutil.copy2(boot, target)
-    else:
-        target.unlink(missing_ok=True)
     for src in (INPUTS/'kernel').glob('lib*.a'):
         if src.name == 'libMarbleBoot.a':
             continue
         dst = work / src.name
         if not dst.is_file() or src.stat().st_mtime_ns > dst.stat().st_mtime_ns:
             shutil.copy2(src, dst)
+
+
+def _prepare_staged_archive(name, stage_dir):
+    """Seed a temporary archive path so a failed rebuild never clobbers work/name."""
+    dst = stage_dir / name
+    seed = INPUTS / 'kernel' / name
+    if seed.is_file():
+        shutil.copy2(seed, dst)
+    return dst
 
 def poster_provider_table(out=None):
     out = Path(out or work)
@@ -177,10 +180,15 @@ def kernel_build(bluetooth=False):
         abi_mod.assemble(source, obj)
         objects.append(obj)
     objects.extend(stock_bindings(abi_mod, 'marble-boot'))
-    board.archive_replace(work / 'libMarbleBoot.a', objects)
     firmware = build_firmware(INPUTS / 'firmware/adsp2.mbn', INPUTS / 'firmware',
                               work / 'marble-firmware.o')
-    board.archive_replace(work / 'libMarbleBoot.a', [firmware])
+    # Build libMarbleBoot.a in a staging directory and atomically replace only on success.
+    # Never delete a previously valid libMarbleBoot.a when staging or compilation fails.
+    with tempfile.TemporaryDirectory(prefix='archive-stage-', dir=work) as td:
+        staged_boot = _prepare_staged_archive('libMarbleBoot.a', Path(td))
+        board.archive_replace(staged_boot, objects)
+        board.archive_replace(staged_boot, [firmware])
+        os.replace(staged_boot, work / 'libMarbleBoot.a')
     storage_pairs = storage_units()
     board.check_units(storage_pairs)
     with ThreadPoolExecutor(max_workers=8) as pool:

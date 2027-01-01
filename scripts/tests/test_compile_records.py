@@ -267,6 +267,8 @@ class CompileRecords(unittest.TestCase):
         (sdk / 'sensor-work/registry/vendor.bin').write_bytes(b'\x01')
         qcom = self.root / 'qcom'
         qcom.mkdir()
+        sdx = self.root / 'sdx'
+        (sdx / '.git').mkdir(parents=True)
         xigua = self.root / 'xigua'
         xigua.mkdir()
         (xigua / 'A.inc').write_text('wrong bytes')
@@ -282,7 +284,8 @@ class CompileRecords(unittest.TestCase):
                              lambda target: None), \
                 patch.object(marble_xigua, 'qcom_source', return_value=qcom), \
                 patch.object(marble_xigua, 'MANIFEST', manifest), \
-                patch.dict(os.environ, {'MARBLE_XIGUA': str(xigua)}), \
+                patch.object(marble_xigua.subprocess, 'check_output', return_value=b''), \
+                patch.dict(os.environ, {'MARBLE_XIGUA': str(xigua), 'MARBLE_SDX70': str(sdx)}), \
                 self.assertRaisesRegex(ValueError, 'Unexpected or missing input'):
             build.stage_kernel_inputs(out, voice)
 
