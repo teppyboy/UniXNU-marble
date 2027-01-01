@@ -37,6 +37,7 @@ static uint64_t anchor, clockSeed = 1;
 static double ticksPerFrame;
 static int endpoint = -1;
 static int speakerEndpoint = -1;
+static Boolean actuatorQuiet = true;
 static _Atomic float speakerVolume = 1.0f;
 static _Atomic UInt32 speakerMuted = 0;
 static float speakerScalarToDb(float s) { s = fminf(1.0f, fmaxf(0.0f, s)); return -48.0f + 48.0f * s; }
@@ -142,10 +143,20 @@ static void resolveHostActuatorTick(void *context) {
         UInt32 size = sizeof(resolved);
         AudioObjectPropertyAddress a = {'uidd', kAudioObjectPropertyScopeGlobal, 0};
         if (!getProp(1, &a, sizeof(uid), &uid, &size, &resolved) && resolved) {
-            atomic_store(&hostActuatorID, resolved);
-            if (host && host->PropertiesChanged) {
-                const AudioObjectPropertyAddress changed = {'dacp', kAudioObjectPropertyScopeGlobal, 0};
-                host->PropertiesChanged(host, kActuator, 1, &changed);
+            // On 24C101 there is no VirtualAudio.driver, so UID lookup resolves
+            // back to our own kActuator. Never bind 'dacp' to ourselves.
+            CFStringRef mfr = NULL;
+            UInt32 mfrSize = sizeof(mfr);
+            AudioObjectPropertyAddress ma = {kAudioObjectPropertyManufacturer, kAudioObjectPropertyScopeGlobal, 0};
+            Boolean isSelf = !getProp(resolved, &ma, 0, NULL, &mfrSize, &mfr) && mfr &&
+                CFGetTypeID(mfr) == CFStringGetTypeID() && CFEqual(mfr, CFSTR("Marble"));
+            if (mfr) CFRelease(mfr);
+            if (!isSelf) {
+                atomic_store(&hostActuatorID, resolved);
+                if (host && host->PropertiesChanged) {
+                    const AudioObjectPropertyAddress changed = {'dacp', kAudioObjectPropertyScopeGlobal, 0};
+                    host->PropertiesChanged(host, kActuator, 1, &changed);
+                }
             }
             return;
         }
@@ -556,7 +567,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
     int result = openEndpoint();
     if (!result && !users) {
         result = command(MARBLE_HAPTICS_START);
-        if (!result) { anchor = mach_absolute_time(); ++clockSeed; }
+        if (!result) { anchor = mach_absolute_time(); ++clockSeed; actuatorQuiet = true; }
     }
     if (!result) ++users;
     pthread_mutex_unlock(&lock);
@@ -580,7 +591,7 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     }
     pthread_mutex_lock(&lock);
     atomic_fetch_add(&diagnostics[7], 1);
-    if (users && !--users && endpoint >= 0) command(MARBLE_HAPTICS_STOP);
+    if (users && !--users && endpoint >= 0) { command(MARBLE_HAPTICS_STOP); actuatorQuiet = true; }
     pthread_mutex_unlock(&lock);
     return 0;
 }
@@ -679,15 +690,23 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         UInt32 count = frames - offset < 512 ? frames - offset : 512;
         packet.header.frames = count;
         packet.header.host_time = at + (uint64_t)(offset * ticksPerFrame);
+        unsigned packetPeak = 0;
         for (UInt32 i = 0; i < count; ++i) {
             float sample = input[offset + i];
-            packet.samples[i] = !isfinite(sample) ? 0 : sample >= 1 ? INT16_MAX : sample <= -1 ? INT16_MIN : (int16_t)(sample * 32767);
+            int16_t value = !isfinite(sample) ? 0 : sample >= 1 ? INT16_MAX : sample <= -1 ? INT16_MIN : (int16_t)(sample * 32767);
+            packet.samples[i] = value;
+            unsigned magnitude = (unsigned)(value < 0 ? -(int)value : (int)value);
+            if (magnitude > packetPeak) packetPeak = magnitude;
         }
+        // Skip redundant silent writes once the kernel actuator queue is already
+        // quiet; matches MarbleHapticsRuntime.cpp's amplitude threshold (128).
+        if (packetPeak < 128 && actuatorQuiet) continue;
         atomic_fetch_add(&diagnostics[3], 1);
         atomic_fetch_add(&diagnostics[4], count);
         for (UInt32 i = 0; i < count; ++i) if (packet.samples[i]) atomic_fetch_add(&diagnostics[6], 1);
         size_t bytes = sizeof(packet.header) + count * sizeof(int16_t);
         if (write(endpoint, &packet, bytes) != (ssize_t)bytes) { result = errno ? errno : EIO; atomic_store(&diagnostics[5], (uint32_t)result); break; }
+        actuatorQuiet = (packetPeak < 128);
     }
     pthread_mutex_unlock(&lock);
     return result ? kAudioHardwareUnspecifiedError : 0;
