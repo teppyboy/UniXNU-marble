@@ -35,5 +35,15 @@ int main(int argc,char **argv) {
         data[i]^=0xff;
     }
     assert(!archive.open(data.data(),data.size()-1));
-    std::cout<<"PASS 32 stock files, exact paths, invalid offsets, names and truncation\n";
+    assert(archive.open(data.data(),data.size()));
+    // SM7475 magnetometer vendor config exists in the in-repo archive.
+    for (const char *path : {"/vendor/etc/sensors/config/qmc6308_0.json",
+                             "/vendor/etc/sensors/config/sm7475_qmc6308_0.json"}) {
+        assert(archive.lookup(path, strlen(path), file) && file.size);
+        const std::string body((const char *)file.data, file.size);
+        assert(body.find("qmc630x") != std::string::npos);
+        assert(body.find("\"591\"") != std::string::npos);
+        assert(body.find("mag") != std::string::npos);
+    }
+    std::cout<<"PASS 32 stock files, exact paths, invalid offsets, names, truncation and magnetometer config\n";
 }

@@ -80,7 +80,7 @@ static ParsedDesc parseDescriptor(const uint8_t *desc, unsigned len) {
 int main() {
     assert(axis(0,9807)==-1000 && axis(0,-9807)==1000 && axis(0,0)==0);
     assert(axis(0,INT32_MIN)==32767 && axis(1,INT32_MAX)==32767 && axis(1,-1024)==-1024);
-    uint32_t s[115]={};s[16]=1;s[28]=s[108]=15;
+    uint32_t s[124]={};s[16]=1;s[28]=s[108]=31;
     int32_t out[3]={};uint64_t t=0;
     for (unsigned i=0;i<4;++i) {
         auto *p=s+80+i*7;
@@ -97,12 +97,37 @@ int main() {
         p[0]=3;assert(!decode(i,s,0,t,out));p[0]=4;
         p[3]=0;assert(!decode(i,s,0,t,out));
     }
-    for (unsigned i = 0; i < 4; ++i) {
+    // Magnetometer uses the fifth sample slot at words 115..121.
+    {
+        auto *p=s+115;
+        p[0]=2;p[1]=200;p[2]=1;p[3]=(1025u<<8)|3;
+        p[4]=125;p[5]=uint32_t(-250);p[6]=7;
+        s[32+16]=1;
+        assert(decode(4,s,0,t,out) && t==(1ull<<32)+200);
+        assert(out[0]==125 && out[1]==-250 && out[2]==7);
+        uint8_t bytes[6]={};encode(4,out,bytes);
+        int16_t xyz[3];memcpy(xyz,bytes,6);
+        assert(xyz[0]==125 && xyz[1]==-250 && xyz[2]==7);
+        s[108]=15;
+        assert(!decode(4,s,0,t,out));
+        s[108]=31;
+    }
+    const unsigned specCount = sizeof(specs)/sizeof(specs[0]);
+    assert(specCount == 5);
+    for (unsigned i = 0; i < specCount; ++i) {
         ParsedDesc pd = parseDescriptor(specs[i].desc, specs[i].len);
         assert(pd.balanced && pd.depth == 0);
         assert(pd.appUsagePage == specs[i].page && pd.appUsage == specs[i].usage);
         assert(pd.totalInputBits == specs[i].bytes * 8u);
     }
+    ParsedDesc mp = parseDescriptor(specs[4].desc, specs[4].len);
+    assert(mp.appUsagePage == 0x20 && mp.appUsage == 0x83 && mp.totalInputBits == 48);
+    assert(mp.inputs.size() == 1 && mp.inputs[0].reportSize == 16 &&
+           mp.inputs[0].reportCount == 3 && mp.inputs[0].usagePage == 0x20);
+    assert(!alsBridgeAllowsSample(true, true, false));
+    assert(alsBridgeAllowsSample(true, true, true));
+    assert(alsBridgeAllowsSample(false, true, false));
+    assert(!alsBridgeAllowsSample(true, false, false));
     // Verify 24B119 IOHIDEventDriver ("HID SensorEvent Driver") personality and
     // IOHIDProximityElementProcessor match: Physical 0x20/0x12 containing a
     // 1-bit Input(Data,Var,Abs) 0x20/0x04B4 (HumanTouchState) button element.

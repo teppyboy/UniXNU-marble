@@ -25,16 +25,16 @@ char native_qrtr_text[96];
  * late allocations, while the collector needs stable symbols it can read
  * from retained kernel memory. */
 volatile int32_t native_ssc_stats[16];
-volatile int32_t native_ssc_samples[28];
+volatile int32_t native_ssc_samples[35];
 
 enum {kLocalNode = 1, kLocatorPort = 1};
-enum {kSscPort = 2, kSensorCount = 4};
+enum {kSscPort = 2, kSensorCount = 5};
 
 /* SSC discovery and diagnostic subscription telemetry. It is deliberately separate from the QRTR counters so a
  * failed or absent SLPI cannot make the existing audio locator look healthy. */
 struct MarbleSscPublication {
     uint32_t generation;
-    uint32_t words[115]; /* original 80 words, four samples, requests, service count */
+    uint32_t words[124]; /* original 80 words, five samples, requests, rates and streams */
 };
 #if !defined(KERNEL)
 static struct MarbleSscPublication gHostSscPublication;
@@ -68,13 +68,14 @@ static int copy_snapshot(uint32_t *out, unsigned count)
 }
 
 int marble_ssc_snapshot(uint32_t *out) { return copy_snapshot(out, 80); }
-int marble_ssc_diagnostics(uint32_t *out) { return copy_snapshot(out, 115); }
+int marble_ssc_diagnostics(uint32_t *out) { return copy_snapshot(out, 124); }
 
 int marble_ssc_samples_copy(int32_t *out)
 {
-    uint32_t snapshot[115];
+    uint32_t snapshot[124];
     if (!out || !marble_ssc_diagnostics(snapshot)) return 0;
     memcpy(out, snapshot + 80, 28 * sizeof(*out));
+    memcpy(out + 28, snapshot + 115, 7 * sizeof(*out));
     return 1;
 }
 
@@ -91,8 +92,11 @@ void marble_ssc_display_power(int on) {
 }
 
 struct SensorQuery { const char *name; uint8_t asked; uint8_t attr, requested, displayOn; MarbleSscSuid suid; uint32_t rate, stream; };
+// The vendor archive ships config/sm7475_qmc6308_0.json (owner qmc630x,
+// soc_id 591, I2C bus 2 address 0x2c, IRQ 119), whose sensor data type is "mag".
 static struct SensorQuery gSensors[kSensorCount] = {
     {.name="accel"}, {.name="gyro"}, {.name="ambient_light"}, {.name="proximity"},
+    {.name="mag"},
 };
 static uint16_t gSscTxn;
 // QcomQshSensors e8166f67 uses the SLPI pickup on-change sensor while
@@ -101,6 +105,8 @@ static struct SensorQuery pickup = {.name="pickup"};
 static uint16_t pickupTxn;
 static uint64_t pickupTicks;
 static int pickupPending, pickupReady, pickupFailed, accelPaused;
+enum { kPickupMaxRetries = 3 };
+static unsigned pickupRetries;
 volatile uint32_t marble_pickup_stats[8]; // found, enabled, paused, events, lifts, errors, changes, display
 extern void marble_motion_notify(void) __attribute__((weak_import));
 static void pickupChanged(void) {
@@ -114,6 +120,8 @@ static void pickupChanged(void) {
 static void pickupError(void) {
     pickupPending = pickupReady = 0;
     pickupFailed = 1;
+    pickup.requested = 0;
+    if (pickupRetries < kPickupMaxRetries) ++pickupRetries;
     marble_pickup_stats[5]++;
     pickupChanged();
 }
@@ -295,7 +303,7 @@ static void sync_light(struct SensorQuery *q, unsigned i, int on)
 {
     if (q->requested) {
         if (q->displayOn == on) return;
-    } else if (!on || !q->attr || !q->stream || native_ssc_stats[12] != 15) return;
+    } else if (!on || !q->attr || !q->stream || (native_ssc_stats[12] & 15) != 15) return;
 #if MARBLE_ALS_BRIDGE
     if (!q->requested && (q->stream != 1 || q->rate != 5000)) return;
 #endif
@@ -315,7 +323,7 @@ static void sync_light(struct SensorQuery *q, unsigned i, int on)
 
 static void light_query(void)
 {
-    if (!gCapture || native_ssc_stats[12] != 15) return;
+    if (!gCapture || (native_ssc_stats[12] & 15) != 15) return;
     for (unsigned i=0; i<kAuxLights; ++i) {
         struct SensorQuery *q=&gLightAux[i];
         volatile uint32_t *row=native_als_probe[i+1];
@@ -339,6 +347,7 @@ static void clear_queries(void)
     pickup = (struct SensorQuery){.name="pickup"};
     pickupTicks = 0;
     pickupPending = pickupReady = pickupFailed = accelPaused = 0;
+    pickupRetries = 0;
     pickupChanged();
     for (unsigned i = 0; i < kSensorCount; ++i) {
         reset_sensor(i);
@@ -394,7 +403,7 @@ static void ssc_send_queries(void)
         if (gCapture && sensor->attr && !sensor->requested) {
             const int on = __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE);
             if (i == 1 && !on) continue; // Display-on sync starts a late gyro.
-            int n = i < 2
+            int n = (i < 2 || i == 4)
                 ? marble_ssc_encode_enable_batched(sensor->suid,
                     on ? 100000u : 250000u,
                     ++gSscTxn, packet, sizeof packet)
@@ -423,7 +432,7 @@ void marble_ssc_sync_display(void)
     if (!gCapture || !peer_port) return;
     const int want = __atomic_load_n(&gDesiredDisplayOn, __ATOMIC_ACQUIRE);
     uint8_t packet[256];
-    if (!want && !pickupFailed && !pickup.requested && (pickup.suid.low || pickup.suid.high)) {
+    if (!want && pickupRetries < kPickupMaxRetries && !pickup.requested && (pickup.suid.low || pickup.suid.high)) {
         int n = marble_ssc_encode_enable(pickup.suid, 1, ++gSscTxn, packet, sizeof packet);
         if (n > 0 && !ssc_send(packet, (size_t)n)) {
             pickupTxn = gSscTxn;
@@ -447,6 +456,17 @@ void marble_ssc_sync_display(void)
         q->displayOn = want;
         if (!i && pause != accelPaused) { accelPaused = pause; pickupChanged(); }
     }
+    // Magnetometer follows display state like motion axes.
+    struct SensorQuery *mag = &gSensors[4];
+    if (mag->requested || (mag->attr && want)) {
+        if (!mag->requested || mag->displayOn != want) {
+            int n = !want
+                ? marble_ssc_encode_disable(mag->suid, ++gSscTxn, packet, sizeof packet)
+                : marble_ssc_encode_enable_batched(mag->suid, 100000u, ++gSscTxn, packet, sizeof packet);
+            if (n <= 0 || ssc_send(packet, (size_t)n)) native_ssc_stats[5]++;
+            else { mag->requested = 1; mag->displayOn = want; }
+        }
+    }
     // Keep the hub's pickup until acceleration is running again.
     if (want && pickup.requested && !accelPaused) {
         int n = marble_ssc_encode_disable(pickup.suid, ++gSscTxn, packet, sizeof packet);
@@ -464,7 +484,7 @@ void marble_ssc_sync_display(void)
 // default and full-list requests for missing SUIDs. Never re-enable live streams.
 void marble_ssc_probe(uint32_t *reply, uint32_t *found, uint32_t *round)
 {
-    if (gCapture && peer_port && gProbeRound < 30 && native_ssc_stats[12] != 15) {
+    if (gCapture && peer_port && gProbeRound < 30 && (native_ssc_stats[12] & 15) != 15) {
         uint8_t packet[256];
         ++gProbeRound;
         for (unsigned i = 0; i < 7; ++i) {
@@ -552,6 +572,13 @@ static void ssc_event(void *ctx, MarbleSscSuid source, uint32_t id, uint64_t tic
                 pickup.suid = next;
                 pickupTicks = 0;
                 pickup.requested = pickupReady = pickupPending = pickupFailed = 0;
+                pickupRetries = 0;
+                pickupChanged();
+            } else if (!(next.low || next.high)) {
+                // An empty lookup response must be retried a bounded number of
+                // times instead of leaving asked=1 forever.
+                if (pickupRetries < kPickupMaxRetries) { ++pickupRetries; pickup.asked = 0; }
+                else pickupFailed = 1;
                 pickupChanged();
             }
             return;
@@ -648,7 +675,7 @@ static void ssc_receive(void *context, QcomQrtr *q, uint32_t port, uint32_t node
         if (pickupPending && msg.transaction == pickupTxn) {
             pickupPending = 0;
             if (v[0] || v[1]) pickupError();
-            else {pickupReady = 1; pickupChanged();}
+            else {pickupReady = 1; pickupFailed = 0; pickupRetries = 0; pickupChanged();}
         }
         native_ssc_stats[9]++;
         if (v[0] || v[1]) native_ssc_stats[10] = v[2] | (v[3] << 8);
@@ -678,14 +705,18 @@ static void publish(void)
     for (unsigned i = 0; i < kSensorCount; ++i) mask |= (unsigned)gSensors[i].requested << i;
     for (unsigned i = 0; i < 28; ++i)
         __atomic_store_n(&gSscPublication->words[80+i], (uint32_t)native_ssc_samples[i], __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < 7; ++i)
+        __atomic_store_n(&gSscPublication->words[115+i], (uint32_t)native_ssc_samples[28+i], __ATOMIC_RELAXED);
     __atomic_store_n(&gSscPublication->words[108], mask, __ATOMIC_RELAXED);
     __atomic_store_n(&gSscPublication->words[109], sq ? sq->remote_count : 0, __ATOMIC_RELAXED);
     uint32_t streams = 0;
-    for (unsigned i = 0; i < kSensorCount; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
         __atomic_store_n(&gSscPublication->words[110+i], gSensors[i].rate, __ATOMIC_RELAXED);
         streams |= gSensors[i].stream << (8*i);
     }
     __atomic_store_n(&gSscPublication->words[114], streams, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSscPublication->words[122], gSensors[4].rate, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSscPublication->words[123], gSensors[4].stream, __ATOMIC_RELAXED);
     __atomic_fetch_add(&gSscPublication->generation, 1, __ATOMIC_RELEASE);
 #if defined(MARBLE_IOS27) && defined(KERNEL)
     // Coalesce gyro with the next acceleration report. Prox and ALS are immediate.

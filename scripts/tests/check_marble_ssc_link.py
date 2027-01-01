@@ -269,7 +269,7 @@ for name, data in frames.items():
         continue
     source += f'    uint8_t {name}[] = {{{",".join(map(str, data))}}};\n'
 source += r'''
-    uint32_t s[115];
+    uint32_t s[124];
     marble_ssc_enable_capture();
     marble_qrtr_start();
     marble_qrtr_slpi_start();
@@ -277,22 +277,22 @@ source += r'''
     assert(sent == 2 && announcements == 1 && queries == 0);
     assert(marble_ssc_snapshot(s) && s[22] == UINT32_MAX);
     RX(available); RX(available);
-    assert(queries == 4 && marble_ssc_snapshot(s) && s[48] == 400);
+    assert(queries == 5 && marble_ssc_snapshot(s) && s[48] == 400);
     RX(response); RX(broken); RX(foreign);
-    assert(marble_ssc_snapshot(s) && s[25] == 1 && s[20] == 2 && !s[28] && queries == 4);
+    assert(marble_ssc_snapshot(s) && s[25] == 1 && s[20] == 2 && !s[28] && queries == 5);
     RX(lookup); RX(lookup); RX(bad_attr); assert(marble_ssc_diagnostics(s) && !s[29]); RX(attr);
     assert(marble_ssc_diagnostics(s) && s[110] == 12500 && s[114] == 1);
     assert(marble_ssc_snapshot(s) && s[27] == 3 && s[28] == 1 && s[29] == 1);
-    assert(pickup_queries == 1 && queries == 6 && s[32] == 1 && s[33] == 0x12345678 && s[34] == 2 && s[35] == 1);
+    assert(pickup_queries == 1 && queries == 7 && s[32] == 1 && s[33] == 0x12345678 && s[34] == 2 && s[35] == 1);
     assert(s[24] == 1 && s[23] == 1 && s[19] == 4);
     RX(gyro_found); RX(ambient_light_found); RX(proximity_found);
 #if MARBLE_ALS_BRIDGE
     extern uint64_t marble_light_snapshot(void);
-    assert(queries == 13 && continuous == 2 && onchange == 2);
+    assert(queries == 14 && continuous == 2 && onchange == 2);
     RX(aux_found); RX(aux_wrong_rate); RX(aux_high);
-    assert(queries == 14 && !marble_light_snapshot());
+    assert(queries == 15 && !marble_light_snapshot());
     RX(aux_attr); RX(aux_attr); RX(aux_found);
-    assert(queries == 15 && continuous == 3 && onchange == 2);
+    assert(queries == 16 && continuous == 3 && onchange == 2);
     RX(aux_high);
     const uint64_t high = (UINT64_C(1)<<32) | 628450;
     assert(marble_light_snapshot() == high);
@@ -305,10 +305,10 @@ source += r'''
     RX(aux_removed); RX(aux_high);
     assert(!marble_light_snapshot());
     RX(aux_found); RX(aux_attr); RX(aux_high);
-    assert(marble_light_snapshot() && queries == 17);
+    assert(marble_light_snapshot() && queries == 18);
     const unsigned extra = 5;
 #else
-    assert(queries == 12 && continuous == 2 && onchange == 2);
+    assert(queries == 13 && continuous == 2 && onchange == 2);
     const unsigned extra = 0;
 #endif
     assert(marble_ssc_diagnostics(s) && s[108] == 15 && s[109] == 1);
@@ -329,21 +329,21 @@ source += r'''
 #endif
     assert(marble_ssc_diagnostics(s) && !s[108] && !s[83] && !s[104]);
     assert(marble_ssc_snapshot(s) && !s[28] && !s[29] && !s[32] && !s[48]);
-    RX(available); assert(queries == extra + 16); RX(lookup); RX(accel_event);
+    RX(available); assert(queries == extra + 18); RX(lookup); RX(accel_event);
     assert(marble_ssc_diagnostics(s) && s[108] == 1 && s[30] == 6 && s[84] == 1250);
-    channel.state(link_ctx,0); assert(marble_ssc_snapshot(s) && !s[16] && !s[48] && queries == extra + 18);
+    channel.state(link_ctx,0); assert(marble_ssc_snapshot(s) && !s[16] && !s[48] && queries == extra + 20);
     uint32_t reply,found,round;
     marble_ssc_probe(&reply,&found,&round);
-    assert(!reply && !found && !round && queries == extra + 18);
+    assert(!reply && !found && !round && queries == extra + 20);
     channel.state(link_ctx,1); RX(hello); RX(available); RX(lookup);
-    assert(pickup_queries == 3 && queries == extra + 24);
+    assert(pickup_queries == 3 && queries == extra + 27);
     marble_ssc_probe(&reply,&found,&round);
-    assert(!reply && !found && round == 1 && queries == extra + 30);
+    assert(!reply && !found && round == 1 && queries == extra + 33);
     RX(registry_probe); RX(resampler_probe); RX(timer_probe);
     marble_ssc_probe(&reply,&found,&round);
-    assert(reply == 7 && found == 6 && round == 2 && queries == extra + 34);
+    assert(reply == 7 && found == 6 && round == 2 && queries == extra + 37);
     for (unsigned i=0;i<40;++i) marble_ssc_probe(&reply,&found,&round);
-    assert(round == 30 && queries == extra + 34+28*4);
+    assert(round == 30 && queries == extra + 37+28*4);
     for (unsigned i=1;i<=60;++i) {
         if (!(i%5)) { RX(confirmed); assert(resumes == i/5); }
         else RX(response);

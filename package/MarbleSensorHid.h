@@ -13,9 +13,9 @@ inline int32_t axis(unsigned index,int32_t raw) {
     return int32_t(v>32767?32767:v< -32767?-32767:v);
 }
 inline bool decode(unsigned i, const uint32_t *s, uint64_t last, uint64_t &ticks, int32_t (&value)[3]) {
-    if (i>=4 || !s || s[16]!=1 || !(s[28]&s[108]&(1u<<i))) return false;
+    if (i>=5 || !s || s[16]!=1 || !(s[28]&s[108]&(1u<<i))) return false;
     const auto *uid=s+32+i*4;
-    const auto *v=s+80+i*7;
+    const auto *v=i<4?s+80+i*7:s+115;
     uint64_t time=uint64_t(v[2])<<32|v[1];
     if (!(uid[0]|uid[1]|uid[2]|uid[3]) || !v[0] || (v[0]&1) || time<=last) return false;
     if ((v[3]&255)!=(i==2?1u:3u)) return false;
@@ -49,15 +49,28 @@ constexpr uint8_t prox[]={
     0x0a,0xb4,4,0x15,0,0x25,1,0x75,1,0x95,1,0x81,2,
     0x75,7,0x95,1,0x81,3,
     0xc0,0xc0};
+// Sensor page (0x20) Compass 3D (0x83) with magnetic flux axes 0x0485..0x0487.
+// Unit exponent -3 leaves the SSC milli-Gauss value unscaled.
+constexpr uint8_t mag[]={
+    0x05,0x20,0x09,0x83,0xa1,1,
+    0x0a,0x85,4,0x0a,0x86,4,0x0a,0x87,4,0x16,1,0x80,0x26,0xff,0x7f,
+    0x36,1,0x80,0x46,0xff,0x7f,0x55,0x0d,0x75,16,0x95,3,0x81,2,0xc0};
 struct Spec { const char *name; const uint8_t *desc; unsigned len,bytes,usage,page; };
 constexpr Spec specs[]={
     {"Marble Accelerometer",accel,sizeof accel,6,3,0xff00},
     {"Marble Gyroscope",gyro,sizeof gyro,6,9,0xff00},
     {"Marble Ambient Light",light,sizeof light,4,0x41,0x20},
-    {"Marble Proximity",prox,sizeof prox,1,0x12,0x20}
+    {"Marble Proximity",prox,sizeof prox,1,0x12,0x20},
+    {"Marble Magnetometer",mag,sizeof mag,6,0x83,0x20}
 };
 inline void encode(unsigned i,const int32_t (&value)[3],uint8_t (&out)[6]) {
+    const bool perAxis=i==0 || i==1 || i==4;
     for(unsigned j=0;j<specs[i].bytes;j++)
-        out[j]=uint8_t(uint32_t(value[i<2?j/2:0])>>(8*(i<2?j%2:j)));
+        out[j]=uint8_t(uint32_t(value[perAxis?j/2:0])>>(8*(perAxis?j%2:j)));
+}
+// While the calibrated ALS bridge is compiled in, a screen-on standard
+// ambient_light sample is never exposed before the calibrated stream starts.
+inline bool alsBridgeAllowsSample(bool bridgeEnabled,bool screenOn,bool haveCalibrated) {
+    return !bridgeEnabled || (screenOn && haveCalibrated);
 }
 }
