@@ -3,12 +3,14 @@
 // voting aligned with UniXNU-fuxi (CpuFreqProbe + ThermalPolicy) and marble_live.dts.
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <arm/machine_routines.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "MarbleCpuIdlePolicy.h"
+#include "MarbleEpss.h"
 #include "MarbleGpuThermal.h"
 #include "MarbleSchedPolicy.h"
 #include "MarbleIpaBandwidth.h"
@@ -73,6 +75,8 @@ static void govKick()
 }
 
 static unsigned domainFrequency[3], domainState[3];
+static unsigned domainHwState[3], domainEnabled[3], domainHwMismatch[3];
+static uint32_t domainHwSettled;
 extern "C" {
 volatile uint32_t marble_cpu_l3[4];
 volatile uint32_t marble_cpu_screen_budget[8];
@@ -97,6 +101,9 @@ volatile int32_t marble_thermal_now[5] = {
 // [6..8] cap_khz[0..2], [9..11] lmh_clip_cnt[0..2],
 // [12] e_floor_khz, [13] bright_quiet, [14] l3_quiet, [15] tsens_ticks.
 volatile uint32_t marble_cpu_thermal_diag[16];
+// [0] emerg_mask (d0|d1|d2), [1] crit_streak, [2] shutdown_triggered,
+// [3] stale_streak, [4] sensor_fault, [5] hottest_zone, [6] peak_mc, [7] tsens_ready.
+volatile uint32_t marble_cpu_thermal_safety_diag[8];
 }
 
 static const unsigned kDomainCpuCount[3] = {4, 3, 1};
@@ -178,20 +185,20 @@ static constexpr uint64_t kCmdDbBase = 0x80860000ULL, kCmdDbSize = 0x20000ULL;
 
 extern "C" void native_marble_system_sleep_configure(void);
 
+static void epssDelayUs(void *, unsigned usec)
+{
+    IODelay(usec);
+}
+
 static void writeDomainPerf(volatile uint32_t *base, unsigned domain, unsigned state)
 {
-    auto *performance = &base[(domain + 1) * 0x400 + 0x320 / 4];
-    *performance = state;
-    if (domainDcvsCtrl[domain] & 1u) {
-        for (unsigned c = 1; c < kDomainCpuCount[domain]; ++c)
-            performance[c] = state;
-    }
+    marble_epss_write_vote(base, domain, domainDcvsCtrl[domain], kDomainCpuCount[domain], state);
 }
 
 static unsigned readDomainStateKHz(unsigned domain)
 {
     if (!frequencyRegisters || !(configuredDomains & (1u << domain))) return 0;
-    return (frequencyRegisters[(domain + 1) * 0x400 + 0x20 / 4] & 0xffu) * 19200u;
+    return marble_epss_read_hw_khz(frequencyRegisters, domain);
 }
 
 static unsigned votedKHzForState(unsigned domain, unsigned state)
@@ -216,13 +223,21 @@ static void voteDomainState(unsigned domain, unsigned state)
     if (!(configuredDomains & (1u << domain))) return;
     uint64_t before, after;
     __asm__ volatile("mrs %0,cntpct_el0" : "=r"(before));
-    voteRegisters[0x804 / 4 + domain] = state;
+    voteRegisters[kEpssPdmemVoteOff / 4 + domain] = state;
     writeDomainPerf(frequencyRegisters, domain, state);
     __asm__ volatile("dsb sy" ::: "memory");
-    const uint32_t readback = frequencyRegisters[(domain + 1) * 0x400 + 0x320 / 4];
-    __atomic_store_n(&domainState[domain], readback, __ATOMIC_RELAXED);
-    marble_cpu_idle_power[17 + domain] = readback;
-    marble_cpu_dvfs_diag[3 + domain] = votedKHzForState(domain, readback);
+    const MarbleEpssSample s = marble_epss_read_sample(frequencyRegisters, domain);
+    const uint32_t votedKHz = votedKHzForState(domain, s.vote_rb);
+    __atomic_store_n(&domainState[domain], s.vote_rb, __ATOMIC_RELAXED);
+    __atomic_store_n(&domainHwState[domain], s.hw_ratio, __ATOMIC_RELAXED);
+    __atomic_store_n(&domainEnabled[domain], s.en, __ATOMIC_RELAXED);
+    if (s.hw_ratio != 0u)
+        __atomic_fetch_or(&domainHwSettled, 1u << domain, __ATOMIC_RELAXED);
+    else if (s.vote_rb != 0u)
+        __atomic_fetch_add(&domainHwMismatch[domain], 1u, __ATOMIC_RELAXED);
+    marble_cpu_idle_power[17 + domain] = s.vote_rb;
+    marble_cpu_dvfs_diag[domain] = s.hw_khz;
+    marble_cpu_dvfs_diag[3 + domain] = votedKHz;
     __asm__ volatile("mrs %0,cntpct_el0" : "=r"(after));
     if (after - before > marble_cpu_idle_power[20 + domain])
         marble_cpu_idle_power[20 + domain] = after - before;
@@ -529,6 +544,49 @@ static void sampleTsens()
     ++marble_cpu_thermal_diag[15];
 }
 
+static volatile uint32_t gThermalShutdownInProgress = 0;
+
+static void emergencyThermalShutdown(const marble_thermal_safety_state &st, const int32_t temps[5])
+{
+    if (__atomic_exchange_n(&gThermalShutdownInProgress, 1u, __ATOMIC_ACQ_REL)) return;
+    static const char *const kZones[5] = {"d0", "d1", "d2", "gpu", "ddr"};
+    const char *zone = (st.hottest_zone < 5u) ? kZones[st.hottest_zone] : "unknown";
+
+    // Immediately shed CPU/L3 load to minimum safe operating points before halting.
+    if (&marble_edge_prime_cpu)
+        __atomic_store_n(&marble_edge_prime_cpu, -1, __ATOMIC_RELEASE);
+    for (unsigned d = 0; d < 3u; ++d) {
+        if (configuredDomains & (1u << d)) {
+            curLevelIdx[d] = 0u;
+            voteDomainState(d, minimumState[d]);
+        }
+    }
+    if (l3Available) {
+        l3CurIdx = 0u;
+        setL3State(l3Minimum, true);
+    }
+
+    const unsigned emergMask = (unsigned(st.emerg_latch[0]) << 0) |
+                               (unsigned(st.emerg_latch[1]) << 1) |
+                               (unsigned(st.emerg_latch[2]) << 2);
+    IOLog("MarbleCPU: EMERGENCY THERMAL SHUTDOWN zone=%s peak_mC=%d streak=%u emerg=%x temps=%d/%d/%d/%d/%d\n",
+          zone, st.peak_mc, st.crit_streak, emergMask,
+          temps[0], temps[1], temps[2], temps[3], temps[4]);
+
+    if (PE_halt_restart) {
+        PE_halt_restart(kPEHaltCPU);
+    }
+    // Fallback to PSCI 1.0 SYSTEM_OFF (arm,psci-1.0, smc) if PE_halt_restart returns or is unset.
+    register uint64_t x0 __asm__("x0") = 0x84000008ULL;
+    register uint64_t x1 __asm__("x1") = 0;
+    register uint64_t x2 __asm__("x2") = 0;
+    register uint64_t x3 __asm__("x3") = 0;
+    __asm__ volatile("smc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3) : "memory");
+    for (;;) {
+        __asm__ volatile("wfe");
+    }
+}
+
 static uint16_t bufLe16(const uint8_t *p) { return uint16_t(uint32_t(p[0]) | (uint32_t(p[1]) << 8)); }
 static uint32_t bufLe32(const uint8_t *p) { return uint32_t(bufLe16(p)) | (uint32_t(bufLe16(p + 2)) << 16); }
 
@@ -738,13 +796,25 @@ static void governorThread(void *, wait_result_t)
     bool primeActive = false;
     marble_quiet_state brightSt = {}, l3QuietSt = {};
     marble_mem_state memSt = {};
+    marble_thermal_safety_state thermSt = {};
     bool memInitAttempted = false;
     bool tsensInitAttempted = false;
     bool active = true;
     bool lastDisplayOn = true;
 
     for (;;) {
-        const unsigned sleepMs = !lastDisplayOn ? (gMemBcm.tier ? 128u : 500u) : (active ? 12u : 40u);
+        const bool anyEmergSleep = marble_thermal_any_emerg(&thermSt) != 0;
+        const int32_t sleepTemps[5] = {
+            __atomic_load_n(&marble_thermal_now[0], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[1], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[2], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[3], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[4], __ATOMIC_RELAXED),
+        };
+        const bool anyHotSleep = marble_thermal_any_hot(sleepTemps, memSt.mem_thermal_active) != 0;
+        unsigned sleepMs = !lastDisplayOn ? (gMemBcm.tier ? 128u : 500u) : (active ? 12u : 40u);
+        if (anyEmergSleep && sleepMs > 50u) sleepMs = 50u;
+        else if (anyHotSleep && sleepMs > 100u) sleepMs = 100u;
         govSleepMs(sleepMs);
         const uint64_t now = mach_absolute_time();
         const uint64_t dt = now - lastTick;
@@ -768,19 +838,54 @@ static void governorThread(void *, wait_result_t)
         }
         ++marble_cpu_mem_diag[9];
 
-        // Sample TSENS v2 every 250 ms (display on) / 1000 ms (display off).
+        // Sample TSENS v2 dynamically: 250 ms (display on), 1000 ms (display off),
+        // tightening to 100 ms when hot and 50 ms during emergency.
         tsensAccumNs += ns;
-        const uint64_t tsensPeriodNs = lastDisplayOn ? 250000000ull : 1000000000ull;
+        const int32_t preTemps[5] = {
+            __atomic_load_n(&marble_thermal_now[0], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[1], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[2], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[3], __ATOMIC_RELAXED),
+            __atomic_load_n(&marble_thermal_now[4], __ATOMIC_RELAXED),
+        };
+        const uint64_t tsensPeriodNs = marble_thermal_poll_period_ns(
+            lastDisplayOn ? 1 : 0,
+            marble_thermal_any_hot(preTemps, memSt.mem_thermal_active),
+            marble_thermal_any_emerg(&thermSt));
         if (!tsensInitAttempted) {
             tsensInitAttempted = true;
             (void)initTsens();
         }
-        if (gTsens.ready && tsensAccumNs >= tsensPeriodNs) {
+        if (tsensAccumNs >= tsensPeriodNs) {
             tsensAccumNs = 0;
-            sampleTsens();
-            marble_thermal_mem_update(&memSt.mem_thermal_active,
-                __atomic_load_n(&marble_thermal_now[4], __ATOMIC_RELAXED));
-            marble_cpu_thermal_diag[5] = uint32_t(memSt.mem_thermal_active);
+            if (gTsens.ready) {
+                sampleTsens();
+                marble_thermal_mem_update(&memSt.mem_thermal_active,
+                    __atomic_load_n(&marble_thermal_now[4], __ATOMIC_RELAXED));
+                marble_cpu_thermal_diag[5] = uint32_t(memSt.mem_thermal_active);
+            }
+            const int32_t curTemps[5] = {
+                __atomic_load_n(&marble_thermal_now[0], __ATOMIC_RELAXED),
+                __atomic_load_n(&marble_thermal_now[1], __ATOMIC_RELAXED),
+                __atomic_load_n(&marble_thermal_now[2], __ATOMIC_RELAXED),
+                __atomic_load_n(&marble_thermal_now[3], __ATOMIC_RELAXED),
+                __atomic_load_n(&marble_thermal_now[4], __ATOMIC_RELAXED),
+            };
+            const int mustShutdown = marble_thermal_safety_step(
+                &thermSt, gTsens.ready ? 1 : 0, curTemps);
+            marble_cpu_thermal_safety_diag[0] = (uint32_t(thermSt.emerg_latch[0]) << 0) |
+                                                (uint32_t(thermSt.emerg_latch[1]) << 1) |
+                                                (uint32_t(thermSt.emerg_latch[2]) << 2);
+            marble_cpu_thermal_safety_diag[1] = thermSt.crit_streak;
+            marble_cpu_thermal_safety_diag[2] = thermSt.shutdown_triggered;
+            marble_cpu_thermal_safety_diag[3] = thermSt.stale_streak;
+            marble_cpu_thermal_safety_diag[4] = thermSt.sensor_fault;
+            marble_cpu_thermal_safety_diag[5] = thermSt.hottest_zone;
+            marble_cpu_thermal_safety_diag[6] = uint32_t(thermSt.peak_mc);
+            marble_cpu_thermal_safety_diag[7] = gTsens.ready ? 1u : 0u;
+            if (mustShutdown) {
+                emergencyThermalShutdown(thermSt, curTemps);
+            }
         }
 
         const int32_t d0Mc = __atomic_load_n(&marble_thermal_now[0], __ATOMIC_RELAXED);
@@ -811,7 +916,8 @@ static void governorThread(void *, wait_result_t)
         // FEAS GPU-bound safeguard: when GPU is heavily busy and A710 has headroom,
         // keep Prime X2 parked so CPU stops stealing thermal/power budget from the GPU.
         const bool gpuBound = (gpuBusyPm >= 550u) && (utilPm[1] < 500u);
-        const int32_t batC100 = native_battery_stats[4];
+        const int32_t batC100 = marble_effective_bat_c100(
+            native_battery_stats[4], native_battery_stats[5]);
         const bool lpmOn = (&marble_low_power_mode &&
                             __atomic_load_n(&marble_low_power_mode, __ATOMIC_RELAXED) != 0u);
         const bool touchOn = touchBoostActive() && !lpmOn;
@@ -848,9 +954,11 @@ static void governorThread(void *, wait_result_t)
             if (curPrime >= 0) gPrimeCpuId = curPrime;
         }
         if (&marble_edge_prime_cpu && gPrimeCpuId >= 0) {
-            const bool primeHot = (d2Mc != MARBLE_THERM_NONE && d2Mc >= 75000) ||
+            const bool primeEmerg = (thermSt.emerg_latch[2] != 0u) || (thermSt.sensor_fault != 0u);
+            const bool primeHot = (marble_thermal_valid_mc(d2Mc) && d2Mc >= 75000) ||
                                   (batC100 >= 4300);
-            const bool allowPrime = onNow && !lpmOn && !gpuBound && (!primeHot || utilPm[1] >= 750u);
+            const bool allowPrime = onNow && !lpmOn && !gpuBound && !primeEmerg &&
+                                    (!primeHot || utilPm[1] >= 750u);
             if (!allowPrime) {
                 primeActive = false;
                 primeUpStreak = 0;
@@ -904,9 +1012,12 @@ static void governorThread(void *, wait_result_t)
             const DomainLevels &l = domLevels[d];
             if (!l.count || !(configuredDomains & (1u << d))) continue;
             const uint32_t nonTurboMax = l.khz[l.count - 1u];
-            uint32_t capKHz = marble_thermal_domain_cap_khz(
-                d, nonTurboMax, effEFloor, domMc[d], pHotMc,
-                memSt.mem_thermal_active, onNow ? 1 : 0);
+            const int domEmerg = thermSt.emerg_latch[d] != 0u;
+            const int domFault = thermSt.sensor_fault != 0u;
+            const uint32_t effEFloorDom = (domEmerg || domFault) ? 0u : effEFloor;
+            uint32_t capKHz = marble_thermal_domain_cap_khz_ex(
+                d, nonTurboMax, effEFloorDom, domMc[d], pHotMc,
+                memSt.mem_thermal_active, onNow ? 1 : 0, domEmerg, domFault);
             // Apply SM7475 skin-proxy thermal ceiling (Little cluster excluded).
             const uint32_t skinCap = marble_skin_domain_cap_khz(d, batC100, nonTurboMax);
             if (skinCap < capKHz) capKHz = skinCap;
@@ -925,7 +1036,7 @@ static void governorThread(void *, wait_result_t)
                     ++marble_cpu_thermal_diag[9 + d];
             }
             if (!dvfsEnabled && onNow) {
-                const unsigned maxIdx = marble_effective_max_index(l.khz, l.count, d, capKHz, effEFloor);
+                const unsigned maxIdx = marble_effective_max_index(l.khz, l.count, d, capKHz, effEFloorDom);
                 if (curLevelIdx[d] != maxIdx) {
                     curLevelIdx[d] = maxIdx;
                     voteForDomain(d);
@@ -933,15 +1044,15 @@ static void governorThread(void *, wait_result_t)
                 needActive = true;
                 continue;
             }
-            const unsigned effMax = marble_effective_max_index(l.khz, l.count, d, capKHz, effEFloor);
+            const unsigned effMax = marble_effective_max_index(l.khz, l.count, d, capKHz, effEFloorDom);
             unsigned want = marble_cluster_target_index_ex(
                 l.khz, l.count, d, curLevelIdx[d], domainBusiestPm[d], effMax, (onNow && touchOn) ? 1 : 0);
             if (onNow && touchOn && !lpmOn) {
                 const uint32_t tFloor = touchFloorKHz(d);
                 while (want < effMax && l.khz[want] < tFloor) ++want;
             }
-            if (d == 0u && effEFloor > 0u && nonTurboMax >= 1500000u) {
-                while (want < effMax && l.khz[want] < effEFloor) ++want;
+            if (d == 0u && effEFloorDom > 0u && nonTurboMax >= 1500000u) {
+                while (want < effMax && l.khz[want] < effEFloorDom) ++want;
             }
             if (want > effMax) want = effMax;
             const bool urgentDrop = !onNow || curLevelIdx[d] > effMax;
@@ -1072,19 +1183,20 @@ extern "C" void native_marble_cpu_start(void) {
     auto *pdmem = reinterpret_cast<volatile uint32_t *>(voteMap->getVirtualAddress());
     const unsigned lutCoreCount = 4;
     for (unsigned domain = 0; domain < 3; ++domain) {
-        auto *registers = base + (domain + 1) * 0x400;
-        const uint32_t en = registers[0x0 / 4];
-        const uint32_t dcvs = registers[0xb0 / 4];
-        const uint32_t hwState = registers[0x20 / 4];
+        auto *registers = marble_epss_domain_regs(base, domain);
+        const uint32_t en = registers[kEpssEnableOff / 4];
+        const uint32_t dcvs = registers[kEpssDcvsCtrlOff / 4];
+        const uint32_t hwPreRaw = registers[kEpssHwStateOff / 4];
+        const uint32_t hwPreKHz = marble_epss_hw_khz(hwPreRaw);
         domainDcvsCtrl[domain] = dcvs;
         DomainLevels &lvl = domLevels[domain];
         lvl.count = 0;
-        unsigned previous = registers[0x320 / 4], selected = 0, best = 0, last = 0;
+        unsigned previous = registers[kEpssPerfStateOff / 4], selected = 0, best = 0, last = 0;
         unsigned floor = UINT32_MAX, floorState = 0, offFrequency = 0, offState = 0;
         unsigned maxAny = 0, maxAnyIdx = 0, maxAnyCore = 0, rowCount = 0;
         for (unsigned index = 0; index < 40; ++index) {
-            uint32_t row = registers[0x100 / 4 + index];
-            unsigned frequency = row >> 30 ? (row & 255) * 19200 : 300000;
+            uint32_t row = registers[kEpssLutOff / 4 + index];
+            unsigned frequency = row >> 30 ? (row & 255) * kEpssFreqStepKHz : 300000;
             unsigned coreCnt = (row >> 16) & 7;
             if (index && frequency == last) break;
             last = frequency;
@@ -1117,17 +1229,27 @@ extern "C" void native_marble_cpu_start(void) {
         const unsigned midTarget = best * 72 / 100;
         unsigned lowFreq = 0, lowIdx = floorState, midFreq = 0, midIdx = selected;
         for (unsigned index = 0; index < rowCount; ++index) {
-            uint32_t row = registers[0x100 / 4 + index];
+            uint32_t row = registers[kEpssLutOff / 4 + index];
             if (((row >> 16) & 7) != lutCoreCount) continue;
             unsigned frequency = domainLutKHz[domain][index];
             if (frequency <= lowTarget && frequency > lowFreq) { lowFreq = frequency; lowIdx = index; }
             if (frequency <= midTarget && frequency > midFreq) { midFreq = frequency; midIdx = index; }
         }
-        pdmem[0x804 / 4 + domain] = selected;
+        // marble_live.dts sets qcom,skip-enable-check on qcom,cpufreq-hw; do not
+        // write REG_ENABLE (0x0). Vote via pdmem/0x320 and verify hwState (0x20).
+        pdmem[kEpssPdmemVoteOff / 4 + domain] = selected;
         writeDomainPerf(base, domain, selected);
         __asm__ volatile("dsb sy" ::: "memory");
+        const MarbleEpssSample post = marble_epss_wait_hw_state(
+            base, domain, best, kEpssBootPollLimit, kEpssBootPollDelayUs, epssDelayUs, nullptr);
         domainFrequency[domain] = best;
-        domainState[domain] = registers[0x320 / 4];
+        domainState[domain] = post.vote_rb;
+        domainHwState[domain] = post.hw_ratio;
+        domainEnabled[domain] = post.en;
+        if (post.hw_ratio != 0u)
+            domainHwSettled |= 1u << domain;
+        else
+            ++domainHwMismatch[domain];
         configuredDomains |= 1u << domain;
         minimumState[domain] = floorState;
         lowState[domain] = lowIdx;
@@ -1139,11 +1261,18 @@ extern "C" void native_marble_cpu_start(void) {
         marble_cpu_idle_power[5 + domain] = floorState;
         marble_cpu_idle_power[8 + domain] = selected;
         marble_cpu_idle_power[17 + domain] = domainState[domain];
-        marble_cpu_dvfs_diag[3 + domain] = best;
-        const unsigned hwKHz = (hwState & 0xffu) * 19200u;
-        IOLog("MarbleCPU: domain=%u en=%u dcvs=%x hw=%u state=%u->%u freq=%u levels=%u maxAny=%u(i%u/c%u) rb=%u\n",
-            domain, en & 1u, dcvs, hwKHz, previous, selected, best,
-            lvl.count, maxAny, maxAnyIdx, maxAnyCore, registers[0x320 / 4]);
+        marble_cpu_dvfs_diag[domain] = post.hw_khz;
+        marble_cpu_dvfs_diag[3 + domain] = votedKHzForState(domain, post.vote_rb);
+        // voteRb= is requested PERF_STATE (0x320); rb= is actual hwState ratio (0x20 & 0xff).
+        IOLog("MarbleCPU: domain=%u en=%u->%u dcvs=%x hw=%u->%u state=%u->%u freq=%u levels=%u maxAny=%u(i%u/c%u) voteRb=%u rb=%u settled=%u polls=%u\n",
+            domain, en & 1u, post.en, dcvs, hwPreKHz, post.hw_khz, previous, selected, best,
+            lvl.count, maxAny, maxAnyIdx, maxAnyCore, post.vote_rb, post.hw_ratio,
+            post.converged ? 1u : 0u, post.polls);
+        if (!post.converged) {
+            IOLog("MarbleCPU: domain=%u hwState unsettled en=%u voteRb=%u hw=%u target=%u (%s)\n",
+                domain, post.en, post.vote_rb, post.hw_khz, best,
+                post.en ? "en=1 hw-not-at-target" : "en=0 skip-enable-check");
+        }
     }
     unsigned l3Index = 0, l3Frequency = 0, l3Previous = 0, l3Floor = UINT32_MAX;
     l3Levels.count = 0;
@@ -1232,12 +1361,21 @@ extern "C" void native_marble_cpu_start(void) {
 }
 
 extern "C" unsigned native_marble_cpu_report(char *out, unsigned cap) {
-    unsigned at = snprintf(out, cap, "CPU smp=%u secondaries=%u free_pages=%u kHz=%u/%u/%u states=%u/%u/%u\n",
+    unsigned at = snprintf(out, cap, "CPU smp=%u secondaries=%u free_pages=%u kHz=%u/%u/%u states=%u/%u/%u en=%u/%u/%u hw=%u/%u/%u mm=%u/%u/%u\n",
         armcpu_smp_requested, armcpu_smp_running, vm_page_free_count,
         domainFrequency[0], domainFrequency[1], domainFrequency[2],
         __atomic_load_n(&domainState[0], __ATOMIC_RELAXED),
         __atomic_load_n(&domainState[1], __ATOMIC_RELAXED),
-        __atomic_load_n(&domainState[2], __ATOMIC_RELAXED));
+        __atomic_load_n(&domainState[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainEnabled[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainEnabled[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainEnabled[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainHwState[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainHwState[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainHwState[2], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainHwMismatch[0], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainHwMismatch[1], __ATOMIC_RELAXED),
+        __atomic_load_n(&domainHwMismatch[2], __ATOMIC_RELAXED));
     for (unsigned core = 0; core < 8 && at + 100 < cap; ++core)
         at += snprintf(out + at, cap - at, "CPU%u step=%u failure=%u psci=%d timer=%u ipi=%u\n",
             core, armcpu_smp_step[core], armcpu_smp_fail[core], armcpu_smp_psci_rc[core],

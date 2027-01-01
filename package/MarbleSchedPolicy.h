@@ -8,9 +8,28 @@
 
 enum {
     MARBLE_THERM_NONE = (-2147483647 - 1),
-    MARBLE_THERM_DDR_TRIP_MC = 90000,   /* marble_live.dts ddr zone */
-    MARBLE_THERM_DDR_CLEAR_MC = 85000,  /* 5 C hysteresis */
-    MARBLE_THERM_GPU_CRIT_MC = 95000,   /* marble_live.dts gpuss-0 */
+    MARBLE_THERM_VALID_MIN_MC = -40000,   /* physical sensor sanity bound */
+    MARBLE_THERM_VALID_MAX_MC = 150000,   /* physical sensor sanity bound */
+    MARBLE_THERM_DDR_TRIP_MC = 90000,     /* marble_live.dts ddr0-config */
+    MARBLE_THERM_DDR_CLEAR_MC = 85000,    /* 5 C hysteresis (0x1388) */
+    MARBLE_THERM_GPU_CRIT_MC = 95000,     /* marble_live.dts gpuss-0/1 tj_cfg */
+    MARBLE_THERM_EMERG_MC = 110000,       /* marble_live.dts cpu*-emerg*-cfg (0x1adb0) */
+    MARBLE_THERM_EMERG_CLEAR_MC = 100000, /* 10 C hysteresis (0x2710) */
+    MARBLE_THERM_CRIT_SHUTDOWN_MC = 115000, /* marble_live.dts reset-mon-cfg (0x1c138) */
+    MARBLE_THERM_CRIT_CLEAR_MC = 110000,  /* 5 C hysteresis (0x1388) */
+    MARBLE_THERM_CRIT_SAMPLES = 3u,       /* sustained confirmation to reject glitches */
+    MARBLE_THERM_STALE_MAX_TICKS = 4u,    /* consecutive invalid polls -> sensor fault */
+    MARBLE_THERM_POLL_ON_NS = 250000000ull,
+    MARBLE_THERM_POLL_OFF_NS = 1000000000ull,
+    MARBLE_THERM_POLL_HOT_NS = 100000000ull,
+    MARBLE_THERM_POLL_EMERG_NS = 50000000ull,
+    MARBLE_THERM_BAT_FALLBACK_C100 = 5000, /* matches MarbleBattmgr.h pre-publish/invalid fallback */
+    MARBLE_THERM_D0_EMERG_PCT = 25u,      /* A510 min safe OPP floor at >=110 C */
+    MARBLE_THERM_D1_EMERG_PCT = 20u,      /* A710 min safe OPP floor at >=110 C */
+    MARBLE_THERM_D2_EMERG_PCT = 15u,      /* Prime X2 min safe OPP floor at >=110 C */
+    MARBLE_THERM_D0_FAULT_PCT = 66u,      /* fail-safe cap on TSENS fault/uninitialized */
+    MARBLE_THERM_D1_FAULT_PCT = 50u,
+    MARBLE_THERM_D2_FAULT_PCT = 40u,
     MARBLE_PANEL_OFF_D0_MAX_KHZ = 1132800u,
     MARBLE_PANEL_OFF_D1_MAX_KHZ = 1400000u,
     MARBLE_PANEL_OFF_D2_MAX_KHZ = 1500000u,
@@ -47,6 +66,127 @@ struct marble_mem_state {
     uint8_t hot_latch;
     int mem_thermal_active;
 };
+
+struct marble_thermal_safety_state {
+    uint8_t emerg_latch[3];
+    uint8_t crit_streak;
+    uint8_t shutdown_triggered;
+    uint8_t stale_streak;
+    uint8_t sensor_fault;
+    uint8_t hottest_zone;
+    int32_t peak_mc;
+};
+
+static inline int marble_thermal_valid_mc(int32_t mc)
+{
+    return (mc != MARBLE_THERM_NONE &&
+            mc >= MARBLE_THERM_VALID_MIN_MC &&
+            mc <= MARBLE_THERM_VALID_MAX_MC) ? 1 : 0;
+}
+
+static inline int32_t marble_effective_bat_c100(int32_t bat_c100, int32_t bat_flags)
+{
+    if ((bat_flags & 32) && bat_c100 > 0) return bat_c100;
+    if (bat_c100 > 0) return bat_c100;
+    return MARBLE_THERM_BAT_FALLBACK_C100;
+}
+
+static inline int marble_thermal_any_hot(const int32_t temps_mc[5], int mem_thermal_active)
+{
+    if (mem_thermal_active) return 1;
+    if (!temps_mc) return 0;
+    for (unsigned i = 0; i < 3u; ++i) {
+        if (marble_thermal_valid_mc(temps_mc[i]) && temps_mc[i] >= 95000) return 1;
+    }
+    if (marble_thermal_valid_mc(temps_mc[3]) && temps_mc[3] >= 90000) return 1;
+    if (marble_thermal_valid_mc(temps_mc[4]) && temps_mc[4] >= 85000) return 1;
+    return 0;
+}
+
+static inline int marble_thermal_any_emerg(const struct marble_thermal_safety_state *st)
+{
+    if (!st) return 0;
+    return (st->emerg_latch[0] || st->emerg_latch[1] || st->emerg_latch[2] ||
+            st->crit_streak > 0u || st->shutdown_triggered) ? 1 : 0;
+}
+
+static inline uint64_t marble_thermal_poll_period_ns(
+    int display_on,
+    int any_hot,
+    int any_emerg)
+{
+    if (any_emerg) return MARBLE_THERM_POLL_EMERG_NS;
+    if (any_hot) return MARBLE_THERM_POLL_HOT_NS;
+    return display_on ? MARBLE_THERM_POLL_ON_NS : MARBLE_THERM_POLL_OFF_NS;
+}
+
+/* Update emergency latches (110 C trip / 100 C clear), sensor-fault fail-safe,
+ * and sustained critical-temp shutdown confirmation (3 valid samples >= 115 C).
+ * Returns 1 iff emergency shutdown must execute now. */
+static inline int marble_thermal_safety_step(
+    struct marble_thermal_safety_state *st,
+    int tsens_ready,
+    const int32_t temps_mc[5])
+{
+    if (!st) return 0;
+    int any_cpu_valid = 0;
+    int any_oob = 0;
+    int any_crit = 0;
+    int32_t peak = MARBLE_THERM_NONE;
+    uint8_t peak_zone = 0xffu;
+
+    if (tsens_ready && temps_mc) {
+        for (unsigned i = 0; i < 5u; ++i) {
+            const int32_t mc = temps_mc[i];
+            if (mc == MARBLE_THERM_NONE) continue;
+            if (!marble_thermal_valid_mc(mc)) {
+                any_oob = 1;
+                continue;
+            }
+            if (i < 3u) any_cpu_valid = 1;
+            if (peak == MARBLE_THERM_NONE || mc > peak) {
+                peak = mc;
+                peak_zone = (uint8_t)i;
+            }
+            if (mc >= MARBLE_THERM_CRIT_SHUTDOWN_MC) {
+                any_crit = 1;
+            }
+        }
+        for (unsigned d = 0; d < 3u; ++d) {
+            const int32_t mc = temps_mc[d];
+            if (!marble_thermal_valid_mc(mc)) continue;
+            if (mc >= MARBLE_THERM_EMERG_MC) {
+                st->emerg_latch[d] = 1u;
+            } else if (mc < MARBLE_THERM_EMERG_CLEAR_MC) {
+                st->emerg_latch[d] = 0u;
+            }
+        }
+    }
+
+    st->peak_mc = peak;
+    st->hottest_zone = peak_zone;
+
+    if (!tsens_ready || !any_cpu_valid || any_oob) {
+        if (st->stale_streak < 255u) ++st->stale_streak;
+        if (!tsens_ready || any_oob || st->stale_streak >= MARBLE_THERM_STALE_MAX_TICKS) {
+            st->sensor_fault = 1u;
+        }
+    } else {
+        st->stale_streak = 0u;
+        st->sensor_fault = 0u;
+    }
+
+    if (any_crit) {
+        if (st->crit_streak < MARBLE_THERM_CRIT_SAMPLES) ++st->crit_streak;
+        if (st->crit_streak >= MARBLE_THERM_CRIT_SAMPLES) {
+            st->shutdown_triggered = 1u;
+        }
+    } else if (peak == MARBLE_THERM_NONE || peak < MARBLE_THERM_CRIT_CLEAR_MC) {
+        st->crit_streak = 0u;
+    }
+
+    return st->shutdown_triggered ? 1 : 0;
+}
 
 static inline void marble_thermal_mem_update(int *active, int32_t mem_mc)
 {
@@ -234,43 +374,107 @@ static inline uint32_t marble_mem_bcm_max_tier(
     return 2u;
 }
 
-/* Domain-aware SM7475 thermal ceiling (% of non-turbo max), aligned with fuxi
- * ThermalPolicy.h and marble_live.dts limits (d0: 90/94/98 C, d1: 98..106 C, d2: 100..107 C,
- * DDR thermal >= 90 C clamps d0<=66%, d1/d2<=85%). */
+/* Domain-aware SM7475 thermal ceiling (% of non-turbo max), grounded in
+ * marble_live.dts limits:
+ *   - d0 (A510):  90->89%, 94->83%, 98->73%, 104->50%, >=110 C (emerg)->25%
+ *   - d1 (A710):  98..106 C linear 100->65%, 106..110 C linear 65->35%, >=110 C->20%
+ *   - d2 (X2):    100..107 C linear 100->65%, 107..110 C linear 65->30%, >=110 C->15%
+ *   - DDR >=90 C: clamps d0<=66%, d1/d2<=85%
+ *   - emerg_latch (110 C trip / 100 C clear): enforces min safe OPP floor
+ *   - sensor_fault (TSENS uninitialized/stale/OOB): fail-safe cap (66%/50%/40%) */
+static inline uint32_t marble_thermal_domain_cap_pct_ex(
+    unsigned domain,
+    int32_t domain_mc,
+    int32_t p_hot_mc,
+    int mem_thermal_active,
+    int emerg_latch,
+    int sensor_fault)
+{
+    uint32_t pct = 100u;
+    const int dom_valid = marble_thermal_valid_mc(domain_mc);
+    const int phot_valid = marble_thermal_valid_mc(p_hot_mc);
+
+    if (domain == 0u) {
+        if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
+            pct = MARBLE_THERM_D0_EMERG_PCT;
+        } else if ((dom_valid && domain_mc >= 104000) ||
+                   (phot_valid && p_hot_mc >= 106000)) {
+            pct = 50u;
+        } else if ((dom_valid && domain_mc >= 98000) ||
+                   (phot_valid && p_hot_mc >= 102000)) {
+            pct = 73u;
+        } else if ((dom_valid && domain_mc >= 94000) ||
+                   (phot_valid && p_hot_mc >= 98000)) {
+            pct = 83u;
+        } else if ((dom_valid && domain_mc >= 90000) ||
+                   (phot_valid && p_hot_mc >= 95000)) {
+            pct = 89u;
+        }
+        if (mem_thermal_active && pct > 66u) pct = 66u;
+        if (sensor_fault && pct > MARBLE_THERM_D0_FAULT_PCT) pct = MARBLE_THERM_D0_FAULT_PCT;
+        return pct;
+    }
+    if (domain == 1u) {
+        if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
+            pct = MARBLE_THERM_D1_EMERG_PCT;
+        } else if (dom_valid && domain_mc >= 106000) {
+            pct = 65u - (uint32_t)(((uint64_t)(domain_mc - 106000) * 30ull) / 4000ull);
+        } else if (dom_valid && domain_mc >= 98000) {
+            pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 98000) * 35ull) / 8000ull);
+        }
+        if (mem_thermal_active && pct > 85u) pct = 85u;
+        if (sensor_fault && pct > MARBLE_THERM_D1_FAULT_PCT) pct = MARBLE_THERM_D1_FAULT_PCT;
+        return pct;
+    }
+    if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
+        pct = MARBLE_THERM_D2_EMERG_PCT;
+    } else if (dom_valid && domain_mc >= 107000) {
+        pct = 65u - (uint32_t)(((uint64_t)(domain_mc - 107000) * 35ull) / 3000ull);
+    } else if (dom_valid && domain_mc >= 100000) {
+        pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 100000) * 35ull) / 7000ull);
+    }
+    if (mem_thermal_active && pct > 85u) pct = 85u;
+    if (sensor_fault && pct > MARBLE_THERM_D2_FAULT_PCT) pct = MARBLE_THERM_D2_FAULT_PCT;
+    return pct;
+}
+
 static inline uint32_t marble_thermal_domain_cap_pct(
     unsigned domain,
     int32_t domain_mc,
     int32_t p_hot_mc,
     int mem_thermal_active)
 {
-    uint32_t pct = 100u;
-    if (domain == 0u) {
-        if ((domain_mc != MARBLE_THERM_NONE && domain_mc >= 98000) ||
-            (p_hot_mc != MARBLE_THERM_NONE && p_hot_mc >= 102000)) {
-            pct = 73u;
-        } else if ((domain_mc != MARBLE_THERM_NONE && domain_mc >= 94000) ||
-                   (p_hot_mc != MARBLE_THERM_NONE && p_hot_mc >= 98000)) {
-            pct = 83u;
-        } else if ((domain_mc != MARBLE_THERM_NONE && domain_mc >= 90000) ||
-                   (p_hot_mc != MARBLE_THERM_NONE && p_hot_mc >= 95000)) {
-            pct = 89u;
-        }
-        if (mem_thermal_active && pct > 66u) pct = 66u;
-        return pct;
+    return marble_thermal_domain_cap_pct_ex(domain, domain_mc, p_hot_mc, mem_thermal_active, 0, 0);
+}
+
+static inline uint32_t marble_thermal_domain_cap_khz_ex(
+    unsigned domain,
+    uint32_t non_turbo_max_khz,
+    uint32_t e_floor_khz,
+    int32_t domain_mc,
+    int32_t p_hot_mc,
+    int mem_thermal_active,
+    int display_on,
+    int emerg_latch,
+    int sensor_fault)
+{
+    const uint32_t pct = marble_thermal_domain_cap_pct_ex(
+        domain, domain_mc, p_hot_mc, mem_thermal_active, emerg_latch, sensor_fault);
+    uint64_t cap = ((uint64_t)non_turbo_max_khz * (uint64_t)pct) / 100ull;
+    if (!display_on) {
+        if (domain == 0u && cap > MARBLE_PANEL_OFF_D0_MAX_KHZ) cap = MARBLE_PANEL_OFF_D0_MAX_KHZ;
+        if (domain == 1u && cap > MARBLE_PANEL_OFF_D1_MAX_KHZ) cap = MARBLE_PANEL_OFF_D1_MAX_KHZ;
+        if (domain == 2u && cap > MARBLE_PANEL_OFF_D2_MAX_KHZ) cap = MARBLE_PANEL_OFF_D2_MAX_KHZ;
     }
-    if (domain == 1u) {
-        if (domain_mc != MARBLE_THERM_NONE && domain_mc >= 98000) {
-            if (domain_mc >= 106000) pct = 65u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 98000) * 35ull) / 8000ull);
-        }
-    } else {
-        if (domain_mc != MARBLE_THERM_NONE && domain_mc >= 100000) {
-            if (domain_mc >= 107000) pct = 65u;
-            else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 100000) * 35ull) / 7000ull);
-        }
+    /* Thermal safety always overrides a user-configured marble-e-min floor during
+     * emergency throttling or TSENS sensor faults. */
+    const int therm_override = emerg_latch || sensor_fault ||
+        (marble_thermal_valid_mc(domain_mc) && domain_mc >= MARBLE_THERM_EMERG_MC);
+    if (!therm_override && domain == 0u && e_floor_khz && non_turbo_max_khz >= 1500000u && cap < e_floor_khz) {
+        cap = e_floor_khz;
     }
-    if (mem_thermal_active && pct > 85u) pct = 85u;
-    return pct;
+    if (cap > non_turbo_max_khz) cap = non_turbo_max_khz;
+    return (uint32_t)cap;
 }
 
 static inline uint32_t marble_thermal_domain_cap_khz(
@@ -282,18 +486,9 @@ static inline uint32_t marble_thermal_domain_cap_khz(
     int mem_thermal_active,
     int display_on)
 {
-    const uint32_t pct = marble_thermal_domain_cap_pct(domain, domain_mc, p_hot_mc, mem_thermal_active);
-    uint64_t cap = ((uint64_t)non_turbo_max_khz * (uint64_t)pct) / 100ull;
-    if (!display_on) {
-        if (domain == 0u && cap > MARBLE_PANEL_OFF_D0_MAX_KHZ) cap = MARBLE_PANEL_OFF_D0_MAX_KHZ;
-        if (domain == 1u && cap > MARBLE_PANEL_OFF_D1_MAX_KHZ) cap = MARBLE_PANEL_OFF_D1_MAX_KHZ;
-        if (domain == 2u && cap > MARBLE_PANEL_OFF_D2_MAX_KHZ) cap = MARBLE_PANEL_OFF_D2_MAX_KHZ;
-    }
-    if (domain == 0u && e_floor_khz && non_turbo_max_khz >= 1500000u && cap < e_floor_khz) {
-        cap = e_floor_khz;
-    }
-    if (cap > non_turbo_max_khz) cap = non_turbo_max_khz;
-    return (uint32_t)cap;
+    return marble_thermal_domain_cap_khz_ex(
+        domain, non_turbo_max_khz, e_floor_khz, domain_mc, p_hot_mc,
+        mem_thermal_active, display_on, 0, 0);
 }
 
 /* Highest non-turbo index <= cap_khz, preserving d0 E-floor when set. */
