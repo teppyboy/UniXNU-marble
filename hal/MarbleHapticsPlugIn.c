@@ -46,6 +46,7 @@ static float speakerGainForScalar(float s) { s = fminf(1.0f, fmaxf(0.0f, s)); re
 static _Atomic Boolean streamInactive[14];
 #ifdef MARBLE_VIRTUAL_ACTUATOR
 static _Atomic AudioObjectID hostActuatorID;
+static _Atomic uint32_t hostActuatorNotifications;
 static dispatch_queue_t actuatorResolveQueue;
 static unsigned actuatorResolveTries;
 #endif
@@ -144,19 +145,16 @@ static void resolveHostActuatorTick(void *context) {
         AudioObjectPropertyAddress a = {'uidd', kAudioObjectPropertyScopeGlobal, 0};
         if (!getProp(1, &a, sizeof(uid), &uid, &size, &resolved) && resolved) {
             // On 24C101 there is no VirtualAudio.driver, so UID lookup resolves
-            // back to our own kActuator. Never bind 'dacp' to ourselves.
-            CFStringRef mfr = NULL;
-            UInt32 mfrSize = sizeof(mfr);
-            AudioObjectPropertyAddress ma = {kAudioObjectPropertyManufacturer, kAudioObjectPropertyScopeGlobal, 0};
-            Boolean isSelf = !getProp(resolved, &ma, 0, NULL, &mfrSize, &mfr) && mfr &&
-                CFGetTypeID(mfr) == CFStringGetTypeID() && CFEqual(mfr, CFSTR("Marble"));
-            if (mfr) CFRelease(mfr);
-            if (!isSelf) {
-                atomic_store(&hostActuatorID, resolved);
-                if (host && host->PropertiesChanged) {
-                    const AudioObjectPropertyAddress changed = {'dacp', kAudioObjectPropertyScopeGlobal, 0};
-                    host->PropertiesChanged(host, kActuator, 1, &changed);
-                }
+            // back to our own kActuator. Expose that port anyway: 'dacp' must
+            // stay non-empty for AVHapticServer to attach the 'pact' port.
+            // Notify the host at most once, only when the resolved port changes;
+            // repeated or re-entrant resolves see hostActuatorID already set and
+            // return before reaching the notification.
+            const AudioObjectID previous = atomic_exchange(&hostActuatorID, resolved);
+            if (previous != resolved && host && host->PropertiesChanged &&
+                atomic_exchange(&hostActuatorNotifications, 1) == 0) {
+                const AudioObjectPropertyAddress changed = {'dacp', kAudioObjectPropertyScopeGlobal, 0};
+                host->PropertiesChanged(host, kActuator, 1, &changed);
             }
             return;
         }
@@ -467,6 +465,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
 #ifdef MARBLE_VIRTUAL_ACTUATOR
     if (o == kActuator && a && a->mSelector == 'dacp') {
         SInt32 port = (SInt32)atomic_load(&hostActuatorID);
+        if (!port) port = kActuator;
         CFArrayRef array = NULL;
         if (port) {
             CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &port);

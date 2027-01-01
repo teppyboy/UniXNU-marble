@@ -94,6 +94,42 @@ static ssize_t fakeWrite(int fd, const void *data, size_t bytes) {
     if (failWrite) { errno = EWOULDBLOCK; return -1; }
     memset(&last, 0, sizeof(last)); memcpy(&last, data, bytes); lastSize = bytes; ++writes; return (ssize_t)bytes;
 }
+static void actuatorSilenceTest(AudioServerPlugInDriverRef api) {
+    unsigned base = writes;
+    assert((*api)->StartIO(api, kActuator, 7) == 0);
+    assert(writes == base + 1 && last.header.flags == MARBLE_HAPTICS_START && actuatorQuiet);
+    float silent[512] = {0};
+    float loud[512];
+    for (unsigned i = 0; i < 512; ++i) loud[i] = 0.5f;
+    AudioServerPlugInIOCycleInfo cycle = {0};
+    cycle.mOutputTime.mFlags = kAudioTimeStampHostTimeValid;
+    cycle.mOutputTime.mHostTime = mach_absolute_time() + (uint64_t)(512 * ticksPerFrame);
+    // Silent while already quiet: no write.
+    assert((*api)->DoIOOperation(api, kActuator, kStream, 7, kAudioServerPlugInIOOperationWriteMix, 512, &cycle, silent, NULL) == 0);
+    assert(writes == base + 1 && actuatorQuiet);
+    // Loud packet is written and clears quiet.
+    assert((*api)->DoIOOperation(api, kActuator, kStream, 7, kAudioServerPlugInIOOperationWriteMix, 512, &cycle, loud, NULL) == 0);
+    assert(writes == base + 2 && !actuatorQuiet && last.header.frames == 512);
+    // One trailing silent packet is written and sets quiet again.
+    assert((*api)->DoIOOperation(api, kActuator, kStream, 7, kAudioServerPlugInIOOperationWriteMix, 512, &cycle, silent, NULL) == 0);
+    assert(writes == base + 3 && actuatorQuiet && last.header.frames == 512);
+    // Following silence is skipped.
+    assert((*api)->DoIOOperation(api, kActuator, kStream, 7, kAudioServerPlugInIOOperationWriteMix, 512, &cycle, silent, NULL) == 0);
+    assert(writes == base + 3 && actuatorQuiet);
+    // STOP is written even while quiet, and resets quiet.
+    assert((*api)->StopIO(api, kActuator, 7) == 0);
+    assert(writes == base + 4 && last.header.flags == MARBLE_HAPTICS_STOP && lastSize == 32 && actuatorQuiet);
+    // Loud followed by StopIO resets quiet on StopIO.
+    assert((*api)->StartIO(api, kActuator, 8) == 0 && writes == base + 5 && last.header.flags == MARBLE_HAPTICS_START);
+    assert((*api)->DoIOOperation(api, kActuator, kStream, 8, kAudioServerPlugInIOOperationWriteMix, 512, &cycle, loud, NULL) == 0);
+    assert(writes == base + 6 && !actuatorQuiet);
+    assert((*api)->StopIO(api, kActuator, 8) == 0 && writes == base + 7 && last.header.flags == MARBLE_HAPTICS_STOP && actuatorQuiet);
+    // StartIO resets quiet even if a stale quiet flag was false.
+    actuatorQuiet = false;
+    assert((*api)->StartIO(api, kActuator, 9) == 0 && writes == base + 8 && actuatorQuiet);
+    assert((*api)->StopIO(api, kActuator, 9) == 0 && writes == base + 9 && last.header.flags == MARBLE_HAPTICS_STOP);
+}
+
 int main(void) {
     assert(sizeof(MarbleHapticsPacket) == 32);
     assert(!MarbleHaptics_Create(NULL, IUnknownUUID));
@@ -185,5 +221,6 @@ int main(void) {
     assert(companionUsers[kSpeaker] == 1 && !failNextStart);
     assert(StopIO(api, kSpeaker, 4) == 0 && !companionUsers[kSpeaker]);
     routeSnapshotTest();
-    puts("PASS: PCM transport, multiple-client lifecycle, restart timeline, per-stream activity notifications, reentrant host reads, route state transitions and snapshot ring wrap");
+    actuatorSilenceTest(api);
+    puts("PASS: PCM transport, silence skip with trailing silence and START/STOP, quiet reset, multiple-client lifecycle, restart timeline, per-stream activity notifications, reentrant host reads, route state transitions and snapshot ring wrap");
 }
