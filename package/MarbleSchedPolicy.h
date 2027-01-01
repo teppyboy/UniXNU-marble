@@ -96,7 +96,7 @@ static inline int marble_thermal_any_hot(const int32_t temps_mc[5], int mem_ther
     if (mem_thermal_active) return 1;
     if (!temps_mc) return 0;
     for (unsigned i = 0; i < 3u; ++i) {
-        if (marble_thermal_valid_mc(temps_mc[i]) && temps_mc[i] >= 95000) return 1;
+        if (marble_thermal_valid_mc(temps_mc[i]) && temps_mc[i] >= 85000) return 1;
     }
     if (marble_thermal_valid_mc(temps_mc[3]) && temps_mc[3] >= 90000) return 1;
     if (marble_thermal_valid_mc(temps_mc[4]) && temps_mc[4] >= 85000) return 1;
@@ -418,9 +418,11 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
         if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
             pct = MARBLE_THERM_D1_EMERG_PCT;
         } else if (dom_valid && domain_mc >= 106000) {
-            pct = 65u - (uint32_t)(((uint64_t)(domain_mc - 106000) * 30ull) / 4000ull);
-        } else if (dom_valid && domain_mc >= 98000) {
-            pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 98000) * 35ull) / 8000ull);
+            pct = 50u - (uint32_t)(((uint64_t)(domain_mc - 106000) * 20ull) / 4000ull);
+        } else if (dom_valid && domain_mc >= 95000) {
+            pct = 70u - (uint32_t)(((uint64_t)(domain_mc - 95000) * 20ull) / 11000ull);
+        } else if (dom_valid && domain_mc >= 85000) {
+            pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 85000) * 30ull) / 10000ull);
         }
         if (mem_thermal_active && pct > 85u) pct = 85u;
         if (sensor_fault && pct > MARBLE_THERM_D1_FAULT_PCT) pct = MARBLE_THERM_D1_FAULT_PCT;
@@ -428,10 +430,12 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
     }
     if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
         pct = MARBLE_THERM_D2_EMERG_PCT;
-    } else if (dom_valid && domain_mc >= 107000) {
-        pct = 65u - (uint32_t)(((uint64_t)(domain_mc - 107000) * 35ull) / 3000ull);
-    } else if (dom_valid && domain_mc >= 100000) {
-        pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 100000) * 35ull) / 7000ull);
+    } else if (dom_valid && domain_mc >= 105000) {
+        pct = 40u - (uint32_t)(((uint64_t)(domain_mc - 105000) * 15ull) / 5000ull);
+    } else if (dom_valid && domain_mc >= 92000) {
+        pct = 65u - (uint32_t)(((uint64_t)(domain_mc - 92000) * 25ull) / 13000ull);
+    } else if (dom_valid && domain_mc >= 82000) {
+        pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 82000) * 35ull) / 10000ull);
     }
     if (mem_thermal_active && pct > 85u) pct = 85u;
     if (sensor_fault && pct > MARBLE_THERM_D2_FAULT_PCT) pct = MARBLE_THERM_D2_FAULT_PCT;

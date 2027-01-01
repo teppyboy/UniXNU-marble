@@ -794,6 +794,7 @@ static void governorThread(void *, wait_result_t)
     uint64_t downNs[3] = {}, l3DownNs = 0, memDownNs = 0, tsensAccumNs = 250000000ull;
     unsigned primeUpStreak = 0, primeDownStreak = 0, l3UpStreak = 0;
     bool primeActive = false;
+    bool primeThermPark = false;
     marble_quiet_state brightSt = {}, l3QuietSt = {};
     marble_mem_state memSt = {};
     marble_thermal_safety_state thermSt = {};
@@ -956,9 +957,13 @@ static void governorThread(void *, wait_result_t)
         }
         if (&marble_edge_prime_cpu && gPrimeCpuId >= 0) {
             const bool primeEmerg = (thermSt.emerg_latch[2] != 0u) || (thermSt.sensor_fault != 0u);
+            if (marble_thermal_valid_mc(d2Mc)) {
+                if (d2Mc >= 85000) primeThermPark = true;
+                else if (d2Mc < 80000) primeThermPark = false;
+            }
             const bool primeHot = (marble_thermal_valid_mc(d2Mc) && d2Mc >= 75000) ||
                                   (batC100 >= 4300);
-            const bool allowPrime = onNow && !lpmOn && !gpuBound && !primeEmerg &&
+            const bool allowPrime = onNow && !lpmOn && !gpuBound && !primeEmerg && !primeThermPark &&
                                     (!primeHot || utilPm[1] >= 750u);
             if (!allowPrime) {
                 primeActive = false;
