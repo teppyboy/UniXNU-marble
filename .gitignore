@@ -18,3 +18,5 @@ uefi-sheng
 /firmware/Mu-Silicium
 /firmware/marble_live.dtb
 /firmware/marble_live.dts
+.zword/
+pyrightconfig.json
