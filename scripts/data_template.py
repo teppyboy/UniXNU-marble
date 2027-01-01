@@ -32,6 +32,7 @@ class Volume:
         if not apfs.obj_checksum_ok(sb):
             raise ValueError('volume superblock checksum mismatch')
         sb = codec.parse_volsb(sb)
+        self.uuid = sb['apfs_vol_uuid']
         self.omap = apfs.load_omap(image, sb['apfs_omap_oid'], errors, 'volume')[0]
         if errors:
             raise ValueError(errors[0])

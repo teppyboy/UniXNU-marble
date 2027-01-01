@@ -1,10 +1,16 @@
-"""Install the three iOS 27 windows from OrangeFox, preserving the existing APFS container."""
+"""Install the three iOS 27 windows from OrangeFox.
+
+An update preserves the existing APFS Data container. --new-data IMAGE, with the record that
+make_data_apfs.py --json wrote, fills an empty unixnu partition: Data first, the manifest last,
+so the firmware never boots an unfinished installation.
+"""
 import argparse
 import hashlib
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import uuid
 from marble_workspace import read_json
 from target import BUILD, OUTPUT, SYSTEM, digest, save, storage
 
@@ -37,9 +43,16 @@ class Recovery:
             raise ValueError('Short block read')
         return result
 
+    def checksum(self, at, length):
+        return self.shell(f'dd if={BLOCK} bs=4194304 skip={at} count={length} '
+                          'iflag=skip_bytes,count_bytes status=none | sha256sum').split()[0]
+
     def write(self, at, raw, boundary):
         if at < 0 or at % 4096 or not raw or len(raw) % 4096 or at + len(raw) + 4*MIB > boundary:
             raise ValueError('Write outside the system area')
+        self.put(at, raw)
+
+    def put(self, at, raw):
         with tempfile.NamedTemporaryFile() as local:
             local.write(raw)
             local.flush()
@@ -80,7 +93,45 @@ def stored_chunks(image, chunk=CHUNK):
             pos += count
 
 
-def install(dev, folder, write):
+def data_image(path, record, profile):
+    """Check a make_data_apfs.py image against the storage profile; return its first page and extents."""
+    from data_template import Volume, apfs
+    size = profile['data_logical_bytes']
+    record = read_json(record)
+    image = apfs.Image(str(path))
+    try:
+        page = image.block(0)
+        if (page is None or image.size != size or page[32:36] != b'NXSB' or not apfs.obj_checksum_ok(page)
+                or struct.unpack_from('<IQ', page, 36) != (4096, size//4096)
+                or str(uuid.UUID(bytes=Volume(image).uuid)).upper() != profile['data_volume_uuid']):
+            raise ValueError('New Data image differs from the storage profile')
+    finally:
+        image.close()
+    end = 0
+    for at, length in record['extents']:
+        if at < end or at % 4096 or length <= 0 or length % 4096 or at + length > size:
+            raise ValueError('Invalid new Data extents')
+        end = at + length
+    if record['logical_bytes'] != size or record['volume_uuid'] != profile['data_volume_uuid'] or record['extents'][0][0]:
+        raise ValueError('New Data record differs from its image')
+    return page, record['extents']
+
+
+def write_data(dev, path, extents, boundary):
+    with Path(path).open('rb') as stream:
+        for at, length in extents:
+            stream.seek(at)
+            packed = hashlib.sha256()
+            for pos in range(0, length, CHUNK):
+                raw = stream.read(min(CHUNK, length - pos))
+                packed.update(raw)
+                dev.put(boundary + at + pos, raw)
+            if dev.checksum(boundary + at, length) != packed.hexdigest():
+                raise ValueError('Data readback mismatch')
+    print('Verified on device: Data', flush=True)
+
+
+def install(dev, folder, write, new_data=None):
     candidate = read_json(OUTPUT/'image.json')
     images = read_json(folder/'storage_images.json')
     build = candidate['system_build']
@@ -88,18 +139,24 @@ def install(dev, folder, write):
     size = profile['data_logical_bytes']
     capacity = int(dev.shell('blockdev --getsize64 ' + BLOCK))
     boundary = capacity - profile['userdata_tail_reserve_bytes'] - size
-    data = dev.page(boundary)
+    data, extents = data_image(new_data[0], new_data[1], profile) if new_data else (dev.page(boundary), None)
     if (data[32:36] != b'NXSB' or struct.unpack_from('<IQ', data, 36) != (4096, size//4096)
             or candidate['data_logical_bytes'] != size or candidate['data_uuid'] != profile['data_volume_uuid']
             or build != SYSTEM['build'] or digest(Path(candidate['image'])) != candidate['image_sha256']):
         raise ValueError('Check Data geometry, identity and candidate')
-    old = manifest(dev.page(0))
+    old = dev.page(0)
+    if new_data and old[:8] == b'SHNGROOT':
+        raise ValueError('iOS is already installed; --new-data would erase its Data')
+    if not new_data:
+        manifest(old)
     header = bytearray(manifest((folder/'root_manifest.bin').read_bytes()))
-    if old[280:291] != b'KernelSeed\0':
-        raise ValueError('Missing installed kernel window')
-    pos, length = struct.unpack_from('<QQ', old, 312)
-    if pos < MIB or length < MIB or pos + length > boundary:
-        raise ValueError('Invalid installed kernel range')
+    pos = length = 0
+    if not new_data:
+        if old[280:291] != b'KernelSeed\0':
+            raise ValueError('Missing installed kernel window')
+        pos, length = struct.unpack_from('<QQ', old, 312)
+        if pos < MIB or length < MIB or pos + length > boundary:
+            raise ValueError('Invalid installed kernel range')
     # The on-disk seed predates the expansion. Live geometry is in NXSB.
     progress = folder/'install-progress.json'
     key = dict(device=dev.serial, source=hashlib.sha256(old).hexdigest(),
@@ -107,7 +164,7 @@ def install(dev, folder, write):
                container=hashlib.sha256(data).hexdigest())
     prior = read_json(progress) if progress.exists() else {}
     done = prior.get('chunks', {}) if prior.get('key') == key else {}
-    if not done:
+    if not done and not new_data:
         mail = dev.page(pos + length - MIB)
         if (mail[:8] != b'ROOTLOG1' or mail[64:100].decode().upper() != candidate['data_uuid']
                 or struct.unpack_from('<Q', mail, 56)[0] not in (64 << 30, size)):
@@ -154,9 +211,12 @@ def install(dev, folder, write):
     print('Verified partition, Data, image hashes. Free gap:', boundary-end, flush=True)
     if not write:
         return
-    header[1024:1048] = old[1024:1048]
-    header[4064:] = hashlib.sha256(header[:4064]).digest()
-    for image, h in zip(images, hashes):
+    if new_data:
+        write_data(dev, new_data[0], extents, boundary)
+    else:
+        header[1024:1048] = old[1024:1048]
+        header[4064:] = hashlib.sha256(header[:4064]).digest()
+    for image, h in zip(images, hashes, strict=True):
         start = image['offset']
         for offset, raw in stored_chunks(image):
             pos = start + offset
@@ -166,9 +226,7 @@ def install(dev, folder, write):
             done[str(pos)] = checksum
             save(progress, dict(key=key, chunks=done))
             print(image['name'], offset + len(raw), '/', image['raw_bytes'], flush=True)
-        actual = dev.shell(f'dd if={BLOCK} bs=4194304 skip={start} count={image["raw_bytes"]} '
-                           'iflag=skip_bytes,count_bytes status=none | sha256sum').split()[0]
-        if actual != h:
+        if dev.checksum(start, image['raw_bytes']) != h:
             # Never trust the resume ledger for a failed window.
             done = {k: v for k, v in done.items() if not start <= int(k) < start + image['raw_bytes']}
             save(progress, dict(key=key, chunks=done))
@@ -190,5 +248,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
     parser.add_argument('--write', action='store_true')
+    parser.add_argument('--new-data', type=Path, nargs=2, metavar=('IMAGE', 'RECORD'),
+                        help='first installation: write this Data volume to an empty unixnu partition')
     args = parser.parse_args()
-    install(Recovery(args.serial), BUILD/'package', args.write)
+    install(Recovery(args.serial), BUILD/'package', args.write, args.new_data)

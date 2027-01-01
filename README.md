@@ -109,6 +109,15 @@ fastboot -s "$serial" set_active b &&
 fastboot -s "$serial" reboot
 ```
 
+### 首次安装系统卷
+
+先在分区表中建立 `unixnu` 分区，将 Data 卷的 UUID 与容量写入 `profiles/storage.json`，再完成构建。在 OrangeFox 下执行以下命令。默认只做检查，加上 `--write` 才写入，并覆盖整个 `unixnu` 分区。清单最后写入，中断后可重复执行。分区已有系统时拒绝首次安装。
+
+```sh
+python3 scripts/make_data_apfs.py --os-image outputs/UniXNU_marble/inputs/system/ipsw/141-82131-106.dmg --gib 64 --out data.img --json data.json
+python3 scripts/install_system.py --serial "$serial" --new-data data.img data.json
+```
+
 ### 进入 OrangeFox
 
 在 Android 位于 A 槽、UniXNU 位于 B 槽的双启动配置下，OrangeFox R12.0 的两个 Recovery 镜像都只包含 ramdisk，需要从同槽的 `boot` 读取 Android 内核。保留 `boot_a`，从 A 槽进入 Recovery。Android 下直接执行 `adb reboot recovery`。

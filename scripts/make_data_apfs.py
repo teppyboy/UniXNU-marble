@@ -4,7 +4,7 @@
 usage: make_data_apfs.py --out IMAGE --gib N [--uuid UUID] [--os-image DMG] [--time SECONDS] [--json FILE]
 
 The first boot takes this container as the whole Data window: NXSB in block 0 with
-nx_block_size 4096 and nx_block_count == bytes/4096 (scripts/install_system.py:91-95), and one
+nx_block_size 4096 and nx_block_count == bytes/4096 (scripts/install_system.py), and one
 volume whose UUID the kernel matches against the 36-character string in the KernelSeed mailbox
 (package/MarbleRootDisk.cpp:511-514,411-414). No other check touches the Data volume.
 
