@@ -1,4 +1,4 @@
-"""Install the three iOS 27 windows from OrangeFox.
+"""Install the two iOS 27 SHNGROOT windows and combined OS+Data container from OrangeFox.
 
 An update preserves the existing APFS Data container. --new-data IMAGE, with the record that
 make_data_apfs.py --json wrote, fills an empty unixnu partition: Data first, the manifest last,
@@ -10,7 +10,6 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
-import uuid
 from marble_workspace import read_json
 from target import BUILD, OUTPUT, SYSTEM, digest, save, storage
 

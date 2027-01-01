@@ -138,30 +138,31 @@ def read_tree(path, name=''):
 
 
 def apply_manifest(root, manifest):
-    for raw in open(manifest, 'rb'):
-        fields = raw.rstrip(b'\n').split(b'\t')
-        if len(fields) < 4 or not fields[3]:
-            continue
-        mode, uid, gid = int(fields[0], 8), int(fields[1]), int(fields[2])
-        parts = fields[3].decode('utf-8', 'surrogateescape').split('/')
-        node = root
-        for part in parts[:-1]:
-            node = node.children.get(part)
-            if node is None or not stat.S_ISDIR(node.mode):
-                break
-        else:
-            leaf = node.children.get(parts[-1])
-            if leaf is None:
-                if stat.S_ISDIR(mode):
-                    leaf = node.children[parts[-1]] = Node(parts[-1], mode)
-                elif stat.S_ISLNK(mode) and len(fields) > 4:
-                    leaf = node.children[parts[-1]] = Node(parts[-1], mode, target=fields[4])
-                else:
-                    continue
-            # (owner, group and permissions; not the kind: a link this tree has where the manifest
-            # says directory -- the system image's LaunchDaemons -- stays a link)
-            if stat.S_IFMT(leaf.mode) == stat.S_IFMT(mode):
-                leaf.mode, leaf.uid, leaf.gid = mode, uid, gid
+    with open(manifest, 'rb') as f:
+        for raw in f:
+            fields = raw.rstrip(b'\n').split(b'\t')
+            if len(fields) < 4 or not fields[3]:
+                continue
+            mode, uid, gid = int(fields[0], 8), int(fields[1]), int(fields[2])
+            parts = fields[3].decode('utf-8', 'surrogateescape').split('/')
+            node = root
+            for part in parts[:-1]:
+                node = node.children.get(part)
+                if node is None or not stat.S_ISDIR(node.mode):
+                    break
+            else:
+                leaf = node.children.get(parts[-1])
+                if leaf is None:
+                    if stat.S_ISDIR(mode):
+                        leaf = node.children[parts[-1]] = Node(parts[-1], mode)
+                    elif stat.S_ISLNK(mode) and len(fields) > 4:
+                        leaf = node.children[parts[-1]] = Node(parts[-1], mode, target=fields[4])
+                    else:
+                        continue
+                # (owner, group and permissions; not the kind: a link this tree has where the manifest
+                # says directory -- the system image's LaunchDaemons -- stays a link)
+                if stat.S_IFMT(leaf.mode) == stat.S_IFMT(mode):
+                    leaf.mode, leaf.uid, leaf.gid = mode, uid, gid
 
 
 # ---------------------------------------------------------------------- b-tree nodes
@@ -487,7 +488,8 @@ class Volume:
 def compressed_fork(path):
     """How a file is best kept: ('inline', its zlib stream) when that fits the decmpfs attribute,
     ('rsrc', its resource fork) when that takes fewer blocks, else (None, None)."""
-    content = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        content = f.read()
     if len(content) <= PIECE:
         z = zlib.compress(content, 9)
         if 16 + len(z) <= XATTR_MAX_EMBEDDED:
@@ -939,21 +941,24 @@ def main():
     args = ap.parse_args()
     vols = []
     spool = open(args.output + '.spool', 'w+b') if args.compress else None
-    for i, spec in enumerate(args.volumes):
-        name, _, rest = spec.partition('=')
-        parts = rest.split(',')
-        root = read_tree(parts[0])
-        for opt in parts[1:]:
-            k, _, val = opt.partition('=')
-            if k == 'manifest':
-                apply_manifest(root, val)
-        vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain))
-    c = Container(vols, args.slack, os.path.basename(args.output))
-    c.layout()
-    free = c.write(args.output)
-    if spool is not None:
-        spool.close()
-        os.unlink(args.output + '.spool')
+    try:
+        for i, spec in enumerate(args.volumes):
+            name, _, rest = spec.partition('=')
+            parts = rest.split(',')
+            root = read_tree(parts[0])
+            for opt in parts[1:]:
+                k, _, val = opt.partition('=')
+                if k == 'manifest':
+                    apply_manifest(root, val)
+            vols.append(Volume(i, name, root, args.compress, args.time * 1000000000, spool, args.plain))
+        c = Container(vols, args.slack, os.path.basename(args.output))
+        c.layout()
+        free = c.write(args.output)
+    finally:
+        if spool is not None:
+            spool.close()
+            if os.path.exists(args.output + '.spool'):
+                os.unlink(args.output + '.spool')
     for v in vols:
         print('mkapfs.py: volume %d "%s": %d files, %d directories, %d symbolic links, %d blocks of data%s' % (
             v.index, v.name, v.counts['files'], v.counts['dirs'], v.counts['symlinks'], v.data_blocks,

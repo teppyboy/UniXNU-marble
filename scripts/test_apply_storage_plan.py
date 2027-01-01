@@ -316,7 +316,7 @@ class ApplierTests(unittest.TestCase):
 
     def test_ios_only_replaces_userdata_and_keeps_every_other_entry(self):
         ios = Synthetic(self.tmp.name + '/ios', mode='ios-only')
-        self.run_apply(ios.disk(), ios)
+        self.run_apply(self.open_disk(ios), ios)
         disk = ios.disk()
         self.addCleanup(disk.close)
         primary = ios.read(0, len(ios.new_primary))
