@@ -412,8 +412,13 @@ def resign_addon_binaries(files, info, pagesize):
             bin_path = tmp / Path(key).name
             bin_path.write_bytes(data)
             bin_path.chmod(mode or 0o755)
-            old_info = subprocess.run(['codesign', '--display', '--verbose=4', str(bin_path)],
-                                      capture_output=True, text=True, check=True).stderr
+            old = subprocess.run(['codesign', '--display', '--verbose=4', str(bin_path)],
+                                 capture_output=True, text=True)
+            if old.returncode:
+                # Non-executable Apple payloads (for example fat Metal shader libraries) share
+                # Mach-O magic but carry no code signature; they are not ours to re-sign.
+                continue
+            old_info = old.stderr
             old_hash_m = re.search(r'^CDHash=([0-9a-f]{40})$', old_info, re.MULTILINE)
             id_m = re.search(r'^Identifier=(.+)$', old_info, re.MULTILINE)
             ps_m = re.search(r'^Page size=(\d+)$', old_info, re.MULTILINE)
