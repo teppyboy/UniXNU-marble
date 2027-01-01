@@ -33,7 +33,8 @@ volatile uint64_t native_marble_wifi_power_stats[16];
 volatile uint64_t native_marble_wifi_wake_stats[2];
 volatile uint64_t native_marble_wifi_wait_stats[4];
 volatile uint32_t native_marble_wifi_link_stats[10];
-char native_marble_wifi_text[128][160];
+constexpr unsigned kLogEntries=256, kLogWidth=160;
+char native_marble_wifi_text[kLogEntries][kLogWidth];
 volatile uint32_t native_marble_wifi_text_count;
 uint32_t native_marble_wifi_bhi[16],native_marble_wifi_pci[8];
 void marble_wifi_wake(void);
@@ -67,6 +68,10 @@ void publishDiagnostics() {
     gDiagnostics->setProperty("DmaFault",native_marble_wifi_fault,8*4);
     gDiagnostics->setProperty("BhiRegisters",native_marble_wifi_bhi,16*4);
     gDiagnostics->setProperty("PciRegisters",native_marble_wifi_pci,8*4);
+    gDiagnostics->setProperty("WaitStats",const_cast<uint64_t *>(native_marble_wifi_wait_stats),4*8);
+    gDiagnostics->setProperty("LinkStats",native_marble_wifi_link_stats,10*4);
+    gDiagnostics->setProperty("WakeStats",const_cast<uint64_t *>(native_marble_wifi_wake_stats),2*8);
+    gDiagnostics->setProperty("LogCapacity",static_cast<unsigned long long>(kLogEntries),32);
     static uint32_t publishedLogs; static bool haveLogs;
     const uint32_t logs=native_marble_wifi_text_count;
     if (!haveLogs || logs!=publishedLogs) {
@@ -91,8 +96,8 @@ void logLine(int level,const char *line) {
         native_marble_wifi_pci[4]=gBar[0x38/4]; native_marble_wifi_pci[5]=gBar[0x48/4];
         native_marble_wifi_pci[6]=gDbi[0x104/4]; native_marble_wifi_pci[7]=gDbi[0x110/4];
     }
-    unsigned at=__atomic_fetch_add(&native_marble_wifi_text_count,1u,__ATOMIC_RELAXED)%128;
-    snprintf(native_marble_wifi_text[at],160,"%llu %d %.130s",nowMs(),level,line);
+    unsigned at=__atomic_fetch_add(&native_marble_wifi_text_count,1u,__ATOMIC_RELAXED)%kLogEntries;
+    snprintf(native_marble_wifi_text[at],kLogWidth,"%llu %d %.145s",nowMs(),level,line);
     if (level<=4) IOLog("MarbleWifi %s\n",line);
     if (gDbi && strnstr(line,"wmi-diag: eid=",strlen(line))) {
         uint64_t spi=armcpu_spi_count?armcpu_spi_count(MarbleWifiMsiInterrupt):0;

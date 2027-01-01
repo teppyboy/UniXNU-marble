@@ -40,6 +40,7 @@ extern "C" {
 #include <sys/systm.h>
 #include <stdarg.h>
 #include "MarbleWifi.h"
+#include "MarbleWifiChannel.h"
 #include "nw_abi.h"
 #include "nw_control_endpoint.h"
 
@@ -70,8 +71,9 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kBeaconScanCache = 390,
+  kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kPowerDebugInfo = 115, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kBeaconScanCache = 390, kGatewayAddress = 450, kPowerProfile = 479, kHeartbeat = 481, kInterfaceSetting = 482, kExternalPowerState = 483, kAppState = 485,
+  kIpv4Params = 489, kIpv6Params = 510, kRoamParams = 531,
 };
 // events
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15 };
@@ -204,6 +206,7 @@ unsigned scanCursorNext(int pid, unsigned count, bool beacon) {
   return idx;
 }
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
+bool gPowerProfile, gExternalPower;
 uint32_t gLogged[640 / 32];
 
 void log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -534,7 +537,7 @@ void if_event_stub(ifnet_t, const struct kev_msg *) {}
 // ---- Apple80211 ----
 void fill_channel(channel &c, uint32_t mhz) {
   c.version = 1;
-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
+  marble_wifi::mhzToChannel(mhz, c.channel, c.flags);
 }
 void fill_result(scan_result &r, const nw_bss_info &b, bool clampCachedAge = false) {
   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.ch.flags |= 0x80;
@@ -609,8 +612,7 @@ int get_channels_info(apple80211req &rq) {
   info->version = 1;
   for (int i = 0, count = nw_wifi_channel_count(); i < count && info->count < 400; ++i) {
     nw_channel_info band{};
-    if (nw_wifi_channel_get(static_cast<unsigned>(i), &band) || (band.flags & 1) ||
-        band.frequency >= 5925) continue;
+    if (nw_wifi_channel_get(static_cast<unsigned>(i), &band) || (band.flags & 1)) continue;
     channel entry{};
     fill_channel(entry, band.frequency);
     const unsigned n = info->count++;
@@ -639,7 +641,7 @@ int apple80211(bool set, apple80211req &rq) {
   if (!set && type == kChannelsInfo) return get_channels_info(rq);
   nw_wifi_status st; visible_status(st);
   // (not on the stack: the largest answer is 4824 bytes)
-  union Out { uint8_t raw[5120]; channels_list chans; scan_result res; };
+  union Out { uint8_t raw[8192]; channels_list chans; scan_result res; };
   Out *outp = static_cast<Out *>(IOMallocData(sizeof(Out)));
   if (!outp) return ENOMEM;
   memset(outp, 0, sizeof(Out));
@@ -687,52 +689,28 @@ int apple80211(bool set, apple80211req &rq) {
       scanCursorResetPid(proc_pid(current_proc()));
       uint32_t freqs[64] = {};
       size_t n_freqs = 0;
-      bool onlyUnsupported6G = false;
-      if (type == kScanReq && copyLen >= 72) {
+      if ((type == kScanReq || type == kScanReqMultiple) && copyLen >= 72) {
         uint32_t chCount = 0;
         memcpy(&chCount, out.raw + 68, 4);
         const size_t maxEntries = (copyLen - 72) / sizeof(channel);
         if (chCount > 0 && chCount <= 400 && chCount <= maxEntries) {
-          unsigned validEntries = 0, skipped6G = 0;
           for (uint32_t i = 0; i < chCount; ++i) {
             channel c = {};
             memcpy(&c, out.raw + 72 + i * sizeof(channel), sizeof(channel));
-            if (c.version != 1) { validEntries = 0; n_freqs = 0; break; }
-            ++validEntries;
-            if (c.flags & 0x2000u) { ++skipped6G; continue; }
-            uint32_t mhz = 0;
-            if ((c.flags & 0x08u) || (!(c.flags & 0x10u) && c.channel >= 1 && c.channel <= 13)) {
-              if (c.channel >= 1 && c.channel <= 13) mhz = 2407u + 5u * c.channel;
-            } else if ((c.flags & 0x10u) || (c.channel >= 36 && c.channel <= 165)) {
-              if (c.channel >= 36 && c.channel <= 165) mhz = 5000u + 5u * c.channel;
-            }
+            if (c.version != 1) { n_freqs = 0; break; }
+            const uint32_t mhz = marble_wifi::channelToMhz(c.flags, c.channel);
             if (!mhz) continue;
             bool dup = false;
             for (size_t j = 0; j < n_freqs; ++j) if (freqs[j] == mhz) { dup = true; break; }
             if (!dup && n_freqs < 64) freqs[n_freqs++] = mhz;
           }
-          if (validEntries == chCount && n_freqs == 0 && skipped6G > 0)
-            onlyUnsupported6G = true;
         }
       }
       // The worker owns channel coverage and the radio deadline. Forward
       // every supported request, even when another band is in flight.
-      const bool deferred = onlyUnsupported6G;
       unsigned expected = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE);
-      do {
-        if (deferred && expected != ScanIdle) return 0;
-      } while (!__atomic_compare_exchange_n(&gScanning, &expected, deferred ? ScanDeferred : ScanRadio,
-                                             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-      if (deferred) {
-        if (!gCachedScan) {
-          __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
-          return ENOMEM;
-        }
-        uint64_t deadline;
-        clock_interval_to_deadline(20, kMillisecondScale, &deadline);
-        thread_call_enter_delayed(gCachedScan, deadline);
-        return 0;
-      }
+      while (!__atomic_compare_exchange_n(&gScanning, &expected, ScanRadio,
+                                          false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
       int result = nw_wifi_scan_channels(ssidLength ? ssid : nullptr, ssidLength, n_freqs ? freqs : nullptr, n_freqs);
       if (result) {
         if (expected != ScanRadio) __atomic_store_n(&gScanning, ScanIdle, __ATOMIC_RELEASE);
@@ -792,12 +770,46 @@ int apple80211(bool set, apple80211req &rq) {
     case kScanCacheClear:
       invalidate_scan_cache();
       return 0;
+    // WoW/sleep offload hints: accepted and recorded, but the firmware
+    // offload engine is not exposed through nw_abi yet.
+    // shortcut: hints are acknowledged without arming WoW; wire nw_abi WoW when the firmware API exists.
+    case kIpv4Params: case kIpv6Params: case kGatewayAddress: case kRoamParams:
+    case kHeartbeat: case kInterfaceSetting: case kAppState: {
+      if (rq.req_len > sizeof out.raw) return EINVAL;
+      return copy_in(rq, out.raw, rq.req_len);
+    }
+    case kExternalPowerState: {
+      uint32_t in[2] = {};
+      if (rq.req_len < sizeof(uint32_t) || copy_in(rq, in, rq.req_len < sizeof in ? rq.req_len : sizeof in)) return EFAULT;
+      gExternalPower = in[0] != 0;
+      return 0;
+    }
+    case kPowerProfile: {
+      uint32_t in[2] = {};
+      if (rq.req_len < sizeof(uint32_t) || copy_in(rq, in, rq.req_len < sizeof in ? rq.req_len : sizeof in)) return EFAULT;
+      gPowerProfile = in[0] != 0;
+      return 0;
+    }
     case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
     default: return EOPNOTSUPP;
     }
   }
   switch (type) {
-  case kPower: w[0] = 1; w[1] = 1; w[2] = gPower ? 1 : 0; return copy_out(rq, w, 24);
+  case kPower: w[0] = 1; w[1] = 1; w[2] = marble_wifi::reportedPower(gPower, st.state, NW_STA_OFF); return copy_out(rq, w, 24);
+  case kMcs: return answer_value(rq, 0);
+  case kPowerDebugInfo: {
+    if (rq.req_len > sizeof out.raw) return EINVAL;
+    w[0] = 1;
+    return copy_out(rq, out.raw, rq.req_len < 2600 ? rq.req_len : 2600);
+  }
+  case kExternalPowerState: return answer_value(rq, gExternalPower ? 1u : 0u);
+  case kPowerProfile: return answer_value(rq, gPowerProfile ? 1u : 0u);
+  case kAppState: case kInterfaceSetting: case kHeartbeat: return answer_value(rq, 0);
+  case kIpv4Params: case kIpv6Params: case kGatewayAddress: case kRoamParams: {
+    if (!rq.req_len || rq.req_len > sizeof out.raw) return EINVAL;
+    w[0] = 1;
+    return copy_out(rq, out.raw, rq.req_len);
+  }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? kWpa2Personal : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
@@ -837,7 +849,7 @@ int apple80211(bool set, apple80211req &rq) {
     out.chans.version = 1; unsigned n = 0;
     for (int i = 0, count = nw_wifi_channel_count(); i < count && n < 400; ++i) {
       nw_channel_info band{};
-      if (nw_wifi_channel_get(i, &band) || (band.flags & 1) || band.frequency >= 5925) continue;
+      if (nw_wifi_channel_get(i, &band) || (band.flags & 1)) continue;
       channel &entry = out.chans.list[n++];
       fill_channel(entry, band.frequency);
       if (!(band.flags & 2)) entry.flags |= 0x80;
