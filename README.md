@@ -105,6 +105,10 @@ SSH 直连无需 USB 转发。查看系统日志可用 `./marble debug`。开发
 
 ## 启动与刷写
 
+> **首次安装请停在分区和刷写之前。** `make_data_apfs.py` 生成的 Data 卷未加密，当前系统启动时拒绝挂载明文 Data。镜像结构检查通过不代表可以启动。已有 Data 卷请原样保留，升级或恢复时不要重新分区、重建或覆盖 Data。
+
+每次采集启动日志时，请为本次启动指定全新的输出目录，保留旧目录。只对照同一次启动的内核日志和 panic 记录。
+
 `./marble bootloader` 通过 RootStage2 协议发送 `reboot-bootloader`，识别匹配的引导加载器 Fastboot 后输出序列号。设备处于引导加载器 Fastboot 时可执行 `./marble boot` 临时启动。
 
 八核 Apple USB 模式下，只连接已配对的目标手机，安装 libimobiledevice 后运行 `./marble bootloader --from-apple`。工具核对设备身份与内核会话，发送一次重启请求，在同一 USB 端口等待 RootStage2 返回固件，检查返回计数后再进入引导加载器。运行 `./marble boot --from-apple` 可接着临时启动当前开发版镜像。若系统或配对服务失去响应，这条路径无法触发重启。
@@ -121,7 +125,7 @@ fastboot -s "$serial" reboot
 
 ### 首次安装系统卷
 
-先在分区表中建立 `unixnu` 分区，将 Data 卷的 UUID 与容量写入 `profiles/storage.json`，再完成构建。在 OrangeFox 下执行以下命令。默认只做检查，加上 `--write` 才写入，并覆盖整个 `unixnu` 分区。清单最后写入，中断后可重复执行。分区已有系统时拒绝首次安装。
+以下命令仅供查阅，不是可用的首次安装步骤。不要用生成的明文镜像执行 `--new-data` 安装，也不要在中断后重试写入。首次安装写入会覆盖整个 `unixnu` 分区。
 
 ```sh
 python3 scripts/make_data_apfs.py --os-image outputs/UniXNU_marble/inputs/system/ipsw/141-82131-106.dmg --gib 64 --out data.img --json data.json
