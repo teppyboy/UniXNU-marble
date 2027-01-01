@@ -1002,7 +1002,28 @@ static void governorThread(void *, wait_result_t)
 
         for (unsigned d = 0; d < 3; ++d) {
             curBusyPct[d] = domainBusiestPm[d] / 10u;
-            const unsigned skhz = readDomainStateKHz(d);
+            const MarbleEpssSample s = (frequencyRegisters && (configuredDomains & (1u << d)))
+                ? marble_epss_read_sample(frequencyRegisters, d)
+                : MarbleEpssSample{};
+            const unsigned skhz = s.hw_khz;
+            if (frequencyRegisters && (configuredDomains & (1u << d))) {
+                const uint32_t prevEn = __atomic_load_n(&domainEnabled[d], __ATOMIC_RELAXED);
+                const uint32_t prevHw = __atomic_load_n(&domainHwState[d], __ATOMIC_RELAXED);
+                const MarbleEpssTransition tr = marble_epss_transition(prevEn, prevHw, s);
+                __atomic_store_n(&domainEnabled[d], s.en, __ATOMIC_RELAXED);
+                __atomic_store_n(&domainHwState[d], s.hw_ratio, __ATOMIC_RELAXED);
+                if (s.hw_ratio != 0u)
+                    __atomic_fetch_or(&domainHwSettled, 1u << d, __ATOMIC_RELAXED);
+                static unsigned domTransitionLogs[3];
+                if (tr.changed && domTransitionLogs[d] < 8u) {
+                    ++domTransitionLogs[d];
+                    const uint32_t dcvsNow = marble_epss_domain_regs(frequencyRegisters, d)[kEpssDcvsCtrlOff / 4u];
+                    IOLog("MarbleCPU: domain=%u transition en=%u->%u dcvs=%x hw=%u->%u voteRb=%u rb=%u smp=%u/%u\n",
+                          d, prevEn & 1u, s.en, dcvsNow,
+                          prevHw * kEpssFreqStepKHz, s.hw_khz, s.vote_rb, s.hw_ratio,
+                          armcpu_smp_running, armcpu_smp_requested);
+                }
+            }
             marble_cpu_dvfs_diag[d] = skhz;
             marble_cpu_dvfs_diag[6 + d] = curBusyPct[d];
             if (curBusyPct[d] >= 85u && skhz > 0u) {

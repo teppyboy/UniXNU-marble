@@ -119,4 +119,26 @@ static inline MarbleEpssSample marble_epss_wait_hw_state(
     }
 }
 
+struct MarbleEpssTransition {
+    bool changed;
+    bool en_changed;
+    bool hw_active_changed;
+    bool became_active;
+};
+
+static inline MarbleEpssTransition marble_epss_transition(
+    uint32_t prev_en,
+    uint32_t prev_hw_ratio,
+    const MarbleEpssSample &cur)
+{
+    MarbleEpssTransition t = {};
+    const bool was_active = (prev_hw_ratio != 0u);
+    const bool now_active = (cur.hw_ratio != 0u);
+    t.en_changed = ((prev_en & 1u) != (cur.en & 1u));
+    t.hw_active_changed = (was_active != now_active);
+    t.became_active = (!was_active && now_active);
+    t.changed = t.en_changed || t.hw_active_changed;
+    return t;
+}
+
 #endif // MARBLE_EPSS_H
