@@ -28,7 +28,7 @@ static bool grantVideoToolboxSandbox(void)
         IOService *svc = OSDynamicCast(IOService, obj);
         if (svc && strcmp(svc->getMetaClass()->getClassName(),
                           "AppleVideoToolboxParavirtualizationDriver") == 0) {
-            svc->setProperty("NativeSandboxGrantProcess", "*");
+            svc->setProperty("NativeSandboxGrantProcess", "airplayd,audiomxd,avconferenced,cameracaptured,mediaplaybackd,photosfaced,videocodecd");
             granted = true;
             break;
         }
