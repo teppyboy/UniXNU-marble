@@ -394,9 +394,10 @@ def _fstab_entry(name, fs_name, fs_file, fs_type, fs_mntopts, fs_role, fs_passno
 def allow_unencrypted_data(tree):
     """Allow the stock APFS check to mount unencrypted Data on this SEP-less port via /filesystems/DoNotUseSEP.
 
-    Also advertise /filesystems/e-apfs = 1 matching the reference D83AP ADT so keybagd's
-    MKBDeviceSupportsEnhancedAPFS() matches the target APFS container role model, and populate
-    /filesystems/fstab with both boot-container APFS volume roles present on marble:
+    Do not advertise /filesystems/e-apfs: marble uses an unencrypted single Data volume (role 0x40)
+    with no split User volume (role 0x2) and no pre-seeded usersession.kb. Advertising e-apfs forces
+    usermanagerd into splitUserVolumeEnabled=1, which panics on first boot when usersession.kb is absent.
+    Populate /filesystems/fstab with both boot-container APFS volume roles present on marble:
     System (0x1, sealed, ro) and Data (0x40, unencrypted, rw), matching D83AP.
     """
     _, nodes = tree
@@ -414,7 +415,6 @@ def allow_unencrypted_data(tree):
     nodes.append(({
         'name': b'filesystems\0',
         'DoNotUseSEP': _u32(1),
-        'e-apfs': _u32(1),
     }, [fstab]))
 
 

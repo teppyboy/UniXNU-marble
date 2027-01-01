@@ -19,7 +19,7 @@ class UnencryptedDataFlag(unittest.TestCase):
         self.assertEqual(end, len(raw))
         fs_props, fs_children = next(n for n in parsed[1] if n[0]['name'] == b'filesystems\0')
         self.assertEqual(fs_props['DoNotUseSEP'], (1).to_bytes(4, 'little'))
-        self.assertEqual(fs_props['e-apfs'], (1).to_bytes(4, 'little'))
+        self.assertNotIn('e-apfs', fs_props)
         self.assertEqual(len(fs_children), 1)
         fstab_props, fstab_entries = fs_children[0]
         self.assertEqual(fstab_props['name'], b'fstab\0')
