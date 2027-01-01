@@ -224,8 +224,8 @@ class KernelPatchChecks(unittest.TestCase):
         patch = ROOT / 'patches/xnu-12377/fairplay-pager.patch'
         self.assertTrue(patch.is_file())
         text = patch.read_text()
-        self.assertIn('osfmk/vm/FairPlayPager.c', text)
-        self.assertIn('files.arm64', text)
+        self.assertIn('bsd/kern/FairPlayPager.c', text)
+        self.assertIn('bsd/conf/files', text)
         self.assertIn('unixnu_fairplay_pager_init', text)
         self.assertIn('cdevsw_add(', text)
         self.assertIsNone(re.search(r'cdevsw_add\s*\(\s*-1\b', text), 'cdevsw slot -1 is unsafe')
