@@ -1,6 +1,6 @@
 # marble 开发指南
 
-设备为 Redmi Note 12 Turbo 或 POCO F5，平台 SM7475，GPU Adreno 725。设备仓与 [NativeMetal](https://github.com/FoXLinne/NativeMetal) 使用 `os27` 分支。当前开发版由 XNU 接管 Apple USB，使用八核。调试时也可使用 RootStage 常驻 USB，此时固件占用亲和编号 `0x100` 的核心，XNU 使用七核。
+设备为 Redmi Note 12 Turbo 或 POCO F5，平台 SM7475，GPU Adreno 725。设备仓与 [NativeMetal](https://github.com/FoXLinne/NativeMetal) 使用 `os27` 分支。`board.toml` 默认使用 RootStage 常驻 USB（`rootstage-runtime-usb=3`、`cpus=7`），固件占用亲和编号 `0x100` 的核心，XNU 使用七核。改为 `rootstage-runtime-usb=1` 与 `cpus=8` 后由 XNU 接管 Apple USB，使用八核。
 
 设备上游为 [UniXNU-fuxi](https://github.com/UniXNU/UniXNU-fuxi)。对照 Xiaomi 13 的 iOS 驱动时使用 `upstream/main`，本地源码位于 `work/upstream/UniXNU-fuxi`。Adreno 740 的图形与显示实现可供对照，marble 使用 SM7475 的硬件配置。上游版本记录见 [upstream_revisions.json](upstream_revisions.json)。
 
@@ -134,7 +134,7 @@ fastboot -s "$serial" reboot
 
 ### 有线充电与电量统计
 
-`mi-pps=1` 开启小米墙充认证。`mi-pps=0` 仅观察认证状态。协议移植自 [fuxi 45cac2ea](https://github.com/UniXNU/UniXNU-fuxi/tree/45cac2ea60b625ccc46ab4f3b1a4caed70987cf6/package)，数据角色切换参考 [QcomDwc3 a24abde6](https://github.com/UniXNU/QcomDwc3/tree/a24abde6436f8b52e749e7f5e376a2aa61b8fa12)。marble 使用本机原厂 `qti_battery_charger_main.ko` 的属性编号。更换 ADSP 固件后应先核对编号。只有确认处于 PD 受电模式、没有电脑数据连接且电池读数有效时才尝试认证。PPS 合约、充电泵、限流及温控由原厂固件管理。
+小米墙充认证默认关闭，仅观察认证状态。在 `board.toml` 加入 `mi-pps=1` 后开启。协议移植自 [fuxi 45cac2ea](https://github.com/UniXNU/UniXNU-fuxi/tree/45cac2ea60b625ccc46ab4f3b1a4caed70987cf6/package)，数据角色切换参考 [QcomDwc3 a24abde6](https://github.com/UniXNU/QcomDwc3/tree/a24abde6436f8b52e749e7f5e376a2aa61b8fa12)。marble 使用本机原厂 `qti_battery_charger_main.ko` 的属性编号。更换 ADSP 固件后应先核对编号。只有确认处于 PD 受电模式、没有电脑数据连接且电池读数有效时才尝试认证。PPS 合约、充电泵、限流及温控由原厂固件管理。
 
 通过 SSH 执行 `/usr/sbin/ioreg -r -c MarbleBattery -l -w0`。查看 `MarbleChargeStatus` 的 `gauge`、`pd_verified`、`fast` 和 `icl_ua`。前三项分别表示电池认证、适配器认证和电量计快充模式，最后一项是输入限流。协议状态不能用来推算实际瓦数。`MarblePowerValid` 为真时，`MarbleUSBInputMilliwatts` 为输入功率，`MarbleBatteryMilliwatts` 为电池净功率，正值表示充入。若 ioreg 将负数显示成无符号数，按 64 位有符号数解读。`CurrentCapacity` 是系统显示电量，`MarbleGaugeRSOC` 是电量计读数，`MaximumCapacityPercent` 使用电量计的健康度。
 
