@@ -578,7 +578,7 @@ def read_img_blocks(path):
 
 def parse_omap_obj(b):
     d: dict[str, int] = dict(zip(('om_flags', 'om_snap_count', 'om_tree_type', 'om_snapshot_tree_type'),
-                 struct.unpack_from('<IIII', b, 0x20)))
+                 struct.unpack_from('<IIII', b, 0x20), strict=True))
     d['om_tree_oid'], d['om_snapshot_tree_oid'], d['om_most_recent_snap'] = \
         struct.unpack_from('<QQQ', b, 0x30)
     d['oid'], d['xid'] = struct.unpack_from('<QQ', b, 8)
@@ -847,7 +847,7 @@ def snap_meta_records(path):
         if n['is_leaf']:
             recs.extend(n['entries'])
         else:
-            for k, v in n['entries']:
+            for _k, v in n['entries']:
                 walk(struct.unpack_from('<Q', v, 0)[0])
 
     walk(root)
