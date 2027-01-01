@@ -391,12 +391,13 @@ struct Touch {
         result = read(0x10070, info, bytes);
         if (result) return result;
         if (!checksum(info, bytes)) return GENI_ERR_PROTO;
+        const size_t payload = bytes - 2; // Exclude the trailing checksum.
         size_t at = 2 + 16 + 10 + 4;
         for (unsigned i = 0; i < 5; ++i) {
-            if (at >= bytes) return GENI_ERR_PROTO;
+            if (at >= payload) return GENI_ERR_PROTO;
             at += 1 + 2 * info[at];
         }
-        if (at + 52 > bytes) return GENI_ERR_PROTO;
+        if (at + 52 > payload) return GENI_ERR_PROTO;
         uint32_t events = little32(info + at + 44);
         IOLog("MarbleTouch: IC info=%lu event=%x head=%u point=%u\n", bytes,
             events, little16(info + at + 48), little16(info + at + 50));
@@ -531,13 +532,21 @@ extern "C" bool native_marble_touch_wake(uint32_t irq) {
 }
 extern "C" void native_marble_touch_start(void) {
     static bool started;
-    if (__atomic_exchange_n(&started, true, __ATOMIC_RELAXED)) return;
-    native_marble_input_profile_init();
+    if (__atomic_exchange_n(&started, true, __ATOMIC_ACQUIRE)) return;
+    if (!touchStage) native_marble_input_profile_init();
+    touchResult = 0;
     touchStage = 1;
     thread_t thread;
     kern_return_t result = kernel_thread_start(worker, nullptr, &thread);
+    // HID starts touch only once during boot.
+    if (result) result = kernel_thread_start(worker, nullptr, &thread);
     if (!result) thread_deallocate(thread);
-    else IOLog("MarbleTouch: thread start=%d\n", result);
+    else {
+        touchResult = result;
+        touchStage = 4;
+        IOLog("MarbleTouch: thread start=%d\n", result);
+        __atomic_store_n(&started, false, __ATOMIC_RELEASE);
+    }
 }
 extern "C" void native_marble_touch_report(char *out, unsigned size) {
     snprintf(out, size, "MarbleTouch stage=%u result=%d irq=%u events=%u frames=%u invalid=%u header=%08x interrupts=%u driven=%u",
