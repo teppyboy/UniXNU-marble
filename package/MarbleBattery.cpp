@@ -758,6 +758,7 @@ class MarbleBattery : public IOPMPowerSource {
             const bool currentRead = self->bm.in_flight && self->bm.cursor == BmCurrent;
             const bool hudSample = self->bm.sample_only == 2;
             const uint32_t before = self->bm.monitor_updates;
+            const uint32_t errorsBefore = self->bm.errors;
             const int result = marble_battmgr_receive(&self->bm, data, length);
             if (self->bm.monitor_updates != before) self->monitorReadMs = chargeNowMs();
             if (hudSample && result == BmSampleDone) {
@@ -768,7 +769,7 @@ class MarbleBattery : public IOPMPowerSource {
                 if (self->bm.valid & (1u << BmUsbCurrent)) native_charger_stats[6] = self->bm.value[BmUsbCurrent];
             }
             if (currentRead && (result == BmAnswer || result == BmCycleDone || result == BmSampleDone) &&
-                (self->bm.valid & (1u << BmCurrent))) {
+                self->bm.errors == errorsBefore && (self->bm.valid & (1u << BmCurrent))) {
                 MarbleBatterySnapshot sample;
                 marble_battmgr_snapshot(&self->bm, &sample);
                 clock_sec_t seconds;
@@ -909,6 +910,7 @@ public:
         if (refresh) refresh->cancelTimeout();
         if (gaugeTimer) gaugeTimer->cancelTimeout();
         if (hudPowerTimer) hudPowerTimer->cancelTimeout();
+        if (authTimer) authTimer->cancelTimeout();
         if (ucsiTimer) ucsiTimer->cancelTimeout();
         if (loop) {
             if (inbox) loop->removeEventSource(inbox);
