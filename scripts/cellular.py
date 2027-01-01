@@ -23,7 +23,7 @@ def build_agent(output):
     subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang++', '-std=c++17', '-fobjc-arc',
         '-Wall', '-Wextra', '-Werror', '-target', IOS_TARGET, '-Os',
         '-framework', 'Foundation', '-framework', 'SystemConfiguration',
-        '-framework', 'CoreTelephony', source, '-o', exe], check=True)
+        '-framework', 'CoreTelephony', '-framework', 'Network', source, '-o', exe], check=True)
     return exe
 
 

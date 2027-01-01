@@ -1,0 +1,38 @@
+--- a/MarblePdp.cpp
++++ b/MarblePdp.cpp
+@@ -15,7 +15,7 @@
+ #include "XiguaBasebandTx.h"
+ #include "XiguaNasImsPref.h"
+ 
+-extern "C" void coachz_modem_data_receiver(void (*)(uint32_t, const uint8_t *, uint32_t, uint32_t));
++extern "C" void marble_register_rx(void (*)(uint32_t, const uint8_t *, uint32_t, uint32_t, bool));
+ 
+ namespace {
+ /* BSD owns queuing and congestion feedback. The MPSS worker owns DMA
+@@ -145,7 +145,7 @@
+   else { p->rx+=batch.count; p->bytes_in+=batch.bytes; }
+   IOLockUnlock(bb_pdp_lock);
+ }
+-static void bb_pdp_receive(uint32_t mux, const uint8_t *ip, uint32_t n, uint32_t version)
++static void bb_pdp_receive(uint32_t mux, const uint8_t *ip, uint32_t n, uint32_t version, bool verified)
+ {
+   if (!bb_pdp_lock || !cbp_mux_ok(mux) || !n || (version != 4 && version != 6)) return;
+   auto *p = &bb_pdp_ifaces[mux - 1u];
+@@ -157,6 +157,8 @@
+   mbuf_t m = nullptr;
+   if (mbuf_allocpacket(MBUF_DONTWAIT, n, nullptr, &m) || !m) return;
+   if (mbuf_copyback(m, 0, n, ip, MBUF_DONTWAIT)) { mbuf_freem(m); return; }
++  if (verified)
++    mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffff);
+   mbuf_pkthdr_setrcvif(m, p->ifp);
+   mbuf_pkthdr_setheader(m, mbuf_data(m));
+   bpf_tap_in(p->ifp, DLT_RAW, m, nullptr, 0);
+@@ -209,7 +211,7 @@
+     }
+     printf("COACHZ pdp: pdp_ip%u mux %u registered result %d (initially down)\n", i, i + 1u, error);
+   }
+-  coachz_modem_data_receiver(bb_pdp_receive);
++  marble_register_rx(bb_pdp_receive);
+   bb_pdp_initialized = 1;
+ }
+ // The MPSS worker owns all staged packets and all GSI submission.

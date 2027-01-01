@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
-enum { XiguaBasebandTxBatch=8 };
+enum { XiguaBasebandTxBatch=32 };
 struct XiguaBasebandTxPacket { const uint8_t *ip; uint32_t bytes; };
 extern "C" {
 void xigua_baseband_tx_kick(void);

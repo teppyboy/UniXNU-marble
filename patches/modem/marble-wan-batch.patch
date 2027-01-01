@@ -1,0 +1,52 @@
+--- a/MarblePdp.cpp
++++ b/MarblePdp.cpp
+@@ -119,6 +119,27 @@
+   p->dropped += p->count;
+   p->count = 0;
+ }
++// Only the MPSS worker calls receive and flush. Flush at a mux transition,
++// the batch bound, and the end of every drain, including error exits.
++static struct {
++  bb_pdp_if *owner;
++  mbuf_t head, tail;
++  uint32_t count, bytes;
++} marble_rx;
++extern "C" void marble_pdp_flush_rx(void)
++{
++  if (!marble_rx.head) return;
++  const auto batch=marble_rx;
++  marble_rx={};
++  auto *p=batch.owner;
++  ifnet_stat_increment_param inc={};
++  inc.packets_in=batch.count; inc.bytes_in=batch.bytes;
++  const errno_t status=ifnet_input(p->ifp,batch.head,&inc);
++  IOLockLock(bb_pdp_lock);
++  if (status) p->dropped+=batch.count;
++  else { p->rx+=batch.count; p->bytes_in+=batch.bytes; }
++  IOLockUnlock(bb_pdp_lock);
++}
+ static void bb_pdp_receive(uint32_t mux, const uint8_t *ip, uint32_t n, uint32_t version)
+ {
+   if (!bb_pdp_lock || !cbp_mux_ok(mux) || !n || (version != 4 && version != 6)) return;
+@@ -134,14 +155,13 @@
+   mbuf_pkthdr_setrcvif(m, p->ifp);
+   mbuf_pkthdr_setheader(m, mbuf_data(m));
+   bpf_tap_in(p->ifp, DLT_RAW, m, nullptr, 0);
+-  ifnet_stat_increment_param inc = {};
+-  inc.packets_in = 1; inc.bytes_in = n;
+-  /* ifnet_input consumes the packet on both outcomes. */
+-  const errno_t status = ifnet_input(p->ifp, m, &inc);
+-  IOLockLock(bb_pdp_lock);
+-  if (status) ++p->dropped;
+-  else { ++p->rx; p->bytes_in += n; }
+-  IOLockUnlock(bb_pdp_lock);
++  if (marble_rx.owner!=p) marble_pdp_flush_rx();
++  marble_rx.owner=p;
++  if (marble_rx.tail) mbuf_setnextpkt(marble_rx.tail,m);
++  else marble_rx.head=m;
++  marble_rx.tail=m;
++  marble_rx.bytes+=n;
++  if (++marble_rx.count>=32) marble_pdp_flush_rx();
+ }
+ static void bb_pdp_init()
+ {

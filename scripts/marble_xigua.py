@@ -66,6 +66,19 @@ def prepare_bridge(qcom, out):
     staging = tree / 'commcenter'
     apply_patch(staging, 'marble-sdx-board.patch')
     apply_patch(staging, 'marble-nas-completion.patch')
+    apply_patch(staging, 'marble-lte-voice.patch')
+    apply_patch(staging, 'marble-wan-batch.patch')
+    apply_patch(staging, 'marble-wda.patch')
+    apply_patch(staging, 'marble-wan-dispatch.patch')
+    apply_patch(staging, 'marble-qmap5.patch')
+    apply_patch(staging, 'marble-pdp-chain.patch')
+    apply_patch(staging, 'marble-rx-checksum.patch')
+    apply_patch(staging, 'marble-pdp-buffers.patch')
+    apply_patch(staging, 'marble-pdp-rx-list.patch')
+    apply_patch(staging, 'marble-wds-reject.patch')
+    apply_patch(staging, 'marble-wds-monitor.patch')
+    apply_patch(staging, 'marble-wds-publication.patch')
+    apply_patch(staging, 'marble-nas-selection.patch')
     # Avoid colliding with the board QRTR object used by other processors.
     (tree / 'transport/QcomQrtr.c').rename(tree / 'transport/MarbleSdxQrtr.c')
     return staging / 'coachz_baseband.cpp'

@@ -1,0 +1,107 @@
+--- a/MarbleNasOwner.inc
++++ b/MarbleNasOwner.inc
+@@ -79,7 +79,9 @@
+ static bool mnExpected(const NasSubOwner &o,unsigned msg) {
+     return (msg==QmNasBind && o.client.pending) || (msg==kNasRegisterEvents && o.register_pending) ||
+         (msg==kNasGetPlmnName && o.opname_pending) || (msg==QmNasSystemInfo && o.pending) ||
+-        (msg==kNasGetSignal && o.signal_pending);
++        (msg==kNasGetSignal && o.signal_pending) ||
++        (msg==XIGUA_NAS_GET_SYS_SEL_PREF && o.syspref_pending) ||
++        (msg==XIGUA_NAS_SET_SYS_SEL_PREF && o.syspref_set_pending);
+ }
+ static void mnClear(unsigned sub) {
+     auto *v=mnStats(sub);
+--- a/MarbleNasState.inc
++++ b/MarbleNasState.inc
+@@ -10,6 +10,7 @@
+ #include "XiguaNasImsPref.h"
+ #include "XiguaBasebandControlContext.h"
+ 
++extern "C" void marble_nas_selection(unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);
+ namespace {
+ constexpr unsigned kNasRegisterEvents = 3, kNasSystemIndication = 0x4e;
+ constexpr unsigned kNasRegisterSystem = 0x18, kNasRegisterSignal = 0x19;
+@@ -49,7 +50,9 @@
+     uint16_t serial;
+     uint8_t bind_attempts, register_attempts, refresh_timeouts, opname_attempts;
+     bool pending, registered, register_pending, opname_pending, opname_queried, register_without_opname;
+-    bool syspref_pending, syspref_queried, syspref_set_pending, syspref_applied;
++    bool syspref_pending, syspref_set_pending;
++    enum Selection { Read, SetUsage, Verify, Done } selection;
++    uint32_t selectionSent;
+     bool plmn_valid;
+     uint8_t plmn_pcs, opname_pcs;
+     uint16_t plmn_mcc, plmn_mnc, opname_mcc, opname_mnc;
+@@ -391,9 +394,8 @@
+     o.opname_queried = false;
+     o.opname_attempts = 0;
+     o.syspref_pending = false;
+-    o.syspref_queried = false;
++    o.selection = NasSubOwner::Read;
+     o.syspref_set_pending = false;
+-    o.syspref_applied = false;
+     o.plmn_valid = false;
+     o.plmn_mcc = o.plmn_mnc = o.opname_mcc = o.opname_mnc = 0;
+     o.plmn_pcs = o.opname_pcs = 0;
+@@ -543,8 +545,8 @@
+         if (o.pending && o.refresh_timeouts < 2) ++o.refresh_timeouts;
+         if (o.opname_pending)
+             o.opname_queried = o.opname_attempts >= 3;
+-        if (o.syspref_pending) o.syspref_queried = true;
+-        if (o.syspref_set_pending) o.syspref_applied = true;
++        if (o.syspref_pending) o.selection = NasSubOwner::Done;
++        if (o.syspref_set_pending) o.selection = NasSubOwner::Verify;
+         o.pending = false;
+         o.register_pending = false;
+         o.opname_pending = false;
+@@ -600,6 +602,24 @@
+         return;
+     }
+     if (!o.registered) return;
++    // Use the bound NAS client for the data SIM. Leave RAT, PLMN,
++    // band masks and acquisition order under modem/carrier control.
++    // SET acknowledges receipt. Read the applied value on a later NAS
++    // refresh without delaying registration, signal or operator queries.
++    if (o.selection != NasSubOwner::Done &&
++        (o.selection != NasSubOwner::Verify || now-o.selectionSent >= 2000) &&
++        mdTarget(now) == sub+1 && !mdBusy()) {
++        const bool set = o.selection == NasSubOwner::SetUsage;
++        const unsigned n = set ? xigua_nas_build_syspref_data_centric(txn, request, sizeof request)
++                               : xigua_nas_build_syspref_get(txn, request, sizeof request);
++        if (n && mnQueue(sub, o.client.local_port, peer->node, peer->port, request, n)) {
++            o.syspref_pending = !set;
++            o.syspref_set_pending = set;
++            if (set) o.selectionSent = now;
++            o.deadline = now + kNasReadTimeout;
++            return;
++        }
++    }
+     if (o.signal_due) {
+         const uint8_t signal[] = {0, uint8_t(txn), uint8_t(txn >> 8), 0x4f, 0, 0, 0};
+         if (mnQueue(sub, o.client.local_port, peer->node, peer->port, signal, sizeof signal)) {
+@@ -823,6 +843,25 @@
+     if (rc < 0) { mnCount(sub, 7); return true; }
+     if (!mnExpected(o, message)) return true;
+     mnStats(sub)[2] = mnStats(sub)[2] + 1;
++    if (o.syspref_pending || o.syspref_set_pending) {
++        const bool set = o.syspref_set_pending;
++        o.syspref_pending = o.syspref_set_pending = false;
++        uint32_t len = 0;
++        const auto *u = cbd_find(sdu, bytes, 0x1f, &len);
++        const unsigned usage = u && len == 4 ? cbd_rd32(u) : ~0u;
++        const auto *m = cbd_find(sdu, bytes, 0x11, &len);
++        const unsigned mode = m && len == 2 ? cbd_rd16(m) : ~0u;
++        const auto *sa = cbd_find(sdu, bytes, 0x2c, &len);
++        const unsigned bands = sa && len == 64 ?
++            ((sa[0]&1) | ((sa[0]>>6)&2) | ((sa[9]>>3)&4)) : ~0u;
++        marble_nas_selection(sub+1, o.selection, rc, usage, mode, bands);
++        if (set) o.selection = NasSubOwner::Verify;
++        else if (!rc && o.selection == NasSubOwner::Read && usage == 1)
++            o.selection = NasSubOwner::SetUsage;
++        else o.selection = NasSubOwner::Done;
++        o.due = now;
++        return true;
++    }
+     if (message == kNasGetSignal && o.signal_pending) {
+         o.signal_pending = false;
+         mnStats(sub)[6] = rc;

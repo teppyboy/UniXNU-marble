@@ -1,0 +1,87 @@
+--- a/MarbleWdsOwner.inc
++++ b/MarbleWdsOwner.inc
+@@ -58,6 +58,25 @@
+     const auto *d=native_radio_status[0];
+     return sub==2 && d[1] && !d[2] && !d[3] && native_xigua_control[10] &&
+         !native_xigua_control[11] && !native_xigua_control[18] && native_xigua_nas2[3];
++}
++// A NAS/DMS GET can time out during handover. Keep the verified WDS
++// owner while its SIM, modem and control generation remain valid.
++static bool marbleBearerOwner(const QmWdsSession &s) {
++    const unsigned sub=s.config.subscription;
++    if (sub<1 || sub>2 || s.bound!=sub || !native_xigua_control[10] ||
++        native_xigua_control[11] || native_xigua_control[18]) return false;
++    if (native_xigua_dds[0] && (!mwdsCookie || mwdsCookie!=mdCookie(sub))) return false;
++    const auto *d=native_radio_status[0];
++    if (d[1] && !d[2] && d[3]!=0) return false;
++    if (sub==2) return native_xigua_nas2[3];
++    // Serving System may report searching during cell reselection.
++    // The bound WDS monitor owns disconnects for both subscriptions.
++    return native_xigua_uim[3]==1 && native_xigua_uim[5]==1 &&
++        native_xigua_uim[6]==2 && native_xigua_uim[7]==7 && native_xigua_nas[3];
++}
++static bool marbleKeepBearer(const QmWdsSession &s) {
++    return s.ready && s.handle && !s.failed && !s.uncertain && s.connection==2 &&
++        marbleBearerOwner(s);
+ }
+ static bool marbleCanStart() {
+     const unsigned target=mdTarget(bb_now_ms());
+--- a/MarbleEmbedded.inc
++++ b/MarbleEmbedded.inc
+@@ -169,7 +169,8 @@
+     if(s.ready&&((s.settings.present&needed)!=needed||s.settings.mtu<1280||s.settings.mtu>CBP_MTU))
+         bb_embedded.error=EINVAL;
+     if(!bb_cellular_has_time(now,kWdsStopLeadMs)||s.failed||bb_embedded.error||
+-       ((s.ready||s.phase==QmWdsSessionStart)&&!marbleDataLive(s.config.subscription)))
++       (s.ready&&!marbleKeepBearer(s))||
++       (s.phase==QmWdsSessionStart&&!marbleBearerOwner(s)))
+         bb_embedded.closing=true;
+     if(s.phase==QmWdsSessionStart&&!s.pending&&!bb_cellular_has_time(now,kWdsStopLeadMs+60000))
+         bb_embedded.closing=true;
+@@ -189,7 +190,10 @@
+         marbleMonitor(s,now);
+         return;
+     }
+-    if(s.phase==QmWdsSessionStart && !s.pending && mdTarget(now)!=s.config.subscription)return;
++    // During reselection defer an unsent Start. An outstanding Start
++    // must consume its own reply before deciding the bearer is down.
++    if(s.phase==QmWdsSessionStart && !s.pending &&
++       (mdTarget(now)!=s.config.subscription || !marbleDataLive(s.config.subscription)))return;
+     uint8_t request[160];
+     const unsigned bytes=(unsigned)qm_wds_session_next(&s,bb_embedded.epoch,1,now,request,sizeof request);
+     if(!bytes)return;
+--- a/MarbleCellular.inc
++++ b/MarbleCellular.inc
+@@ -242,7 +242,7 @@
+         return;
+     }
+     const unsigned now=bb_now_ms();
+-    if (link.live && int32_t(now-link.next)<0) return;
++    if (link.next && int32_t(now-link.next)<0) return;
+     link.next=now+20;
+     auto *r=native_xigua_recheck;
+     const unsigned wake=unsigned(marble_system_sleep[2]),user=unsigned(marble_system_sleep[23]);
+@@ -256,13 +256,18 @@
+     r[16]=wake;r[17]=user;r[18]=awaitingNas;r[19]=sample;
+     if (!link.live) {
+         const int rc=begin(ifp,bb_embedded.session.settings);
+-        if (rc) { v[2]=rc;return; }
++        if (rc) {
++            v[2]=rc;
++            withdraw();
++            link.next=now+1000;
++            return;
++        }
+     }
+     if (!link.routed) return;
+-    // Like xigua bb_embedded_publish, use only an active WDS owner. Do not
+-    // publish while an unconfirmed handle or an untested interface exists.
+-    if (!link.announced && native_xigua_service[0]==1 && link.verified &&
+-        native_xigua_wds[24]>=2 && marbleDataLive(bb_embedded.session.config.subscription)) {
++    // WDS has confirmed the bearer, address readback and scoped route.
++    // External reachability diagnostics must not gate the system resolver.
++    if (!link.announced && native_xigua_service[0]==1 && link.assigned &&
++        marbleKeepBearer(bb_embedded.session)) {
+         const auto &n=link.net;
+         MarbleCellConfig c={};
+         c.active=1;c.index=link.index;c.mtu=n.mtu;c.address=n.address;c.mask=n.mask;

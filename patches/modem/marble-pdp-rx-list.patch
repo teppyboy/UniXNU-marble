@@ -1,0 +1,66 @@
+--- a/MarblePdp.cpp
++++ b/MarblePdp.cpp
+@@ -128,11 +128,36 @@
+ // the batch bound, and the end of every drain, including error exits.
+ static struct {
+   bb_pdp_if *owner;
+-  mbuf_t head, tail;
++  mbuf_t head, tail, spare;
+   uint32_t count, bytes;
+ } marble_rx;
++// Do not preallocate for isolated packets. Once a batch is established,
++// grow in powers of two, capped by the 32-packet DLIL delivery boundary.
++static mbuf_t marble_rx_allocate(uint32_t length)
++{
++  if (length<=2048 && marble_rx.count>=4) {
++    if (!marble_rx.spare) {
++      unsigned chunks=1;
++      const unsigned n=marble_rx.count<8 ? 4 : marble_rx.count<16 ? 8 : 16;
++      const unsigned left=32-marble_rx.count;
++      mbuf_allocpacket_list(n<left ? n : left, MBUF_DONTWAIT, 2048, &chunks, &marble_rx.spare);
++    }
++    if (marble_rx.spare) {
++      mbuf_t m=marble_rx.spare;
++      marble_rx.spare=mbuf_nextpkt(m);
++      mbuf_setnextpkt(m,nullptr);
++      return m;
++    }
++  }
++  mbuf_t m=nullptr;
++  return mbuf_allocpacket(MBUF_DONTWAIT,length,nullptr,&m) ? nullptr : m;
++}
+ extern "C" void marble_pdp_flush_rx(void)
+ {
++  if (marble_rx.spare) {
++    mbuf_freem_list(marble_rx.spare);
++    marble_rx.spare=nullptr;
++  }
+   if (!marble_rx.head) return;
+   const auto batch=marble_rx;
+   marble_rx={};
+@@ -154,8 +179,15 @@
+   if (!usable) p->dropped++;
+   IOLockUnlock(bb_pdp_lock);
+   if (!usable || !(ifnet_flags(p->ifp) & IFF_UP)) return;
+-  mbuf_t m = nullptr;
+-  if (mbuf_allocpacket(MBUF_DONTWAIT, n, nullptr, &m) || !m) return;
++  if (marble_rx.owner!=p) marble_pdp_flush_rx();
++  mbuf_t m=marble_rx_allocate(n);
++  if (!m) {
++    IOLockLock(bb_pdp_lock);
++    ++p->dropped;
++    IOLockUnlock(bb_pdp_lock);
++    ifnet_stat_increment_in(p->ifp,0,0,1);
++    return;
++  }
+   // Most IP datagrams fit one newly allocated cluster.
+   if (!mbuf_next(m) && mbuf_trailingspace(m)>=n) {
+     memcpy(mbuf_data(m),ip,n);
+@@ -170,7 +202,6 @@
+   mbuf_pkthdr_setrcvif(m, p->ifp);
+   mbuf_pkthdr_setheader(m, mbuf_data(m));
+   bpf_tap_in(p->ifp, DLT_RAW, m, nullptr, 0);
+-  if (marble_rx.owner!=p) marble_pdp_flush_rx();
+   marble_rx.owner=p;
+   if (marble_rx.tail) mbuf_setnextpkt(marble_rx.tail,m);
+   else marble_rx.head=m;

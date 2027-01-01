@@ -2,6 +2,7 @@
 // Board network service for the temporary iOS 27 system. SCDynamicStore is
 // a system SPI on this target. Only this session's service keys are written.
 #import <Foundation/Foundation.h>
+#import <Network/Network.h>
 #import <CoreTelephony/CTTelephonyNetworkInfo.h>
 #import <CoreTelephony/CTSubscriberInfo.h>
 #include <arpa/inet.h>
@@ -317,7 +318,217 @@ static void rebuildIconCacheOnce() {
     }
     close(fd);
 }
+// Explicit, size-bounded cellular probe even when Wi-Fi owns the default route.
+static void readCellularResponse(nw_connection_t connection, NSMutableData *buffer,
+                                 dispatch_semaphore_t done) {
+    nw_connection_receive(connection,1,65536,^(dispatch_data_t chunk,
+        nw_content_context_t, bool complete, nw_error_t error) {
+        if (chunk) dispatch_data_apply(chunk, ^bool(dispatch_data_t,size_t,const void *data,size_t size) {
+            [buffer appendBytes:data length:size]; return true;
+        });
+        if (error || complete || buffer.length>6065536) dispatch_semaphore_signal(done);
+        else readCellularResponse(connection,buffer,done);
+    });
+}
+static int boundCellularDownload(bool alternate) {
+    @autoreleasepool {
+        MarbleCellConfig c{};
+        if (readConfig(c) || !matchingInterface(c)) return 2;
+        auto params=nw_parameters_create_secure_tcp(NW_PARAMETERS_DEFAULT_CONFIGURATION,
+                                                     NW_PARAMETERS_DEFAULT_CONFIGURATION);
+        nw_parameters_set_required_interface_type(params,nw_interface_type_cellular);
+        const char *host=alternate ? "devtools.qiniu.com" : "mirrors.aliyun.com";
+        auto endpoint=nw_endpoint_create_host(host,"443");
+        auto conn=nw_connection_create(endpoint,params);
+        auto queue=dispatch_queue_create("marble.cellular.probe",DISPATCH_QUEUE_SERIAL);
+        nw_connection_set_queue(conn,queue);
+        auto done=dispatch_semaphore_create(0);
+        NSMutableData *buffer=[NSMutableData data];
+        const char *path=alternate ? "/linux/amd64/qrsctl" :
+            "/ubuntu/dists/noble/universe/binary-amd64/Packages.xz";
+        char request[512];
+        int len=snprintf(request,sizeof(request),"GET %s HTTP/1.1\r\nHost: %s\r\n"
+            "User-Agent: marble-cellular/1.0\r\nAccept: */*\r\nRange: bytes=0-5999999\r\n"
+            "Connection: close\r\n\r\n",path,host);
+        if (len<=0 || size_t(len)>=sizeof(request)) return 2;
+        auto payload=dispatch_data_create(request,size_t(len),queue,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        double start=NSProcessInfo.processInfo.systemUptime;
+        nw_connection_start(conn);
+        nw_connection_send(conn,payload,NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,true,^(nw_error_t err) {
+            if (err) dispatch_semaphore_signal(done);
+            else readCellularResponse(conn,buffer,done);
+        });
+        long expired=dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC));
+        nw_connection_cancel(conn);
+        if (expired) return 3;
+        double elapsed=NSProcessInfo.processInfo.systemUptime-start;
+        NSData *sep=[NSData dataWithBytes:"\r\n\r\n" length:4];
+        NSRange pos=[buffer rangeOfData:sep options:0 range:NSMakeRange(0,buffer.length)];
+        if (pos.location==NSNotFound || pos.location<12 || memcmp(buffer.bytes,"HTTP/1.1 206",12)) {
+            printf("cellular response bytes=%lu status=%.12s\n",(unsigned long)buffer.length,
+                   buffer.length>=12 ? (const char *)buffer.bytes : "unavailable");
+            return 4;
+        }
+        size_t bytes=buffer.length-NSMaxRange(pos);
+        printf("cellular HTTP=206 bytes=%zu seconds=%.3f Mbps=%.2f\n",bytes,elapsed,bytes*8e-6/elapsed);
+        return bytes==6000000 ? 0 : 5;
+    }
+}
+// Opt-in five-stream test. Discard payloads as they arrive and count only
+// successful partial responses. No background traffic or local downloads.
+struct CellSource { const char *host, *path; };
+static const CellSource cellSources[] = {
+    {"mirrors.aliyun.com","/ubuntu/dists/noble/universe/binary-amd64/Packages.xz"},
+    {"devtools.qiniu.com","/linux/amd64/qrsctl"},
+    {"cdn.aixifan.com","/downloads/AcfunLive-Setup-1.9.0.200-ReleaseX64_6d5c40.exe"},
+    {"gw.alipayobjects.com","/os/volans-demo/93211a67-0eed-40ff-8a48-f6c137a88781/MiniProgramStudio-3.1.3.exe"},
+    {"devtools.qiniu.com","/qdoractl-darwin-amd64-0.4.6"}
+};
+static void cellReceive(nw_connection_t conn, NSMutableData *header, uint64_t *bytes,
+                        dispatch_group_t pending, unsigned limit) {
+    nw_connection_receive(conn,1,65536,^(dispatch_data_t data,nw_content_context_t,
+                                         bool complete,nw_error_t error) {
+        __block bool failed=false;
+        if (data) dispatch_data_apply(data,^bool(dispatch_data_t,size_t,const void *ptr,size_t len){
+            if (!header.length || *bytes==UINT64_MAX) {
+                [header appendBytes:ptr length:len];
+                NSData *sep=[NSData dataWithBytes:"\r\n\r\n" length:4];
+                NSRange pos=[header rangeOfData:sep options:0 range:NSMakeRange(0,header.length)];
+                if (pos.location==NSNotFound) {
+                    failed=header.length>16384;
+                    return !failed;
+                }
+                if (pos.location<12 || memcmp(header.bytes,"HTTP/1.1 206",12)) {
+                    failed=true;
+                    return false;
+                }
+                *bytes=header.length-NSMaxRange(pos);
+            } else *bytes+=len;
+            return true;
+        });
+        if (failed || complete || error || (*bytes!=UINT64_MAX && *bytes>=limit)) {
+            nw_connection_cancel(conn);
+            dispatch_group_leave(pending);
+        } else cellReceive(conn,header,bytes,pending,limit);
+    });
+}
+static int cellParallel() {
+    @autoreleasepool {
+        MarbleCellConfig c{};
+        if (readConfig(c) || !matchingInterface(c)) return 2;
+        auto queue=dispatch_queue_create("marble.cellular.streams",DISPATCH_QUEUE_SERIAL);
+        auto pending=dispatch_group_create();
+        constexpr unsigned streams=5, limit=24000000;
+        // State outlives cancellation callbacks on timeout.
+        NSMutableData *state=[NSMutableData dataWithLength:streams*sizeof(uint64_t)];
+        auto counters=static_cast<uint64_t *>(state.mutableBytes);
+        memset(counters,0xff,state.length);
+        nw_connection_t conns[streams]={};
+        double start=NSProcessInfo.processInfo.systemUptime;
+        for (unsigned i=0;i<streams;++i) {
+            const auto &src=cellSources[i];
+            auto params=nw_parameters_create_secure_tcp(NW_PARAMETERS_DEFAULT_CONFIGURATION,
+                                                         NW_PARAMETERS_DEFAULT_CONFIGURATION);
+            nw_parameters_set_required_interface_type(params,nw_interface_type_cellular);
+            auto conn=nw_connection_create(nw_endpoint_create_host(src.host,"443"),params);
+            conns[i]=conn;
+            nw_connection_set_queue(conn,queue);
+            char request[512];
+            int n=snprintf(request,sizeof request,"GET %s HTTP/1.1\r\nHost: %s\r\n"
+                "Range: bytes=0-%u\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                src.path,src.host,limit-1);
+            if (n<=0 || size_t(n)>=sizeof request) return 2;
+            auto payload=dispatch_data_create(request,size_t(n),queue,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            dispatch_group_enter(pending);
+            nw_connection_start(conn);
+            nw_connection_send(conn,payload,NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,true,^(nw_error_t err){
+                if (err) dispatch_group_leave(pending);
+                else cellReceive(conn,[NSMutableData data],static_cast<uint64_t *>(state.mutableBytes)+i,pending,limit);
+            });
+        }
+        double t[64]={},peak=0,elapsed=0;
+        uint64_t values[64]={};
+        unsigned idx=0,first=0,warm=0;
+        for (idx=1;idx<64;++idx) {
+            bool complete=!dispatch_group_wait(pending,dispatch_time(DISPATCH_TIME_NOW,200*NSEC_PER_MSEC));
+            __block uint64_t sum=0;
+            dispatch_sync(queue,^{
+                for (unsigned i=0;i<streams;++i)
+                    if (counters[i]!=UINT64_MAX) sum+=counters[i];
+            });
+            values[idx]=sum;
+            elapsed=t[idx]=NSProcessInfo.processInfo.systemUptime-start;
+            if (elapsed>=2 && !warm) warm=first=idx;
+            if (warm) {
+                while (first+1<idx && elapsed-t[first+1]>=1) ++first;
+                if (elapsed-t[first]>=1) {
+                    double speed=8e-6*(sum-values[first])/(elapsed-t[first]);
+                    if (speed>peak) peak=speed;
+                }
+            }
+            if (complete || elapsed>=12) break;
+        }
+        if (idx==64) --idx;
+        for (auto conn:conns) nw_connection_cancel(conn);
+        dispatch_group_wait(pending,DISPATCH_TIME_FOREVER);
+        unsigned ok=0;
+        for (unsigned i=0;i<streams;++i) {
+            if (counters[i]!=UINT64_MAX && counters[i]) ++ok;
+            printf("%s bytes=%llu\n",cellSources[i].host,counters[i]==UINT64_MAX ? 0ull : counters[i]);
+        }
+        printf("streams=%u bytes=%llu elapsed=%.3f overall_Mbps=%.2f ",ok,values[idx],elapsed,
+               values[idx]*8e-6/elapsed);
+        if (peak>0) printf("steady_Mbps=%.2f peak_1s_Mbps=%.2f\n",
+            (values[idx]-values[warm])*8e-6/(elapsed-t[warm]),peak);
+        else printf("window=short\n");
+        return ok>=2 ? 0 : 4;
+    }
+}
+// Explicit diagnostic only. The launchd service never initiates a transfer.
+static int cellularDownload(bool domestic) {
+    @autoreleasepool {
+        MarbleCellConfig c{};
+        if (readConfig(c) || !matchingInterface(c)) return 2;
+        struct ifaddrs *list=nullptr;
+        if (getifaddrs(&list)) return 2;
+        bool wifi=false;
+        for (auto *p=list;p;p=p->ifa_next)
+            if (!strcmp(p->ifa_name,"en0") && (p->ifa_flags & IFF_RUNNING)) wifi=true;
+        freeifaddrs(list);
+        if (wifi) return 2;
+        auto config=[NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.timeoutIntervalForResource=30;
+        config.URLCache=nil;
+        config.HTTPShouldSetCookies=NO;
+        auto session=[NSURLSession sessionWithConfiguration:config];
+        auto url=[NSURL URLWithString:domestic
+            ? @"https://mirrors.aliyun.com/ubuntu/dists/noble/universe/binary-amd64/Packages.xz"
+            : @"https://speed.cloudflare.com/__down?bytes=6000000"];
+        auto request=[NSMutableURLRequest requestWithURL:url];
+        if (domestic) [request setValue:@"bytes=0-5999999" forHTTPHeaderField:@"Range"];
+        auto done=dispatch_semaphore_create(0);
+        __block int result=1;
+        const double start=NSProcessInfo.processInfo.systemUptime;
+        auto task=[session dataTaskWithRequest:request completionHandler:^(NSData *data,NSURLResponse *response,NSError *error) {
+            const double elapsed=NSProcessInfo.processInfo.systemUptime-start;
+            NSInteger status=[(NSHTTPURLResponse *)response statusCode];
+            printf("HTTP=%ld error=%ld bytes=%lu seconds=%.3f Mbps=%.2f\n",(long)status,(long)error.code,
+                   (unsigned long)data.length,elapsed,data.length*8e-6/elapsed);
+            result=(!error && status==(domestic?206:200) && data.length==6000000)?0:1;
+            dispatch_semaphore_signal(done);
+        }];
+        [task resume];
+        long expired=dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,35*NSEC_PER_SEC));
+        [session invalidateAndCancel];
+        return expired?3:result;
+    }
+}
 int main(int argc,char **argv) {
+    if (argc==2 && !strcmp(argv[1],"--download-parallel")) return cellParallel();
+    if (argc==2 && !strcmp(argv[1],"--download-bound")) return boundCellularDownload(false);
+    if (argc==2 && !strcmp(argv[1],"--download-qiniu")) return boundCellularDownload(true);
+    if (argc==2 && !strcmp(argv[1],"--download-test")) return cellularDownload(false);
+    if (argc==2 && !strcmp(argv[1],"--download-test-cn")) return cellularDownload(true);
     signal(SIGPIPE,SIG_IGN);
     if (argc==2 && !strcmp(argv[1],"--radio")) return radioReport();
     if (argc==2 && !strcmp(argv[1],"--subscriptions")) return radioReport(false,true);

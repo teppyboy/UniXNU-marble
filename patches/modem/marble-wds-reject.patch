@@ -1,0 +1,74 @@
+--- a/MarbleEmbedded.inc
++++ b/MarbleEmbedded.inc
+@@ -16,6 +16,7 @@
+     uint32_t last_publish;
+     uint32_t retry_after;
+     unsigned start_retries;
++    bool verifying_rejection;
+     bool admitted,closing,closed,published;
+     int error;
+ };
+@@ -40,6 +41,38 @@
+     }
+ }
+ 
++// MPSS may include a handle TLV even on a negative START response. The
++// decoder leaves that session uncertain. Only a new STATUS on the same
++// bound client can confirm that no call exists. Never retry a lost START.
++static bool marble_verify_rejection(EmbeddedBearer &b,int rc,uint32_t now)
++{
++    auto &s=b.session;
++    if (b.closing || b.closed || b.error || b.published || s.handle || s.started ||
++        s.pending || s.ready || !b.admitted || b.epoch!=s.epoch) return false;
++    if (b.verifying_rejection) {
++        b.verifying_rejection=false;
++        if (rc || s.message!=QmWdsStatus || s.phase!=QmWdsSessionStart ||
++            s.connection!=1 || s.failed) return false;
++        s.uncertain=false;
++        b.retry_after=now+(kRatRetryDelayMs << b.start_retries);
++        if (!b.retry_after) b.retry_after=1;
++        ++b.start_retries;
++        return true;
++    }
++    if (s.phase!=QmWdsSessionStart || s.message!=QmWdsStart ||
++        (rc!=QmRemoteError && rc!=QmMalformed) || !s.failed ||
++        s.last_reply.error!=kQmiCallFailed || s.last_reply.verbose_type!=6 ||
++        s.last_reply.verbose_reason!=31 || b.start_retries>=kRatRetryLimit ||
++        !bb_cellular_has_time(now,kWdsSetupLeadMs+(kRatRetryDelayMs<<b.start_retries))) return false;
++    s.failed=false;
++    s.result=0;
++    s.uncertain=true;
++    s.connection=0;
++    s.phase=QmWdsSessionCheck;
++    b.verifying_rejection=true;
++    return true;
++}
++
+ bool bb_embedded_reply(const cbq_result &r,uint32_t node,uint32_t peer,const uint8_t *sdu,unsigned bytes)
+ {
+     auto &s=bb_embedded.session;
+@@ -54,12 +87,15 @@
+         return true;
+     }
+     const uint32_t now=bb_now_ms();
++    const auto previousReplies=s.replies;
+     const int rc=qm_wds_session_receive(&s,bb_embedded.epoch,bb_embedded.admitted,
+         r.local_port,node,peer,sdu,bytes,now);
+     if(rc!=QmUnrelated){
+         printf("XIGUA embedded bearer: reply id=%x rc=%d remote=%u phase=%u ready=%u stopped=%u end=%u verbose=%u/%d\n",
+             s.message,rc,s.last_reply.error,s.phase,s.ready,s.stopped,s.last_reply.call_end,
+             s.last_reply.verbose_type,s.last_reply.verbose_reason);
++        // Only matched, newly decoded replies carry a current error reason.
++        if (s.replies!=previousReplies && marble_verify_rejection(bb_embedded,rc,now)) return true;
+         // The explicit RAT-change refusal means Start returned no handle.
+         // Keep ambiguous timeouts and all other failures on the close path.
+         if(rc==QmRemoteError&&s.message==QmWdsStart&&s.last_reply.error==kQmiCallFailed&&
+@@ -120,7 +156,7 @@
+         if(!allow_setup||!bb_embedded.admitted){
+             bb_embedded.retry_after=0;
+         }else{
+-            if(now<bb_embedded.retry_after||!marbleCanStart())return;
++            if(int32_t(now-bb_embedded.retry_after)<0||!marbleCanStart())return;
+             cbq_client_free(&bb_qmux,s.local-CBQ_PORT_BASE);
+             s={};
+             bb_embedded.retry_after=0;

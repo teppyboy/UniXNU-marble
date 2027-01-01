@@ -5,6 +5,10 @@
 // dataipa gsihal_reg.c GSI_VER_3_0 and ipa_utils.c IPA_5_1, non-APQ.
 enum { MGStatus=0x25000, MGChCmd=0x25008, MGEvCmd=0x25010,
        MGParam2=0x25040, MGParam4=0x25050, MGChClear=0x25098, MGEvClear=0x250a4 };
+// AP EE0 on SM7475. Live DT qcom,ipa@3e00000 names SPI 0x1b0 as gsi-irq.
+enum { MGIntId=32+0x1b0, MGTypeMask=0x25088, MGIeob=0x250a8,
+       MGIeobMask=0x250ac, MGIeobClear=0x250b0, MGTypeIeob=1u<<3,
+       MGModeration=(20u<<16)|16u, MGReceiveFlags=(2u<<16)|(1u<<9) };
 struct MarbleGsiRing {
     uint32_t channel, endpoint, event, tx;
     uint32_t ch_context, ev_context, ch_db, ev_db;

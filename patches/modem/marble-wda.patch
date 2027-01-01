@@ -1,0 +1,94 @@
+--- a/coachz_bb_data.h
++++ b/coachz_bb_data.h
+@@ -187,7 +187,7 @@
+     return cbd_request(sdu, txn, CBD_DPM_OPEN_PORT, cbd_tlv(sdu + 7, room - 7u, 0x11, port, sizeof port));
+ }
+ /* WDA Set Data Format: raw IP, `dap` both ways, the downlink limits, the embedded endpoint */
+-static inline uint32_t cbd_wda_set(uint8_t *sdu, uint32_t room, uint32_t txn, uint32_t dap)
++static inline uint32_t cbd_wda_profile(uint8_t *sdu, uint32_t room, uint32_t txn, uint32_t dap, int multi)
+ {
+     uint32_t w = 0;
+     const uint32_t needed = 7u + 5u * 7u + 11u
+@@ -208,14 +208,19 @@
+     w += cbd_tlv_u32(t + w, r - w, 0x11, CBD_LLP_RAW_IP);
+     w += cbd_tlv_u32(t + w, r - w, 0x12, dap);
+     w += cbd_tlv_u32(t + w, r - w, 0x13, dap);
+-    w += cbd_tlv_u32(t + w, r - w, 0x15, CBD_DL_MAX_DATAGRAMS);
+-    w += cbd_tlv_u32(t + w, r - w, 0x16, CBD_DL_MAX_SIZE);
++    w += cbd_tlv_u32(t + w, r - w, 0x15, multi ? 63u : CBD_DL_MAX_DATAGRAMS);
++    w += cbd_tlv_u32(t + w, r - w, 0x16, multi ? 64844u : CBD_DL_MAX_SIZE);
+ #if QCOM_BASEBAND_UL_MAX_DATAGRAMS
+-    w += cbd_tlv_u32(t + w, r - w, 0x1b, QCOM_BASEBAND_UL_MAX_DATAGRAMS);
+-    w += cbd_tlv_u32(t + w, r - w, 0x1c, QCOM_BASEBAND_UL_MAX_BYTES);
++    w += cbd_tlv_u32(t + w, r - w, 0x1b, multi ? 32u : QCOM_BASEBAND_UL_MAX_DATAGRAMS);
++    w += cbd_tlv_u32(t + w, r - w, 0x1c, multi ? 16384u : QCOM_BASEBAND_UL_MAX_BYTES);
+ #endif
+     w += cbd_tlv_endpoint(t + w, r - w, 0x17);
+     return cbd_request(sdu, txn, CBD_WDA_SET_DATA_FORMAT, w);
++}
++
++static inline uint32_t cbd_wda_set(uint8_t *sdu, uint32_t room, uint32_t txn, uint32_t dap)
++{
++    return cbd_wda_profile(sdu,room,txn,dap,0);
+ }
+ 
+ /* The QMI error of a response, or 0xffff when it carries no result */
+@@ -245,7 +250,7 @@
+     enum cbd_step step;
+     uint32_t txn, dap_index, dpm_error, wda_error;
+     uint32_t llp, ul_dap, dl_dap, dl_datagrams, dl_size;   /* as the modem reports them, 0xffffffff when it did not */
+-    uint8_t has_dpm, has_wda;
++    uint8_t has_dpm, has_wda, single_only;
+     uint8_t get_verified;
+     uint32_t get_error;
+ };
+@@ -263,7 +268,7 @@
+     if (s->step == CBD_DPM) {
+         s->step = CBD_WDA;
+         s->dap_index = 0;
+-        if (s->has_wda) { *service = CBD_SVC_WDA; return cbd_wda_set(sdu, room, s->txn, cbd_daps[0]); }
++        if (s->has_wda) { *service = CBD_SVC_WDA; return cbd_wda_profile(sdu, room, s->txn, cbd_daps[0], !s->single_only); }
+     } else if (s->step == CBD_WDA && s->has_wda && (s->wda_error || s->dl_dap != cbd_daps[s->dap_index]) &&
+                s->dap_index + 1u < sizeof cbd_daps / sizeof cbd_daps[0]) {
+         s->dap_index++;
+--- a/QcomModemDataPort.h
++++ b/QcomModemDataPort.h
+@@ -69,10 +69,10 @@
+         v->link==CBD_LLP_RAW_IP && v->ul==CBD_DAP_QMAP && v->dl==CBD_DAP_QMAP;
+ }
+ /* Embedded-IPA Qualcomm modems (SDX70/SM7475) legitimately report dl_bytes = 63 on
+- * single-datagram QMAP; match QcomIpaWan.h mwReady() by accepting dl_bytes in [1..2048]
+- * while requiring ul_bytes >= QCOM_BASEBAND_PDP_MTU + 4 (1504..2048). */
++ * single QMAP and negotiated MAPv5. The AP programs its own byte limit. */
+ static inline int marble_wda_rx_limits(const QmDataFormat *v) {
+     return qm_wda_qmap_protocol_verified(v) && (v->present&0x1e0)==0x1e0 &&
+-        v->dl_count==1 && v->dl_bytes>=1 && v->dl_bytes<=2048 &&
+-        v->ul_count==1 && v->ul_bytes>=QCOM_BASEBAND_PDP_MTU+4 && v->ul_bytes<=2048;
++        v->dl_count>=1 && v->dl_count<=63 && v->dl_bytes>=1 && v->dl_bytes<=64844 &&
++        (v->dl_count==1 || (v->dl==9 && v->dl_bytes==63) || v->dl_bytes>=QCOM_BASEBAND_PDP_MTU+4) &&
++        v->ul_count>=1 && v->ul_count<=32 && v->ul_bytes>=QCOM_BASEBAND_PDP_MTU+4 && v->ul_bytes<=16384;
+ }
+--- a/MarbleDataOwner.inc
++++ b/MarbleDataOwner.inc
+@@ -53,6 +53,21 @@
+   }
+   if (!cbd_answer(&bb_data,service,p,n)) return;
+   native_xigua_data[20]=native_xigua_data[20]+1;
++  // Retry only the WDA transaction, with a fresh ID. Never reopen DPM.
++  if (!bb_data.single_only &&
++      ((bb_data.step==CBD_WDA && (bb_data.wda_error || bb_data.dl_dap!=CBD_DAP_QMAP ||
++                                   bb_data.ul_dap!=CBD_DAP_QMAP)) ||
++       (bb_data.step==CBD_WDA_READBACK && (!bb_data.get_verified ||
++          !marble_wda_rx_limits(&marble_format) || marble_format.present!=0x1ef ||
++          marble_format.dl_count!=bb_data.dl_datagrams || marble_format.dl_bytes!=bb_data.dl_size)))) {
++    printf("MarbleWAN fallback WDA set=%u/%u get=%u/%u ul=%u/%u err=%u\n",
++           bb_data.dl_datagrams,bb_data.dl_size,marble_format.dl_count,marble_format.dl_bytes,
++           marble_format.ul_count,marble_format.ul_bytes,bb_data.wda_error);
++    bb_data.single_only=1;
++    bb_data.step=CBD_DPM;
++    bb_data.get_verified=0;
++    marble_format={};
++  }
+   if (bb_data.step==CBD_DPM && bb_data.dpm_error) bb_data.step=CBD_DONE;
+   else bb_data_step();
+   marble_setup_deadline=bb_now_ms()+5000;

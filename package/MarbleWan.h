@@ -6,13 +6,13 @@
 #include "QcomModemWdsSession.h"
 #include "coachz_ipa_modem_proto.h"
 
-// IPA 5.1, non-APQ, rmnet_ipa without aggregation or checksum offload.
-// Ring layout shared with MarbleGsi. Reserve a full 16-bit transfer per
-// downlink slot, plus one guard byte outside the advertised descriptor.
-enum { MwTxCount=8, MwRxCount=16, MwTxBase=0x10000, MwRxBase=0x20000,
-       MwTxStride=2048, MwRxStride=65536, MwRxBytes=65535, MwGuard=0xa5,
+// IPA 5.1 local DL aggregation is downstream of WDA. A 62 KiB soft limit
+// plus one full QMAP frame fits in each slot with a trailing guard.
+enum { MwTxCount=32, MwRxCount=48, MwTxBase=0x10000, MwRxBase=0x90000,
+       MwTxStride=16384, MwRxStride=65536, MwRxBytes=MwRxStride-1, MwGuard=0xa5,
        MwArena=MwRxBase+MwRxCount*MwRxStride, MwIova=0x20000000, MwMtu=1500 };
-static_assert(MwTxBase+MwTxCount*MwTxStride<=MwRxBase && MwArena<=0x200000,"WAN layout");
+static_assert(MwRxCount<256 && MwTxCount<256 && MwRxBytes>=62*1024+MwMtu+8,"WAN depth");
+static_assert(MwTxBase+MwTxCount*MwTxStride<=MwRxBase && MwArena<=0x400000,"WAN layout");
 #include "MarbleWanRegisters.h"
 static inline uint32_t mwDivider(uint32_t prior,bool enable) {
     return (prior&0x1ffu)|(enable?(1u<<31):0u);
@@ -25,12 +25,12 @@ static inline unsigned mwRing(unsigned base,uint64_t ordinal) {
     return base+16*(ordinal%256);
 }
 static inline bool mwReady(const volatile uint32_t *v) {
-    // Max Size from WDA is recorded separately. A one-frame transfer is
-    // physically bounded even when the modem returns a smaller limit.
+    // SET and GET must agree. SM7475 reports 63 for both single QMAP and multi-datagram MAPv5.
     return v && v[10] && !v[2] && !v[3] && !v[9] && v[12]==0x1ef &&
-        v[4]==2 && v[5]==5 && v[6]==5 && v[7]==1 && v[8]==v[17] &&
-        v[13]==2 && v[14]==5 && v[15]==5 && v[16]==1 && v[17] && v[17]<=MwRxBytes &&
-        v[18]==1 && v[19]>=MwMtu+4 && v[19]<=MwTxStride;
+        v[4]==2 && (v[5]==5 || v[5]==9) && v[6]==v[5] && v[7]==v[16] && v[8]==v[17] &&
+        v[13]==2 && v[14]==v[5] && v[15]==v[5] && v[16]>=1 && v[16]<=63 && v[17] && v[17]<=64844 &&
+        (v[16]==1 || (v[14]==9 && v[17]==63) || v[17]>=MwMtu+4) &&
+        v[18]>=1 && v[18]<=32 && v[19]>=MwMtu+4 && v[19]<=MwTxStride;
 }
 static inline bool mwCompletion(const MarbleGsiRing &r,const uint32_t *ev,uint64_t next) {
     return ev && ev[0]==mwRing(r.transfer[2],next) && !ev[1] &&
@@ -45,7 +45,18 @@ static inline unsigned qm_ip_packet_family(const uint8_t *ip,size_t n) {
     if (v==6 && n>=40 && ((size_t(ip[4])<<8)|ip[5])+40==n) return 6;
     return 0;
 }
-struct QmQmapFrame { unsigned command,mux; const uint8_t *data; size_t bytes; unsigned family; };
+struct QmQmapFrame { unsigned command,mux; const uint8_t *data; size_t bytes; unsigned family; bool checksum; };
+// Only claim a verified transport checksum for unfragmented, direct TCP/UDP.
+// Leave IPv4 header checks, options, extension chains and tunnels to XNU.
+static inline bool mwVerifiedTransport(const uint8_t *ip, unsigned n, unsigned family) {
+    const unsigned h=family==4?20:40;
+    if (n<h+8 || (family!=4 && family!=6)) return false;
+    if (family==4 && (ip[0]!=0x45 || (ip[6]&0x3f) || ip[7])) return false;
+    const unsigned proto=ip[family==4?9:6];
+    const auto *l4=ip+h;
+    if (proto==6) return n>=h+20 && (l4[12]>>4)>=5 && h+4u*(l4[12]>>4)<=n;
+    return proto==17 && (unsigned(l4[4])<<8 | l4[5])==n-h && (l4[6] || l4[7]);
+}
 // DCM's dedicated IMS bearer is owned by MPSS. Never count a frame as an
 // ordinary PDP delivery. A mux number alone is insufficient to identify it.
 template<class Pdp> static inline bool mwDedicatedIms(const QmQmapFrame &f,const Pdp &p,
@@ -71,15 +82,16 @@ static inline int qm_qmap_next(const uint8_t *p,size_t n,size_t *off,QmQmapFrame
     if (*off==n) return QmQmapDone;
     const auto *q=p+*off;
     const auto pkt=cim_ingress_next(q,(uint32_t)(n-*off),0);
-    if (!pkt.consumed || (q[0]&0x40) || !pkt.ip_len) return -1;
-    const auto *ip=q+pkt.ip_offset;
+    if (!pkt.consumed || !pkt.ip_len) return -1;
+    // MAPv5 checksum metadata is outside pkt_len. No chained or RSC headers.
+    const unsigned ext=(q[0]&0x40)?4u:0u;
+    if (ext && (pkt.command || n-*off<pkt.consumed+ext || q[4]!=4)) return -1;
+    const auto *ip=q+pkt.ip_offset+ext;
     const unsigned family=qm_ip_packet_family(ip,pkt.ip_len);
     if (!pkt.command && !family) return -1;
-    *f={(unsigned)pkt.command,pkt.mux_id,ip,pkt.ip_len,family};
-    *off+=pkt.consumed;
+    *f={(unsigned)pkt.command,pkt.mux_id,ip,pkt.ip_len,family,
+        ext && (q[5]&0x80) && mwVerifiedTransport(ip,pkt.ip_len,family)};
+    *off+=pkt.consumed+ext;
     return 0;
 }
-static inline size_t qm_qmap_encode(uint8_t mux,const uint8_t *ip,size_t n,uint8_t *p,size_t cap) {
-    if (!mux || mux>4 || !p || !qm_ip_packet_family(ip,n) || cap>MwRxBytes) return 0;
-    return cim_egress(p,(uint32_t)cap,ip,(uint32_t)n,mux,0);
-}
+#include "MarbleQmapBatch.h"

@@ -71,6 +71,16 @@ git -C work/upstream/QcomSdx70Baseband fetch origin e177c44b1c79b9c2d82dd8776ed8
 
 marble 使用 Mav23 固件和 SM7475 的 WAN 管道 23。板级 IPA、音频和 IMS 仍使用 `work/upstream/QcomBaseband-marble` 与 `work/upstream/unixnu-xigua`，可用 `MARBLE_QCOM_BASEBAND` 与 `MARBLE_XIGUA` 指向其他路径。语音校准来自 `cache/marble-voice-local/packs`（可用 `MARBLE_VOICE_DIR` 指定，同级 `vendor_acdb/` 存放 `Forte_acdb_cal.acdb`），界面设备树来自 `cache/device-identity/d37`。设备专属输入、签名材料与调试日志存放在本机。
 
+## 蜂窝数据与信号诊断
+
+[IPA、数据聚合、带宽投票和收发队列对照](docs/ipa-wan.md)列出了原厂设备树、Android 参考驱动和 fuxi 的差异。
+
+SM7475 使用 IPA 5.1。原厂设备树的 GSI 中断为 SPI 432，GIC ID 为 464。收发事件环 2、3 共用该中断。启动初期的内核日志 `MarbleWAN` 记录中断、空中断、收发完成、无效帧和错误计数。中断挂接失败或反复空触发时，驱动改用轮询。
+
+设备上运行 `/usr/libexec/marble-cellular --radio` 可查看 CoreTelephony 当前制式。关闭 Wi-Fi 后可手动运行同一程序的 `--download-test-cn` 或 `--download-test`，分别向阿里云 Ubuntu 镜像请求 6 MB 范围或向 Cloudflare 请求 6 MB 测试数据。测试会使用蜂窝流量，耗时包含建连。用 `/usr/sbin/netstat -ibn` 核对 `pdp_ip0` 和 `en0` 字节增量。后台服务不会自动测速。
+
+排查零格时，对照 CommCenter 的 `reg.qmi`、`sig` 和 `reg.mdl`。只有当前卡的 IMS 语音可用且对应制式支持 VoPS，才在交给 CommCenter 的副本中适配语音域。切换制式后从当前 PLMN 重新查询运营商名。主机运行 `python3 -m unittest discover -s scripts -p 'test_marble_nas.py'` 和 `python3 -m unittest discover -s scripts -p 'test_marble_wan.py'` 可验证这些路径。
+
 ## 通过局域网连接 SSH
 
 构建时，`inputs/ssh` 下的 `id_ed25519.pub`、`dropbear.tar.bz2` 和 `dash.tar.gz` 用于安装 SSH 服务。未提供公钥时跳过安装。私钥留在主机上。

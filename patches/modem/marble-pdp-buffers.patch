@@ -1,0 +1,44 @@
+--- a/XiguaBasebandTx.h
++++ b/XiguaBasebandTx.h
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ #pragma once
+ #include <stdint.h>
+-enum { XiguaBasebandTxBatch=8 };
++enum { XiguaBasebandTxBatch=32 };
+ struct XiguaBasebandTxPacket { const uint8_t *ip; uint32_t bytes; };
+ extern "C" {
+ void xigua_baseband_tx_kick(void);
+--- a/MarblePdp.cpp
++++ b/MarblePdp.cpp
+@@ -156,7 +156,15 @@
+   if (!usable || !(ifnet_flags(p->ifp) & IFF_UP)) return;
+   mbuf_t m = nullptr;
+   if (mbuf_allocpacket(MBUF_DONTWAIT, n, nullptr, &m) || !m) return;
+-  if (mbuf_copyback(m, 0, n, ip, MBUF_DONTWAIT)) { mbuf_freem(m); return; }
++  // Most IP datagrams fit one newly allocated cluster.
++  if (!mbuf_next(m) && mbuf_trailingspace(m)>=n) {
++    memcpy(mbuf_data(m),ip,n);
++    mbuf_setlen(m,n);
++    mbuf_pkthdr_setlen(m,n);
++  } else if (mbuf_copyback(m, 0, n, ip, MBUF_DONTWAIT)) {
++    mbuf_freem(m);
++    return;
++  }
+   if (verified)
+     mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffff);
+   mbuf_pkthdr_setrcvif(m, p->ifp);
+@@ -234,9 +242,11 @@
+   for (unsigned i = 0; i < p->count; ++i) {
+     mbuf_t m = p->pending[i];
+     const size_t length = mbuf_pkthdr_len(m);
+-    uint8_t *ip = bb_pdp_tx_data[count];
++    // The retained mbuf remains owned here until synchronous GSI submission.
++    const bool linear=mbuf_len(m)>=length;
++    const auto *ip=linear ? static_cast<const uint8_t *>(mbuf_data(m)) : bb_pdp_tx_data[count];
+     if (!length || length > ifnet_mtu(p->ifp) || length > CBP_MTU ||
+-        mbuf_copydata(m, 0, length, ip) || !(p->families & cbp_family_bit(ip[0] >> 4))) {
++        (!linear && mbuf_copydata(m, 0, length, bb_pdp_tx_data[count])) || !(p->families & cbp_family_bit(ip[0] >> 4))) {
+       mbuf_freem(m);
+       ++p->dropped;
+       continue;

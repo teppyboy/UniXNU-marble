@@ -1,0 +1,89 @@
+--- a/MarblePdp.cpp
++++ b/MarblePdp.cpp
+@@ -109,9 +109,10 @@
+   IOLockUnlock(bb_pdp_lock);
+   return status;
+ }
++extern "C" void marble_pdp_kick(void);
+ static void bb_pdp_start(ifnet_t)
+ {
+-  xigua_baseband_tx_kick();
++  marble_pdp_kick();
+ }
+ static void bb_pdp_discard_pending(bb_pdp_if *p)
+ {
+@@ -208,7 +209,7 @@
+   bb_pdp_initialized = 1;
+ }
+ // The MPSS worker owns all staged packets and all GSI submission.
+-static void bb_pdp_drain(bb_pdp_if *p, unsigned mux, unsigned capacity)
++static unsigned bb_pdp_drain(bb_pdp_if *p, unsigned mux, unsigned capacity)
+ {
+   if (p->count < capacity) {
+     mbuf_t head = nullptr;
+@@ -239,12 +240,12 @@
+   }
+   p->count = count;
+   const unsigned send = count < capacity ? count : capacity;
+-  if (!send) return;
++  if (!send) return 0;
+ 
+   const int status = xigua_baseband_tx_batch(mux, packets, send);
+   if (status == EBUSY) {
+     ++p->busy;
+-    return;
++    return 0;
+   }
+   if (!status) ++p->batches;
+   for (unsigned i = 0; i < send; ++i) {
+@@ -262,6 +263,36 @@
+   }
+   for (unsigned i = send; i < count; ++i) p->pending[i - send] = p->pending[i];
+   p->count -= send;
++  return status ? 0 : send;
++}
++
++// Bound one turn to 32 IP packets. A full last batch gets a continuation
++// even if the interface's original start notifications were coalesced.
++static void marble_pdp_burst(bb_pdp_if *p, unsigned mux)
++{
++  for (unsigned i=0;i<4;++i) {
++    const unsigned capacity=xigua_baseband_tx_capacity();
++    if (!capacity || bb_pdp_drain(p,mux,capacity)<capacity) return;
++  }
++  uint32_t queued=0;
++  if (!ifnet_get_sndq_len(p->ifp,&queued) && queued && xigua_baseband_tx_capacity())
++    marble_pdp_kick();
++}
++
++extern "C" bool marble_pdp_fast_tx(void)
++{
++  if (!bb_pdp_initialized) return false;
++  IOLockLock(bb_lock);
++  const bool active=bb_embedded_selected() && bb_embedded_active() && cbd_format_ready(&bb_data);
++  IOLockUnlock(bb_lock);
++  if (!active) return false;
++  auto *p=&bb_pdp_ifaces[0];
++  IOLockLock(bb_pdp_lock);
++  const bool usable=p->ifp && p->families==1 && !p->blocked;
++  IOLockUnlock(bb_pdp_lock);
++  if (!usable || !(ifnet_flags(p->ifp)&IFF_UP)) return false;
++  marble_pdp_burst(p,1);
++  return true;
+ }
+ 
+ static void bb_pdp_emit_dad_complete(unsigned mux, const uint8_t ipv6[16], uint8_t prefix_len)
+@@ -384,8 +415,11 @@
+     if (usable && (ifnet_flags(p->ifp) & IFF_UP)) {
+       if (!embedded && (active[i] & cbp_family_bit(6)))
+         bb_pdp_check_dad(p, i + 1u);
+-      const unsigned capacity = xigua_baseband_tx_capacity();
+-      if (capacity) bb_pdp_drain(p, i + 1, capacity);
++      if (embedded) marble_pdp_burst(p,i+1);
++      else {
++        const unsigned capacity=xigua_baseband_tx_capacity();
++        if (capacity) bb_pdp_drain(p,i+1,capacity);
++      }
+     }
+   }
+   auto *owner=&bb_pdp_ifaces[0];

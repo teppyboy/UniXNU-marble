@@ -1,0 +1,95 @@
+--- a/MarbleWdsOwner.inc
++++ b/MarbleWdsOwner.inc
+@@ -139,29 +139,54 @@
+ }
+ static uint16_t mwdsMonitorTxn=0x8100;
+ static unsigned mwdsMonitorDeadline,mwdsMonitorNext;
++// A lost status transaction does not invalidate the packet handle.
++// Retry the read on the original client, then resume the normal cadence.
++static unsigned mwdsMisses;
++static void marbleMonitorMiss(unsigned now) {
++    mwdsMonitorDeadline=0;
++    if (mwdsMisses<3) ++mwdsMisses;
++    mwdsMonitorNext=now+(mwdsMisses==1 ? 1000u : mwdsMisses==2 ? 2000u : 5000u);
++}
+ static void marbleMonitor(QmWdsSession &s,unsigned now) {
+     if (mwdsMonitorDeadline) {
+-        if (int32_t(now-mwdsMonitorDeadline)>=0) mwds_fail(&s,ETIMEDOUT);
++        if (int32_t(now-mwdsMonitorDeadline)>=0) marbleMonitorMiss(now);
+         return;
+     }
+     marbleStatsPoll(s,now);
+-    if (int32_t(now-mwdsMonitorNext)<0 || mwdsMonitorTxn==UINT16_MAX) return;
++    if (int32_t(now-mwdsMonitorNext)<0) return;
++    if (mwdsMonitorTxn==UINT16_MAX) mwdsMonitorTxn=0x8100;
+     uint8_t request[7];
+     cbd_request(request,++mwdsMonitorTxn,QmWdsStatus,0);
+-    if (bb_queue_tx(s.local,s.node,s.port,request,sizeof request)) mwdsMonitorDeadline=now+5000;
+-    else mwds_fail(&s,ENOSPC);
+-}
+-static bool marbleMonitorReply(QmWdsSession &s,const uint8_t *p,unsigned n) {
++    if (bb_queue_tx(s.local,s.node,s.port,request,sizeof request)) {
++        mwdsMonitorDeadline=now+5000;
++        if (!mwdsMonitorDeadline) mwdsMonitorDeadline=1;
++    } else marbleMonitorMiss(now);
++}
++static bool marbleMonitorReply(QmWdsSession &s,const uint8_t *p,unsigned n,bool &closing) {
+     if (marbleStatsReply(p,n)) return true;
+-    if (!mwdsMonitorDeadline || p[0]!=2 || cbd_rd16(p+1)!=mwdsMonitorTxn ||
+-        cbd_rd16(p+3)!=QmWdsStatus) return false;
++    if (n<7 || p[0]!=2 || cbd_rd16(p+1)<=0x8100 || cbd_rd16(p+3)!=QmWdsStatus) return false;
++    if (!mwdsMonitorDeadline || cbd_rd16(p+1)!=mwdsMonitorTxn || !s.ready || closing) return true;
++    const unsigned now=bb_now_ms();
+     QmWdsPacketStatus status={};
++    if (int32_t(now-mwdsMonitorDeadline)>=0 ||
++        qm_wds_packet_status_decode(mwdsMonitorTxn,p,n,&status)) {
++        marbleMonitorMiss(now);
++        return true;
++    }
+     const auto *result=mwds_field(p,n,2,4);
+-    if (int32_t(bb_now_ms()-mwdsMonitorDeadline)>=0 || !result || cbd_rd32(result) ||
+-        qm_wds_packet_status_decode(mwdsMonitorTxn,p,n,&status) || status.state!=2) {
+-        s.connection=status.state;mwds_fail(&s,ENETDOWN);
++    if (!result || cbd_rd32(result) || status.state>2) {
++        marbleMonitorMiss(now);
++        return true;
++    }
++    mwdsMisses=mwdsMonitorDeadline=0;
++    mwdsMonitorNext=now+5000;
++    if (status.state==1) {
++        // Normal teardown can verify STOP/NO_EFFECT and reopen. A failed
++        // session is ineligible for recovery even after a confirmed STOP.
++        s.connection=1;
++        closing=true;
+     } else native_xigua_wds[24]=native_xigua_wds[24]+1;
+-    mwdsMonitorDeadline=0;mwdsMonitorNext=bb_now_ms()+5000;return true;
++    return true;
+ }
+ extern "C" {
+ extern volatile uint32_t native_xigua_abp[24];
+@@ -234,7 +259,7 @@
+     if (mwdsSwitching) { ++native_xigua_dds[20];mwdsSwitching=false; }
+     cbq_client_free(&bb_qmux,slot);
+     b={};b.admitted=true;b.epoch=bb_native_control.epoch;
+-    mwdsClosedAt=mwdsMonitorDeadline=mwdsMonitorNext=mwdsStatsDeadline=0;
++    mwdsMisses=mwdsClosedAt=mwdsMonitorDeadline=mwdsMonitorNext=mwdsStatsDeadline=0;
+     for (unsigned i=1;i<20;++i) native_xigua_packets[i]=0;
+     native_xigua_wds[24]=0;native_xigua_dds[22]=native_xigua_dds[23]=0;
+     native_xigua_recovery[2]=++mwdsReopens;
+--- a/MarbleEmbedded.inc
++++ b/MarbleEmbedded.inc
+@@ -78,11 +78,12 @@
+     auto &s=bb_embedded.session;
+     if(!s.epoch||r.service!=CBD_SVC_WDS||r.local_port!=s.local)return false;
+     if(bb_embedded.closed||!sdu||bytes<7||node!=s.node||peer!=s.port)return true;
+-    if(marbleMonitorReply(s,sdu,bytes))return true;
++    if(marbleMonitorReply(s,sdu,bytes,bb_embedded.closing))return true;
+     if(sdu[0]==4){
+         QmWdsPacketStatus status={};
+         if(s.ready&&!qm_wds_packet_status_decode(0,sdu,bytes,&status)){
+-            if(status.state!=2||status.reconfigure)bb_embedded.closing=true;
++            if(status.state==1||status.reconfigure)bb_embedded.closing=true;
++            else if(status.state!=2&&!mwdsMonitorDeadline)marbleMonitorMiss(bb_now_ms());
+         }
+         return true;
+     }

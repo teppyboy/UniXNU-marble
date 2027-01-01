@@ -1,0 +1,46 @@
+--- a/MarblePdp.cpp
++++ b/MarblePdp.cpp
+@@ -46,9 +46,13 @@
+ static errno_t bb_pdp_add_proto(ifnet_t, protocol_family_t f, const ifnet_demux_desc *, uint32_t)
+ { return f == PF_INET || f == PF_INET6 ? 0 : EPROTONOSUPPORT; }
+ static errno_t bb_pdp_del_proto(ifnet_t, protocol_family_t) { return 0; }
+-static errno_t bb_pdp_input(ifnet_t ifp, protocol_family_t f, mbuf_t m, char *)
+-{
+-  if (proto_input(f, m)) { mbuf_freem(m); ifnet_stat_increment_in(ifp, 0, 0, 1); }
++static errno_t bb_pdp_input(ifnet_t ifp, protocol_family_t f, mbuf_t m)
++{
++  // DLIL v2 preserves the per-family chain through to ip_input_list.
++  if (proto_input(f, m)) {
++    const int dropped=mbuf_freem_list(m);
++    ifnet_stat_increment_in(ifp, 0, 0, dropped);
++  }
+   return 0;
+ }
+ static errno_t bb_pdp_pre_output(ifnet_t, protocol_family_t, mbuf_t *, const sockaddr *, void *, char *, char *)
+@@ -56,10 +60,10 @@
+ static errno_t bb_pdp_plumb(ifnet_t ifp, protocol_family_t f)
+ {
+   if (f != PF_INET && f != PF_INET6) return EPROTONOSUPPORT;
+-  ifnet_attach_proto_param proto = {};
++  ifnet_attach_proto_param_v2 proto = {};
+   proto.input = bb_pdp_input;
+   proto.pre_output = bb_pdp_pre_output;
+-  const errno_t err = ifnet_attach_protocol(ifp, f, &proto);
++  const errno_t err = ifnet_attach_protocol_v2(ifp, f, &proto);
+   return err == EEXIST ? 0 : err;
+ }
+ static void bb_pdp_unplumb(ifnet_t ifp, protocol_family_t f)
+@@ -197,10 +201,10 @@
+       if (error) { ifnet_release(p->ifp); p->ifp = nullptr; }
+     }
+     if (!error) {
+-      ifnet_attach_proto_param proto = {};
++      ifnet_attach_proto_param_v2 proto = {};
+       proto.input = bb_pdp_input; proto.pre_output = bb_pdp_pre_output;
+-      error = ifnet_attach_protocol(p->ifp, PF_INET, &proto);
+-      if (!error) error = ifnet_attach_protocol(p->ifp, PF_INET6, &proto);
++      error = ifnet_attach_protocol_v2(p->ifp, PF_INET, &proto);
++      if (!error) error = ifnet_attach_protocol_v2(p->ifp, PF_INET6, &proto);
+       if (!error) error = bpf_attach(p->ifp, DLT_RAW, 0, nullptr, nullptr);
+     }
+     printf("COACHZ pdp: pdp_ip%u mux %u registered result %d (initially down)\n", i, i + 1u, error);

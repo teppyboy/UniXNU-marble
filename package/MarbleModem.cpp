@@ -105,11 +105,11 @@ volatile int32_t native_xigua_sim_slots[40];
 volatile int32_t native_xigua_reinsert[16];
 volatile uint32_t native_xigua_dds[24];
 volatile uint32_t native_xigua_rmtfs[10];
-volatile uint32_t native_xigua_data[22];
+volatile uint32_t native_xigua_data[30];
 volatile int32_t native_xigua_tftp[32];
 volatile int32_t native_xigua_nas[16];
 volatile int32_t native_xigua_nas2[16],native_xigua_nas_routes[2][12];
-volatile uint32_t native_xigua_wan[30],native_xigua_timers[12];
+volatile uint32_t native_xigua_wan[30],native_xigua_wan_irq[4],native_xigua_timers[12];
 volatile uint32_t native_xigua_ingress[8];
 volatile uint32_t native_xigua_ims_excluded;
 volatile int32_t native_xigua_wds[32],native_xigua_link[32],native_xigua_pref[8],native_xigua_recheck[20],native_xigua_lte[8],native_xigua_packets[20],native_xigua_auto[8],native_xigua_voice[40],native_xigua_dcm[20],native_xigua_ims[36];
@@ -128,9 +128,9 @@ char native_modem_text[128];
 
 // The MPSS worker publishes this receive hook after WDS and ifnet are ready.
 namespace {
-void (*gDataReceiver)(uint32_t mux, const uint8_t *ip, uint32_t length, uint32_t ip_version);
+void (*gDataReceiver)(uint32_t mux, const uint8_t *ip, uint32_t length, uint32_t ip_version, bool verified);
 }
-extern "C" void coachz_modem_data_receiver(void (*receiver)(uint32_t, const uint8_t *, uint32_t, uint32_t)) {
+extern "C" void marble_register_rx(void (*receiver)(uint32_t, const uint8_t *, uint32_t, uint32_t, bool)) {
     gDataReceiver = receiver;
 }
 
@@ -149,7 +149,7 @@ constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480;
 constexpr uint32_t kGlinkFifo = 0x8000;
 constexpr uint32_t kIpcrtrIntentSize = 0x4400, kIpcrtrIntentCount = 8;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2, kStopAck = 1u << 3;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvSend = 4;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvSend = 4, kEvRx = 8, kEvPdpTx = 16;
 constexpr uint32_t kRmtfsMemSize = 0x280000;  // 2.5 MiB from marble_live.dts qcom,rmtfs_sharedmem@0
 constexpr uint32_t kLocalNode = 1, kLocatorPort = 1, kRmtfsPort = 2;
 constexpr uint32_t kRmtfsService = 14u, kRmtfsInstance = 1u;
@@ -711,6 +711,21 @@ void ipaCommandSnapshot() {
     v[12]=rd(ipaConfig,0x1700); v[13]=rd(ipaConfig,0x1764);
     v[14]=rd(ipaGsi,0x25200); v[15]=rd(ipaGsi,0x25240);
 }
+static void ipaConfigureQos() {
+    // AGGRE2_NOC 0x01700000, IPA port +0x10000. The IP0 enable vote
+    // and AP GSI setup must both precede access to the port registers.
+    Window qos={};
+    if (!mapWindow(qos,0x01710000,0x1000)) return;
+    const uint32_t before=rd(qos,8);
+    const uint32_t target=mwIpaQos(before);
+    if (before!=UINT32_MAX && before!=target) {
+        wr(qos,8,target);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    const uint32_t after=rd(qos,8);
+    IOLog("MarbleWAN A2NOC before=%x target=%x readback=%x\n",before,target,after);
+    unmap(qos);
+}
 int ipaCommandTest(bool resources) {
     auto *v = native_ipa_cmd;
     if (native_ipa_gsi[0]!=3 || native_ipa_gsi[1] || observeIpaAp()) return -EINVAL;
@@ -721,6 +736,7 @@ int ipaCommandTest(bool resources) {
     if (v[2]) return -EIO;
     if (native_xigua_timers[0] && ipaClockTimers()) return -EIO;
     if (resources && ipaResources()) return -EIO;
+    if (resources && native_xigua_wan[0] && !native_ipa_clock[3]) ipaConfigureQos();
     v[0]=2;
     const auto &r=ipaRings[0];
     const unsigned ep=0x1000+128*r.endpoint;
@@ -734,7 +750,7 @@ int ipaCommandTest(bool resources) {
     v[0]=3;
     for (const auto &ring : ipaRings) {
         wr(ipaGsi,ring.ch_context+0x48,marble_gsi_qos(&ring));
-        wr(ipaGsi,ring.ev_context+0x20,1u<<16);
+        wr(ipaGsi,ring.ev_context+0x20,ring.event>=2 ? uint32_t(MGModeration) : (1u<<16));
         for (unsigned o=0x24;o<=0x34;o+=4) wr(ipaGsi,ring.ev_context+o,0);
         wr(ipaGsi,ring.ev_db+4,0);
         wr(ipaGsi,ring.ev_db,marble_gsi_event_prime(&ring));
@@ -1302,10 +1318,12 @@ constexpr uint32_t kRadioPort = 0x4200;
 struct RadioPeer { uint32_t node, port; uint16_t txn; bool waiting; };
 RadioPeer radioPeers[4] = {};
 RadioPeer onlinePeer = {};
+#include "MarbleWanRadio.inc"
 unsigned radioSeconds;
 #include "MarbleSimSlots.inc"
 void queryRadio(bool);
 #include "MarbleReinsert.inc"
+static_assert(kWanRadioPort!=kSimPort && kWanRadioPort!=kReinsertPort && kWanRadioPort>kRadioPort+4,"WAN NAS client must have its own QRTR port");
 static void reconcileControl() {
     if (!xiguaOwner) return;
     const bool ready=(native_ipa_notify[7] && !native_ipa_publish[11] && !native_ipa_ap[11]) && native_xigua_uim[2] && radioPeers[0].port &&
@@ -1555,9 +1573,42 @@ bool handleIpaFilters(const ci_msg &msg, uint32_t node, uint32_t port) {
     if (!v[16]) v[17]=v[17]+1;
     return !v[16];
 }
+#include "MarbleIpaPeak.h"
+static constexpr unsigned ipaPeakTxn=0x4101;
+static unsigned ipaPeakPort;
+static uint32_t ipaPeakMbps;
+static void ipaSubscribePeak() {
+    const unsigned port=native_ipa_host[1];
+    if (!port || ipaPeakPort==port) return;
+    const uint8_t request[]={CI_QMI_REQUEST,uint8_t(ipaPeakTxn),uint8_t(ipaPeakTxn>>8),
+                             CI_INDICATION_REGISTER,0,4,0,0x14,1,0,1};
+    if (!qrtrEmit(QCOM_QRTR_DATA,kIpaClientPort,gRemoteNode,port,request,sizeof request))
+        ipaPeakPort=port;
+}
+static bool ipaPeakReply(unsigned port,const uint8_t *p,unsigned n) {
+    ci_msg m={};
+    if (port!=ipaPeakPort || !ci_parse(p,n,&m) || n!=CI_QMI_HDR+m.tlv_len) return false;
+    if (m.type==CI_QMI_RESPONSE && m.txn==ipaPeakTxn && m.id==CI_INDICATION_REGISTER) {
+        uint16_t error=0;
+        const int rc=ci_result(&m,&error);
+        IOLog("MarbleWAN BW registration rc=%d qmi=%u\n",rc,error);
+        return true;
+    }
+    if (m.type!=CI_QMI_INDICATION || m.id!=0x44) return false;
+    MarbleIpaPeak peak={};
+    static unsigned reports;
+    if (marbleIpaPeakRead(m.tlv,m.tlv_len,peak)) {
+        ipaPeakMbps=peak.up/1000+peak.down/1000;
+        if (reports>=24) return true;
+        ++reports;
+        IOLog("MarbleWAN BW peakKbps up=%u down=%u\n",peak.up,peak.down);
+    }
+    return true;
+}
 void ipaInitReply(uint32_t node, uint32_t port, const uint8_t *body, uint32_t size) {
     auto *v=native_ipa_init;
     if (node!=gRemoteNode || port!=native_ipa_host[1] || !port) return;
+    if (ipaPeakReply(port,body,size)) return;
     auto *q=native_ipa_notify;
     if (q[1] && !q[5] && q[6]==-3 && (uint32_t)q[3]==port &&
         (unsigned)q[4]==ipaFilters.generation && !native_ipa_publish[11]) {
@@ -1693,6 +1744,7 @@ void onQrtrPacket(const uint8_t *packet, uint32_t length) {
                 basebandQrtrDelClient(kRadioPort + 4);
             }
         }
+        else if (dstPort == kWanRadioPort) wanRadioReply(srcNode,srcPort,body,size);
         else if (dstPort >= kRadioPort && dstPort < kRadioPort + 4)
             radioResponse(dstPort - kRadioPort, srcNode, srcPort, body, size);
         else if (gBasebandConfigured && coachz_baseband_qrtr(dstPort, srcNode, srcPort, body, size)) {}
@@ -2261,10 +2313,22 @@ void modemThread(void *, wait_result_t) {
     uint64_t lastReport = mach_absolute_time();
     unsigned seconds = 0, earlySamples = 0;
     uint64_t lastUim=lastReport;
+    uint32_t lastControl=mft_ms();
     for (;;) {
-        const uint32_t bits = waitEvents(gBasebandConfigured ? (gTxCount ? 2 : 50) : 50);
+        const uint32_t bits = waitEvents(gBasebandConfigured ? (gTxCount ? 2 : mwWaitMs()) : 50);
+        // GSI and BSD data kicks do not require a GLINK scan. Keep the
+        // same owner for DMA and never defer control IRQs, errors or timers.
+        const uint32_t tick=mft_ms();
+        if (bits && !(bits & ~(kEvRx|kEvPdpTx)) && !gTxCount &&
+            gBasebandConfigured && baseband.published && !baseband.error &&
+            !(gSlave&kFatal) && tick-lastControl<2) {
+            mwPoll();
+            if (!baseband.error && marble_pdp_fast_tx()) continue;
+        }
+        lastControl=tick;
         service(bits | (gTxCount ? kEvSend : 0));
         if (gSlave&kFatal) {
+            mwIrqStop();
             msReset();
             reconcileControl();
             mwPoll();
@@ -2294,6 +2358,11 @@ void modemThread(void *, wait_result_t) {
                   native_modem_stats[11], native_modem_stats[12], native_modem_stats[13]);
             if (native_ipa_ap[0] == 6 && !native_ipa_ap[12]) observeIpaAp();
             if (native_ipa_cmd[0]>=6 && seconds<=180) ipaCommandSnapshot();
+            if (native_xigua_wan[1] && (seconds<=120 || baseband.error))
+                IOLog("MarbleWAN irq=%u empty=%u attach=%d rx=%u tx=%u bad=%u err=%d packets=%u agg=%u max=%u len=%u ulpkt=%u ulagg=%u rxcs=%u\n",
+                      native_xigua_wan_irq[0],native_xigua_wan_irq[1],(int)native_xigua_wan_irq[2],
+                      (unsigned)baseband.rx.reclaimed,(unsigned)baseband.tx.reclaimed,baseband.rx_bad,baseband.error,baseband.rx_packets,baseband.aggregates,baseband.maxBatch,native_xigua_wan[25],
+                      baseband.txPackets,baseband.txAggregates,baseband.rxVerified);
             radioSeconds = seconds;
             if (seconds>=90) bbWatchStop();
             if ((native_ipa_stage_stats[0] || native_radio_online[0]) && (seconds <= 180 || native_xigua_wan[0])) queryRadio();

@@ -11,6 +11,7 @@
 #include "MarbleCpuIdlePolicy.h"
 #include "MarbleGpuThermal.h"
 #include "MarbleSchedPolicy.h"
+#include "MarbleIpaBandwidth.h"
 #include "QcomRpmh.h"
 
 extern "C" {
@@ -155,12 +156,21 @@ struct MarbleMemBcm {
     IOMemoryMap *rscMap;
     volatile uint32_t *rsc;
     QcomRscLayout layout;
-    MarbleBcmInfo bcm[3]; // SH0, MC0, ACV
+    MarbleBcmInfo bcm[8]; // SH0, MC0, ACV, SN3, SN0, SH1, CN0, IP0
+    unsigned ipaTier;
     bool ready;
     unsigned tier;
 };
 
 static MarbleMemBcm gMemBcm;
+static unsigned ipaRequested;
+extern "C" void marble_ipa_request_bw(unsigned tier) {
+    if (tier > 4) return;
+    const unsigned prev=__atomic_exchange_n(&ipaRequested,tier,__ATOMIC_ACQ_REL);
+    // The governor can sleep for 500 ms with the panel off. Only a promotion
+    // needs an immediate RPMh transaction. Coalesce demotions on its next tick.
+    if (tier>prev) govKick();
+}
 static constexpr uint64_t kAppsRscBase = 0x17a20000ULL, kAppsRscSize = 0x10000ULL;
 static constexpr uint32_t kAppsRscTcsOff = 0xd00u;
 static constexpr unsigned kAppsRscTcs2 = 2u;
@@ -580,6 +590,12 @@ static bool initMemBcm()
     const bool okSh0 = findCmdDbBcm(copy, kCmdDbSize, "SH0", 16, false, gMemBcm.bcm[0]);
     const bool okMc0 = findCmdDbBcm(copy, kCmdDbSize, "MC0", 4, false, gMemBcm.bcm[1]);
     const bool okAcv = findCmdDbBcm(copy, kCmdDbSize, "ACV", 0, true, gMemBcm.bcm[2]);
+    auto &ip=gMemBcm.bcm[7];
+    if (!findCmdDbBcm(copy,kCmdDbSize,"IP0",0,true,ip) || !ip.unit) ip.found=false;
+    const char *extra[] = {"SN3","SN0","SH1","CN0"};
+    for (unsigned i=0;i<4;++i)
+        if (!findCmdDbBcm(copy,kCmdDbSize,extra[i],16,i>=2,gMemBcm.bcm[3+i]))
+            IOLog("MarbleWAN missing BCM %s\n",extra[i]);
     IOFreeData(copy, kCmdDbSize);
     IOLog("MarbleCPU: memBcm SH0=%u(%x u=%u w=%u v=%u) MC0=%u(%x u=%u w=%u v=%u) ACV=%u(%x v=%u)\n",
         okSh0, gMemBcm.bcm[0].address, gMemBcm.bcm[0].unit, gMemBcm.bcm[0].width, gMemBcm.bcm[0].vcd,
@@ -601,36 +617,30 @@ static bool initMemBcm()
     return true;
 }
 
-static bool sendMemBcmTier(unsigned tier)
+static bool sendMemBcmGroup(unsigned tier, unsigned ipa, unsigned first, unsigned end)
 {
-    if (!gMemBcm.ready || !gMemBcm.rsc || tier > 2) return false;
-    static const uint64_t kSh0KBps[3] = {0ull, MARBLE_SH0_MID_KBPS, MARBLE_SH0_MAX_KBPS};
-    static const uint64_t kMc0KBps[3] = {0ull, MARBLE_DDR_MID_KBPS, MARBLE_DDR_MAX_KBPS};
-    uint32_t addrs[3] = {}, vals[3] = {}, votes[3] = {};
-    uint8_t vcds[3] = {};
-    bool fixed[3] = {};
+    static const uint64_t sh[] = {0, MARBLE_SH0_MID_KBPS, MARBLE_SH0_MAX_KBPS};
+    static const uint64_t mc[] = {0, MARBLE_DDR_MID_KBPS, MARBLE_DDR_MAX_KBPS};
+    uint32_t addrs[4] = {}, vals[4] = {};
+    uint8_t vcds[4] = {};
     unsigned count = 0;
-    for (unsigned i = 0; i < 3; ++i) {
-        const MarbleBcmInfo &bus = gMemBcm.bcm[i];
+    for (unsigned i=first;i<end;++i) {
+        const auto &bus=gMemBcm.bcm[i];
         if (!bus.found) continue;
-        const uint64_t kbps = (i == 0u) ? kSh0KBps[tier] : kMc0KBps[tier];
-        const uint32_t peak = bus.fixed
-            ? (tier >= 2u ? 8u : 0u)
-            : marble_mem_bcm_compute_vote(kbps, bus.unit);
-        addrs[count] = bus.address;
-        vcds[count] = bus.vcd;
-        votes[count] = peak;
-        fixed[count] = bus.fixed;
-        marble_cpu_mem_diag[6 + i] = peak;
-        ++count;
+        const uint32_t cpu=i==2 ? (tier>=2 ? 8u : 0u) :
+            i<2 ? marble_mem_bcm_compute_vote(i ? mc[tier] : sh[tier],bus.unit) : 0;
+        unsigned j=count++;
+        while (j && vcds[j-1]>bus.vcd) {
+            addrs[j]=addrs[j-1]; vals[j]=vals[j-1]; vcds[j]=vcds[j-1]; --j;
+        }
+        addrs[j]=bus.address;
+        vcds[j]=bus.vcd;
+        vals[j]=marbleIpaVote(i,ipa,bus.width,bus.unit,cpu);
+        if (i<3) marble_cpu_mem_diag[6+i]=vals[j]&0x3fff;
     }
-    if (!count) return false;
-    for (unsigned j = 0; j < count; ++j) {
-        const bool commit = (j + 1u == count) || (vcds[j] != vcds[j + 1u]);
-        const uint32_t voteY = votes[j];
-        const uint32_t voteX = fixed[j] ? 0u : voteY;
-        vals[j] = (commit ? (1u << 30) : 0u) | (voteY ? ((1u << 29) | (voteX << 14) | voteY) : 0u);
-    }
+    if (!count) return first!=0; // Missing peripheral resources must not block CPU votes.
+    for (unsigned j=0;j<count;++j)
+        if (j+1==count || vcds[j]!=vcds[j+1]) vals[j]|=1u<<30;
     QcomRpmhWrite writes[24];
     const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kAppsRscTcs2, addrs, vals, count, writes, 24);
     if (!n) return false;
@@ -674,6 +684,25 @@ static bool sendMemBcmTier(unsigned tier)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     qcom_rpmh_tcs2_unlock();
+    return done;
+}
+
+static bool sendMemBcmTier(unsigned tier)
+{
+    if (!gMemBcm.ready || !gMemBcm.rsc || tier>2) return false;
+    const unsigned ipa=__atomic_load_n(&ipaRequested,__ATOMIC_ACQUIRE);
+    const bool change=ipa!=gMemBcm.ipaTier;
+    // TCS2 accepts four commands per request. Only the governor writes these votes.
+    const bool fabricOk=!change || sendMemBcmGroup(tier,ipa,3,7);
+    const bool done=sendMemBcmGroup(tier,ipa,0,3);
+    const bool clockOk=!change || !gMemBcm.bcm[7].found ||
+        (done && fabricOk && sendMemBcmGroup(tier,ipa,7,8));
+    if (done && change && fabricOk && clockOk) {
+        gMemBcm.ipaTier=ipa;
+        static unsigned reports;
+        if (reports++<24) IOLog("MarbleWAN ICC tier=%u cpu=%u IP0 unit=%u vote=%u\n",ipa,tier,
+            gMemBcm.bcm[7].unit,marbleIpaClock(ipa,gMemBcm.bcm[7].unit));
+    }
     if (done) {
         gMemBcm.tier = tier;
         __atomic_store_n(&marble_cpu_mem_diag[1], tier, __ATOMIC_RELAXED);
@@ -1004,7 +1033,9 @@ static void governorThread(void *, wait_result_t)
                     wantTier = maxTier;
                     ++marble_cpu_mem_diag[14];
                 }
-                if (wantTier > gMemBcm.tier) {
+                if (__atomic_load_n(&ipaRequested,__ATOMIC_ACQUIRE)!=gMemBcm.ipaTier && wantTier<=gMemBcm.tier) {
+                    (void)sendMemBcmTier(gMemBcm.tier);
+                } else if (wantTier > gMemBcm.tier) {
                     memDownNs = 0ull;
                     (void)sendMemBcmTier(wantTier);
                 } else if (wantTier < gMemBcm.tier) {
