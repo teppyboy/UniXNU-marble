@@ -95,7 +95,7 @@ IOBufferMemoryDescriptor *gaugeMemory;
 IOSimpleLock *gaugeLock;
 IOInterruptEventSource *gaugeInbox;
 volatile uint32_t gaugeUsers, gaugeRefresh;
-uint32_t panelBlank, panelChanged;
+uint32_t panelBlank, panelChanged, chargerWake;
 uint32_t gaugeProducer;
 clock_sec_t gaugeLastSecond;
 GaugeSample gaugeLatest;
@@ -250,6 +250,31 @@ OSDefineMetaClassAndStructors(AppleHDQGasGaugeControlUserClient, IOUserClient)
 
 // The display thread only posts an edge. GLINK transactions stay serialized
 // on the battery work loop, including during a cable or authentication change.
+// Clear the AP-visible battery state after a GLINK reset: connection, charge
+// and capacity must not stay latched from the last sample.
+extern "C" void marble_battery_clear_lost(int32_t stats[16])
+{
+    stats[1] = 0;   // percent
+    stats[2] = 0;   // mV
+    stats[3] = 0;   // mA
+    stats[5] = 0;   // present/external/charging/full/thermal-valid flags
+    stats[10] = -1; // USB type unknown
+}
+
+extern "C" void native_marble_battery_wake(void) {
+    __atomic_store_n(&chargerWake, 1u, __ATOMIC_RELEASE);
+    IOSimpleLock *lock = __atomic_load_n(&gaugeLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOSimpleLockLock(lock);
+    IOInterruptEventSource *source = gaugeInbox;
+    if (source) source->retain();
+    IOSimpleLockUnlock(lock);
+    if (source) {
+        source->interruptOccurred(nullptr, nullptr, 0);
+        source->release();
+    }
+}
+
 extern "C" void marble_battery_display_power(bool on) {
     if (__atomic_exchange_n(&panelBlank, unsigned(!on), __ATOMIC_ACQ_REL) == unsigned(!on)) return;
     __atomic_store_n(&panelChanged, 1u, __ATOMIC_RELEASE);
@@ -696,6 +721,23 @@ class MarbleBattery : public IOPMPowerSource {
                 if (self->hudPowerTimer) self->hudPowerTimer->cancelTimeout();
                 marble_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 self->publishThermal({});
+                // Drop stale connection/charge/capacity so iOS stops showing
+                // charging after the ADSP/GLINK reset.
+                self->setExternalConnected(false);
+                self->flag("AppleRawExternalConnected", false);
+                self->setExternalChargeCapable(false);
+                self->setIsCharging(false);
+                self->flag("FullyCharged", false);
+                self->setBatteryInstalled(false);
+                self->setCurrentCapacity(0);
+                self->setVoltage(0);
+                self->setAmperage(0);
+                self->setTimeRemaining(0xffff);
+                self->number("InstantAmperage", (int64_t)0, 64);
+                self->number("AverageCurrent", (int64_t)0, 64);
+                self->number("AbsoluteCapacity", 0);
+                self->rootDomainAcKnown = false;
+                marble_battery_clear_lost(native_battery_stats);
                 if (self->published) self->updateStatus();
             }
             if (up && !self->wasUp) {
@@ -711,6 +753,14 @@ class MarbleBattery : public IOPMPowerSource {
                 if (__atomic_load_n(&gaugeUsers, __ATOMIC_ACQUIRE)) self->gaugeTimer->setTimeoutMS(1000);
             }
             self->wasUp = up;
+        }
+        if (__atomic_exchange_n(&chargerWake, 0u, __ATOMIC_ACQ_REL) && self->wasUp) {
+            // A charger-plug wake must refresh even on a dark wake where the
+            // panel stays blank.
+            marble_battmgr_monitor(&self->bm, __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE) != 0);
+            marble_battmgr_refresh(&self->bm, 0);
+            self->refresh->setTimeoutMS(kRefreshMs);
+            self->pump();
         }
         if (__atomic_exchange_n(&panelChanged, 0u, __ATOMIC_ACQ_REL) && self->wasUp) {
             const bool blank = __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE) != 0;
