@@ -11,50 +11,81 @@
 volatile uint64_t marble_metadata_directory_open_count;
 volatile uint64_t marble_metadata_directory_access_count;
 
+static boolean_t marble_is_usr_libexec_dir(const char *path)
+{
+    static const char prefix[] = "/usr/libexec";
+    const size_t plen = sizeof(prefix) - 1;
+    if (!path || strncmp(path, prefix, plen) != 0)
+        return FALSE;
+    const char *p = path + plen;
+    while (*p == '/')
+        ++p;
+    return *p == '\0';
+}
+
+static boolean_t marble_is_direct_libexec_executable(const char *executable_path)
+{
+    static const char prefix[] = "/usr/libexec/";
+    const size_t plen = sizeof(prefix) - 1;
+    if (!executable_path || strncmp(executable_path, prefix, plen) != 0)
+        return FALSE;
+    const char *base = executable_path + plen;
+    if (base[0] == '\0' || !strcmp(base, ".") || !strcmp(base, ".."))
+        return FALSE;
+    return strchr(base, '/') == NULL;
+}
+
 static boolean_t marble_own_executable_directory(proc_t process, const char *path)
 {
-    if (!process || strcmp(path, "/usr/libexec") ||
-        !csproc_get_platform_binary(process)) return FALSE;
-    const char *name = proc_best_name(process);
-    const char *expected;
-    if (!strcmp(name, "driverkitd")) expected = "/usr/libexec/driverkitd";
-    else if (!strcmp(name, "audiomxd")) expected = "/usr/libexec/audiomxd";
-    else return FALSE;
+    if (!process || !marble_is_usr_libexec_dir(path) ||
+        !csproc_get_platform_binary(process))
+        return FALSE;
     vnode_t executable = proc_getexecutablevnode(process);
-    if (!executable) return FALSE;
+    if (!executable)
+        return FALSE;
+    if (!vnode_isreg(executable)) {
+        vnode_put(executable);
+        return FALSE;
+    }
     char executable_path[MAXPATHLEN];
     int length = sizeof(executable_path);
     int error = vn_getpath(executable, executable_path, &length);
     vnode_put(executable);
-    return !error && !strcmp(executable_path, expected);
+    return !error && marble_is_direct_libexec_executable(executable_path);
 }
 
-/* CoreFoundation resolves the standalone daemon through a directory descriptor.
- * Give that descriptor search capability, keeping FREAD/FWRITE clear. Existing
- * vnode and sandbox checks authorize the search; directory enumeration keeps
- * its ordinary descriptor read-mode requirement.
+/* CoreFoundation resolves standalone /usr/libexec daemons through a directory
+ * descriptor (and access(R_OK) / access(R_OK|X_OK)) on /usr/libexec itself.
+ * Give verified platform binaries directly under /usr/libexec/* search-only
+ * capability (O_EXEC | O_DIRECTORY / X_OK), keeping FREAD/FWRITE clear.
+ * Existing vnode and sandbox checks authorize the search; directory enumeration
+ * keeps its ordinary descriptor read-mode requirement.
  */
 int native_marble_metadata_directory_open(proc_t process, user_addr_t user_path, int flags)
 {
-    if ((flags & (O_ACCMODE | O_DIRECTORY | O_CREAT | O_TRUNC | O_APPEND)) != O_DIRECTORY)
+    if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_EVTONLY | O_EXEC)) != 0)
         return flags;
     char path[MAXPATHLEN];
     size_t copied;
     if (copyinstr(user_path, path, sizeof(path), &copied) ||
-        !marble_own_executable_directory(process, path)) return flags;
+        !marble_own_executable_directory(process, path))
+        return flags;
     __atomic_fetch_add(&marble_metadata_directory_open_count, 1, __ATOMIC_RELAXED);
-    return flags | O_EXEC;
+    return flags | O_EXEC | O_DIRECTORY;
 }
 
 int native_marble_metadata_directory_access(proc_t process, vnode_t directory, int mode)
 {
-    if (mode != R_OK || !directory || !vnode_isdir(directory)) return mode;
+    if ((mode & (R_OK | W_OK | _ACCESS_EXTENDED_MASK)) != R_OK ||
+        !directory || !vnode_isdir(directory))
+        return mode;
     char path[MAXPATHLEN];
     int length = sizeof(path);
     if (vn_getpath(directory, path, &length) ||
-        !marble_own_executable_directory(process, path)) return mode;
+        !marble_own_executable_directory(process, path))
+        return mode;
     __atomic_fetch_add(&marble_metadata_directory_access_count, 1, __ATOMIC_RELAXED);
-    return X_OK;
+    return (mode & ~R_OK) | X_OK;
 }
 
 /* PRUpdater authenticates the host in the opposite direction to PosterBoard's
