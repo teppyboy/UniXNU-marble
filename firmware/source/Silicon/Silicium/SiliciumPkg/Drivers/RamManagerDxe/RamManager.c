@@ -191,8 +191,8 @@ ManageRam (
   IN EFI_SYSTEM_TABLE *SystemTable)
 {
   EFI_STATUS        Status;
-  EFI_MEMORY_RANGE *MemoryRange;
-  UINT8             MemoryRangeCount;
+  EFI_MEMORY_RANGE *MemoryRange      = NULL;
+  UINT8             MemoryRangeCount = 0;
 
   // Get EFI Memory Map
   Status = GetEfiMemoryMap ();
