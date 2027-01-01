@@ -93,6 +93,70 @@ def stored_chunks(image, chunk=CHUNK):
             pos += count
 
 
+def check_data_extents(image, page, size, extents):
+    from data_template import apfs
+    from mkapfs import BS, EPHEMERAL, PHYSICAL, T_CIB, T_SPACEMAN
+
+    def require(ok):
+        if not ok:
+            raise ValueError('Invalid new Data extents or allocation map')
+
+    require(isinstance(extents, list) and extents)
+    end = 0
+    for pair in extents:
+        require(isinstance(pair, list) and len(pair) == 2 and all(type(x) is int for x in pair))
+        at, length = pair
+        require(at >= end and not at % BS and length > 0 and not length % BS and at + length <= size)
+        end = at + length
+    require(extents[0][0] == 0)
+
+    # mkapfs places the spaceman after the reaper. Host holes can contain allocated zero blocks.
+    blocks = size // BS
+    def metadata(addr, oid, kind):
+        require(0 < addr < blocks)
+        raw = image.block(addr)
+        if raw is None:
+            raise ValueError('Missing Data allocation metadata')
+        require(len(raw) == BS and apfs.obj_checksum_ok(raw)
+                and struct.unpack_from('<Q8xI', raw, 8) == (oid, kind))
+        return raw
+
+    base, = struct.unpack_from('<Q', page, 120)
+    oid, = struct.unpack_from('<Q', page, 152)
+    sm = metadata(base + 1, oid, EPHEMERAL | T_SPACEMAN)
+    total, chunks, cibs, cabs, free, table = struct.unpack_from('<QQIIQI', sm, 48)
+    width = BS * 8
+    per_cib = (BS - 40) // 32
+    require(total == blocks and chunks == (blocks + width - 1) // width
+            and cibs == (chunks + per_cib - 1) // per_cib and not cabs and table + 8 * cibs <= BS)
+    index = 0
+    for i in range(cibs):
+        addr, = struct.unpack_from('<Q', sm, table + 8 * i)
+        cib = metadata(addr, addr, PHYSICAL | T_CIB)
+        count = min(per_cib, chunks - i * per_cib)
+        require(struct.unpack_from('<II', cib, 32) == (i, count))
+        for j in range(count):
+            start, n, available, bitmap = struct.unpack_from('<QIIQ', cib, 48 + 32 * j)
+            require(start == (i * per_cib + j) * width and n == min(width, blocks - start))
+            stop = start + n
+            expected = 0
+            while index < len(extents):
+                at, length = extents[index]
+                lo, hi = at // BS, (at + length) // BS
+                if lo >= stop:
+                    break
+                left = max(lo, start)
+                expected |= ((1 << (min(hi, stop) - left)) - 1) << (left - start)
+                if hi > stop:
+                    break
+                index += 1
+            require(available == n - expected.bit_count() and bitmap < blocks)
+            raw = image.block(bitmap) if bitmap else bytes(BS)
+            require(raw == expected.to_bytes(BS, 'little'))
+            free -= available
+    require(free == 0 and index == len(extents))
+
+
 def data_image(path, record, profile):
     """Check a make_data_apfs.py image against the storage profile; return its first page and extents."""
     from data_template import Volume, apfs
@@ -105,14 +169,10 @@ def data_image(path, record, profile):
                 or struct.unpack_from('<IQ', page, 36) != (4096, size//4096)
                 or str(uuid.UUID(bytes=Volume(image).uuid)).upper() != profile['data_volume_uuid']):
             raise ValueError('New Data image differs from the storage profile')
+        check_data_extents(image, page, size, record.get('extents'))
     finally:
         image.close()
-    end = 0
-    for at, length in record['extents']:
-        if at < end or at % 4096 or length <= 0 or length % 4096 or at + length > size:
-            raise ValueError('Invalid new Data extents')
-        end = at + length
-    if record['logical_bytes'] != size or record['volume_uuid'] != profile['data_volume_uuid'] or record['extents'][0][0]:
+    if record['logical_bytes'] != size or record['volume_uuid'] != profile['data_volume_uuid']:
         raise ValueError('New Data record differs from its image')
     return page, record['extents']
 
