@@ -11,11 +11,16 @@ from pathlib import Path
 from unittest.mock import patch
 
 import install_system
-import make_data_apfs
+import make_combined_apfs
 import pack_device
+sys_tests = str(Path(__file__).resolve().parent / 'tests')
+import sys
+if sys_tests not in sys.path:
+    sys.path.insert(0, sys_tests)
+import test_combined_apfs
 
 MIB = 1 << 20
-SIZE = 3 << 30
+SIZE = 64 << 20
 UUID = '01234567-89AB-CDEF-0123-456789ABCDEF'
 
 
@@ -52,12 +57,17 @@ class InstallTests(unittest.TestCase):
         self.dir = Path(work.name)
         self.package = self.dir / 'package'
         self.package.mkdir()
-        self.profile = {'data_logical_bytes': SIZE, 'data_volume_uuid': UUID, 'userdata_tail_reserve_bytes': MIB}
+        self.profile = {
+            'combined_logical_bytes': SIZE,
+            'data_logical_bytes': SIZE,
+            'data_volume_uuid': UUID,
+            'userdata_tail_reserve_bytes': MIB,
+        }
         mail = bytearray(MIB)
         struct.pack_into('<8sII', mail, 0, b'ROOTLOG1', 1, 0)
         struct.pack_into('<Q', mail, 56, SIZE)
         mail[64:100] = UUID.encode()
-        contents = {'OS': b'O' * MIB, 'SystemOS': b'S' * MIB, 'KernelSeed': b'K' * MIB + mail}
+        contents = {'SystemOS': b'S' * MIB, 'KernelSeed': b'K' * MIB + mail}
         images = []
         for name, raw in contents.items():
             source = self.dir / name
@@ -65,19 +75,25 @@ class InstallTests(unittest.TestCase):
             images.append({'name': name, 'source': str(source), 'raw_bytes': len(raw),
                            'sha256': hashlib.sha256(raw).hexdigest()})
         pack_device.storage_manifest(images, self.package)
+        os_fixture_dir = self.dir / 'os-fixture'
+        os_fixture_dir.mkdir()
+        self.sealed_os, _, self.os_meta = test_combined_apfs.make_sealed_os_fixture(os_fixture_dir)
+        self.data_src = self.dir / 'data-src'
+        test_combined_apfs.populate_data_dir(self.data_src)
         system = {'build': '24C101', 'images': {
-            'OS': {'sha256': images[0]['sha256']}, 'Cryptex1,SystemOS': {'sha256': images[1]['sha256']}}}
+            'OS': {'sealed': {'root_hash': self.os_meta['root_hash']}, 'sha256': images[0]['sha256']},
+            'Cryptex1,SystemOS': {'sha256': images[0]['sha256']}}}
         boot = self.dir / 'boot.img'
         boot.write_bytes(b'boot')
         (self.dir / 'image.json').write_text(json.dumps({
             'system_build': '24C101', 'data_logical_bytes': SIZE, 'data_uuid': UUID, 'image': str(boot),
-            'image_sha256': hashlib.sha256(b'boot').hexdigest(), 'ram_seed_sha256': images[2]['sha256']}))
+            'image_sha256': hashlib.sha256(b'boot').hexdigest(), 'ram_seed_sha256': images[1]['sha256']}))
         for name, value in (('OUTPUT', self.dir), ('BUILD', self.dir), ('SYSTEM', system),
                             ('storage', lambda: self.profile)):
             patcher = patch.object(install_system, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.new_data = self.data('data', UUID)
+        self.new_data = self.data('combined', UUID)
         self.boundary = 64 * MIB
         self.device = Device(self.dir / 'partition', self.boundary + SIZE + MIB)
         self.addCleanup(self.device.file.close)
@@ -87,7 +103,15 @@ class InstallTests(unittest.TestCase):
 
     def data(self, name, identity):
         image, record = self.dir / f'{name}.img', self.dir / f'{name}.json'
-        record.write_text(json.dumps(make_data_apfs.make(image, 3, uuid.UUID(identity), None, 1700000000)))
+        res = make_combined_apfs.build_combined(
+            str(self.sealed_os),
+            target_blocks=SIZE // 4096,
+            data_uuid=identity,
+            out_path=str(image),
+            data_dir=str(self.data_src),
+            when=1700000000,
+        )
+        record.write_text(json.dumps(res))
         return image, record
 
     def install(self, write=True, new_data=None):
@@ -99,7 +123,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.device.writes[0], self.boundary)
         self.assertEqual(self.device.writes[-1], 0)
         self.assertEqual(self.device.page(0), (self.package / 'root_manifest.bin').read_bytes())
-        for offset, length in json.loads(self.new_data[1].read_text())['extents']:
+        for offset, length in json.loads(self.new_data[1].read_text())['flash_extents']:
             with self.new_data[0].open('rb') as stream:
                 stream.seek(offset)
                 self.assertEqual(self.device.checksum(self.boundary + offset, length),
@@ -121,7 +145,9 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.device.writes, [])
 
     def test_an_interrupted_first_install_is_not_bootable_and_can_be_repeated(self):
-        for step in range(5):
+        extents = json.loads(self.new_data[1].read_text())['flash_extents']
+        total_steps = len(extents) + 3  # extents + SystemOS + KernelSeed + manifest
+        for step in range(total_steps):
             with self.subTest(step=step):
                 (self.package / 'install-progress.json').unlink(missing_ok=True)
                 self.device.writes.clear()
@@ -133,7 +159,7 @@ class InstallTests(unittest.TestCase):
         self.device.writes.clear()
         self.device.fail_at = -1
         self.install(new_data=self.new_data)
-        self.assertEqual(self.device.writes, [self.boundary, 0])
+        self.assertEqual(self.device.writes, [self.boundary + off for off, _ in extents] + [0])
         self.assertEqual(self.device.page(0)[:8], b'SHNGROOT')
 
     def test_first_install_refuses_an_existing_installation(self):
@@ -150,13 +176,17 @@ class InstallTests(unittest.TestCase):
 
     def test_first_install_refuses_another_volume_or_bad_extents(self):
         other = self.data('other', 'FFFFFFFF-89AB-CDEF-0123-456789ABCDEF')
-        with self.assertRaisesRegex(ValueError, 'storage profile'):
+        with self.assertRaisesRegex(ValueError, 'storage/system profile'):
             self.install(new_data=other)
         record = json.loads(self.new_data[1].read_text())
-        for extents in ([[0, SIZE + 4096]], [[4096, 4096]], [[0, 4096], [0, 4096]], [[0, 100]]):
+        for bad_record in (
+            {**record, 'logical_bytes': SIZE + 4096},
+            {**record, 'volume0': {**record['volume0'], 'root_hash': '00' * 32}},
+            {**record, 'volume1': {**record['volume1'], 'role': 0x1}},
+        ):
             bad = self.dir / 'bad.json'
-            bad.write_text(json.dumps({**record, 'extents': extents}))
-            with self.subTest(extents=extents), self.assertRaises(ValueError):
+            bad.write_text(json.dumps(bad_record))
+            with self.subTest(bad_record=bad_record['logical_bytes']), self.assertRaises(ValueError):
                 self.install(new_data=(self.new_data[0], bad))
         self.assertEqual(self.device.writes, [])
 

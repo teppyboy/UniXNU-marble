@@ -214,9 +214,9 @@ def install(dev, folder, write, new_data=None, replace_layout=False):
     header = bytearray(manifest((folder/'root_manifest.bin').read_bytes()))
     pos = length = 0
     if not new_data:
-        if old[280:291] != b'KernelSeed\0':
+        if old[152:163] != b'KernelSeed\0':
             raise ValueError('Missing installed kernel window')
-        pos, length = struct.unpack_from('<QQ', old, 312)
+        pos, length = struct.unpack_from('<QQ', old, 184)
         if pos < MIB or length < MIB or pos + length > boundary:
             raise ValueError('Invalid installed kernel range')
     # The on-disk seed predates the expansion. Live geometry is in NXSB.
