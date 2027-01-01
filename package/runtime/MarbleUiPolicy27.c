@@ -26,13 +26,9 @@ const char *native_marble_cellular_text_fixup(unsigned index)
          * (+32) and its model (+24). On nil, evaluate the built-in heuristic
          * (d2d38) and refresh the cached list from it (d2e7c). The latter
          * uses the original retain/store/release sequence. With a model,
-         * continue at d2d14 / d2ef4. Keep Trial and feature gates intact.
-         * In -[_APRSMLFreezerRecommendation loadModel] (bcc40), when Trial
-         * returns nil, return at bce3c instead of calling +[NSURL
-         * fileURLWithPath:] with a nil bundle path at bcd10. */
+         * continue at d2d14 / d2ef4. Keep Trial and feature gates intact. */
         "dasd,d2cd8,953640f9e00315aa01008052c7e7029460010034,881240f9e80200b4080d40f9a80200b40b000014",
         "dasd,d2e30,743640f9e00314aa0100805271e70294a0050034,681240f9480200b4080d40f9080200b42d000014",
-        "dasd,bcc68,c00200b4,a00e00b4",
 #ifdef MARBLE_CACHE_24C101
         /* 24C101 EmailDaemon, -[EDUbiquitousConversationManager performInitialSync].
          * Load EDConversationRemoteKVSStorage (classref +0xa48) instead of
