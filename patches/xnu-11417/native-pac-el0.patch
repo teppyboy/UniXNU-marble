@@ -10,8 +10,8 @@ index 51ab98c..c35a0ae 100644
 +#if HAS_NATIVE_PAC
 +	stp		x0, x1, [sp, #-16]!
 +	mrs		x0, SCTLR_EL1
-+	orr		x1, x0, #SCTLR_PACIA_ENABLED
-+	orr		x1, x1, #SCTLR_PACDA_ENABLED
++	MOV64	x1, SCTLR_PAC_KEYS_ENABLED
++	orr		x1, x0, x1
 +	cmp		x0, x1
 +	b.eq	Lnative_pac_entry_done_\@
 +	msr		SCTLR_EL1, x1
@@ -53,7 +53,7 @@ index 51ab98c..c35a0ae 100644
  	BRANCH_TO_KVA_VECTOR el0_serror_vector_64_long, 11
  
  	/* Fill out the rest of the page */
-@@ -2099,6 +2118,26 @@ Lskip_user_jop_keys_off:
+@@ -2099,6 +2118,27 @@ Lskip_user_jop_keys_off:
  Lskip_eret_isb:
  #endif /* ERET_NEEDS_ISB */
  
@@ -64,12 +64,13 @@ index 51ab98c..c35a0ae 100644
 +	mrs		x1, TPIDR_EL1
 +	ldr		w2, [x1, TH_ARM_MACHINE_FLAGS]
 +	mrs		x3, SCTLR_EL1
-+	orr		x4, x3, #SCTLR_PACIA_ENABLED
-+	orr		x4, x4, #SCTLR_PACDA_ENABLED
++	MOV64	x4, SCTLR_PAC_KEYS_ENABLED
 +	tbz		w2, ARM_MACHINE_THREAD_DISABLE_USER_JOP_SHIFT, Lnative_pac_user_apply
-+	bic		x4, x4, #SCTLR_PACIA_ENABLED
-+	bic		x4, x4, #SCTLR_PACDA_ENABLED
++	bic		x4, x3, x4
++	b		Lnative_pac_user_compare
 +Lnative_pac_user_apply:
++	orr		x4, x3, x4
++Lnative_pac_user_compare:
 +	cmp		x3, x4
 +	b.eq	Lnative_pac_user_done
 +	msr		SCTLR_EL1, x4
