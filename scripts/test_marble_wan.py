@@ -1,8 +1,19 @@
 """Check the IPA 5.1 admission gate shared by WDS and the modem worker."""
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+
+def require_qcom(test):
+    from marble_xigua import qcom_source
+    try:
+        return qcom_source()
+    except ValueError as error:
+        if 'MARBLE_QCOM_BASEBAND' in os.environ:
+            raise
+        test.skipTest(str(error))
 
 
 class MarbleWan(unittest.TestCase):
@@ -226,9 +237,10 @@ int main() {
             subprocess.run([exe], check=True)
 
     def test_qmap_receive_formats(self):
-        from marble_xigua import prepare_bridge, qcom_source
+        from marble_xigua import prepare_bridge
+        qcom = require_qcom(self)
         with tempfile.TemporaryDirectory() as tmp:
-            root = prepare_bridge(qcom_source(), Path(tmp)).parent.parent
+            root = prepare_bridge(qcom, Path(tmp)).parent.parent
             (root/"xigua").symlink_to(root/"commcenter")
             package = Path(__file__).resolve().parents[1] / 'package'
             exe = Path(tmp) / 'qmap-rx'
@@ -264,14 +276,14 @@ int main() {
 }
 '''
             subprocess.run(['clang++', '-std=c++17', '-Wall', '-Werror', '-I', package,
-                            '-I', root, '-I', qcom_source()/'ipa', '-I', qcom_source()/'include',
+                            '-I', root, '-I', qcom/'ipa', '-I', qcom/'include',
                             '-x', 'c++', '-', '-o', exe], input=code, text=True, check=True)
             subprocess.run([exe], check=True)
 
     def test_staged_wda_profiles(self):
-        from marble_xigua import prepare_bridge, qcom_source
+        from marble_xigua import prepare_bridge
         with tempfile.TemporaryDirectory() as tmp:
-            src = prepare_bridge(qcom_source(), Path(tmp)).parent
+            src = prepare_bridge(require_qcom(self), Path(tmp)).parent
             exe = Path(tmp) / 'wda'
             code = r'''
 #include <cassert>
@@ -312,10 +324,10 @@ int main() {
             subprocess.run([exe], check=True)
 
     def test_burst_budget_and_continuation(self):
-        from marble_xigua import prepare_bridge, qcom_source
+        from marble_xigua import prepare_bridge
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             source = (src / 'MarblePdp.cpp').read_text()
             local_header = Path(__file__).resolve().parents[1]/'package/XiguaBasebandTx.h'
             self.assertIn('XiguaBasebandTxBatch=32', local_header.read_text())
@@ -361,10 +373,10 @@ int main() {
             subprocess.run([exe], check=True)
 
     def test_receive_list_ownership(self):
-        from marble_xigua import prepare_bridge, qcom_source
+        from marble_xigua import prepare_bridge
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             source = (src / 'MarblePdp.cpp').read_text()
             code = r'''
 #include <cassert>
@@ -435,10 +447,10 @@ int main() {
             subprocess.run([exe], check=True)
 
     def test_activation_rejection_requires_disconnected_status(self):
-        from marble_xigua import prepare_bridge, qcom_source
+        from marble_xigua import prepare_bridge
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             text = (src/'MarbleEmbedded.inc').read_text()
             code = r'''
 #include <cassert>
@@ -482,10 +494,10 @@ int main() {
             subprocess.run([exe], check=True)
 
     def test_wds_live_monitor(self):
-        from marble_xigua import prepare_bridge, qcom_source
+        from marble_xigua import prepare_bridge
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             text = (src/'MarbleWdsOwner.inc').read_text()
             code = r'''
 #include <cassert>
@@ -534,10 +546,10 @@ int main() {
             subprocess.run([exe], check=True)
 
     def test_handover_keeps_verified_bearer(self):
-        from marble_xigua import prepare_bridge, qcom_source
+        from marble_xigua import prepare_bridge
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             text = (src/'MarbleWdsOwner.inc').read_text()
             code = r'''
 #include <cassert>

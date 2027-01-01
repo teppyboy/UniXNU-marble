@@ -1,10 +1,20 @@
 """Exercise the compiled NAS completion paths on rebinding and port reuse."""
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from marble_xigua import prepare_bridge, qcom_source
+
+
+def require_qcom(test):
+    try:
+        return qcom_source()
+    except ValueError as error:
+        if 'MARBLE_QCOM_BASEBAND' in os.environ:
+            raise
+        test.skipTest(str(error))
 
 
 def section(file, start, end):
@@ -17,11 +27,7 @@ class NasCompletion(unittest.TestCase):
     def test_rebind_and_expiry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            try:
-                qcom = qcom_source()
-            except ValueError as error:
-                self.skipTest(str(error))
-            src = prepare_bridge(qcom, root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             state = src / 'MarbleNasState.inc'
             owner = src / 'MarbleNasOwner.inc'
             bridge = src / 'MarbleNasBridge.inc'
@@ -86,7 +92,7 @@ int main() {
     def test_voice_domain_handover(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             program = r'''
 #include <cassert>
 #include "XiguaNasImsPref.h"
@@ -138,7 +144,7 @@ int main() {
     def test_operator_refresh_on_same_plmn(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             owner = src / 'MarbleNasOwner.inc'
             program = r'''
 #include <cassert>
@@ -188,7 +194,7 @@ int main() {
     def test_subscription_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            src = prepare_bridge(require_qcom(self), root).parent
             state = src / 'MarbleNasState.inc'
             program = r'''
 #include <cassert>
