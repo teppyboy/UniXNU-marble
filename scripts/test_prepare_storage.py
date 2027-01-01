@@ -34,10 +34,11 @@ class StoragePreflightTests(unittest.TestCase):
             prepare_storage.parse_args(['--serial', 'dummy', '--cache', 'synthetic', '--size-gib', '1'])
 
     def test_each_packed_window_rounds_up_independently(self):
-        # Header, two 2 MiB windows, rounded KernelSeed, clearance and tail total 12 MiB.
-        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB)
-        self.system['images']['OS']['bytes'] -= 4096
-        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB - MIB)
+        # Combined container places OS inside Data; SHNGROOT holds SystemOS + KernelSeed only.
+        # Header (1 MiB), SystemOS (2 MiB rounded), KernelSeed (2 MiB), clearance (4 MiB), tail (1 MiB) = 10 MiB.
+        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB - 2*MIB)
+        self.system['images']['Cryptex1,SystemOS']['bytes'] -= 4096
+        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB - 3*MIB)
 
     def test_sealed_os_record_sets_the_packed_size(self):
         self.system['images']['OS'] = {
@@ -46,19 +47,21 @@ class StoragePreflightTests(unittest.TestCase):
             'sealed': {'bytes': 4*MIB, 'sha256': 'sealed',
                        'zero_extent': {'offset': 2*MIB, 'length': 2*MIB}},
         }
-        # OS 2 MiB packed + SystemOS 1 MiB + 6 MiB header/clearance/tail + Data (GIB - 12 MiB) = GIB.
+        # Combined container uses combined_logical_bytes when present; OS size does not add a SHNGROOT window.
+        self.storage['combined_logical_bytes'] = GIB - 10*MIB
         self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB)
 
     def test_sealed_record_without_zero_extent(self):
-        self.system['images']['OS'].update(
-            bytes=4*MIB, sealed={'bytes': 4*MIB, 'sha256': 'sealed', 'zero_extent': None})
-        # OS full 4 MiB + SystemOS 1 MiB + 6 MiB + Data = GIB + 2 MiB.
-        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB + 2*MIB)
+        self.system['images']['Cryptex1,SystemOS'] = {
+            'bytes': 4*MIB, 'sha256': 'sysos', 'zero_extent': None}
+        # SystemOS full 4 MiB + 8 MiB header/KernelSeed/clearance/tail + Data (GIB - 12 MiB) = GIB.
+        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB)
 
     def test_exact_fit_and_one_block_short(self):
         argv = ['--serial', 'dummy', '--cache', 'synthetic', '--size-gib', '1']
+        self.storage['combined_logical_bytes'] = GIB - 10*MIB
         self.assertEqual(prepare_storage.parse_args(argv).size_gib, 1)
-        self.storage['data_logical_bytes'] += 4096
+        self.storage['combined_logical_bytes'] += 4096
         with self.assertRaises(SystemExit) as error:
             prepare_storage.parse_args(argv)
         self.assertEqual(error.exception.code, 2)
@@ -77,7 +80,7 @@ class StoragePreflightTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
 
     def test_main_stops_at_preflight(self):
-        self.storage['data_logical_bytes'] += 4096
+        self.storage['combined_logical_bytes'] = GIB - 10*MIB + 4096
         argv = ['prepare_storage.py', '--serial', 'dummy', '--cache', 'synthetic', '--size-gib', '1']
         with patch('sys.argv', argv), self.assertRaises(SystemExit) as error:
             prepare_storage.main()

@@ -396,15 +396,15 @@ def allow_unencrypted_data(tree):
 
     Also advertise /filesystems/e-apfs = 1 matching the reference D83AP ADT so keybagd's
     MKBDeviceSupportsEnhancedAPFS() matches the target APFS container role model, and populate
-    /filesystems/fstab with the boot-container APFS volume role present on marble (System, 0x1).
-    Data (0x40) and SystemCryptex (0x0) live in separate containers on marble; apfs.kext's
-    DT_get_fstab_entries only searches the boot container for matching RoleValue entries.
+    /filesystems/fstab with both boot-container APFS volume roles present on marble:
+    System (0x1, sealed, ro) and Data (0x40, unencrypted, rw), matching D83AP.
     """
     _, nodes = tree
     if any(props['name'] == b'filesystems\0' for props, _ in nodes):
         raise ValueError('ADT already has a filesystems node')
     entries = [
         _fstab_entry('system-vol', 'System', '/', 'ro', '', 0x1, 1, 0),
+        _fstab_entry('data-vol', 'Data', '/private/var', 'rw', 'nosuid,nodev', 0x40, 2, 3),
     ]
     fstab = ({
         'name': b'fstab\0',
@@ -476,7 +476,7 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     if not 24 <= addon.stat().st_size <= 128 << 20:
         raise ValueError('Runtime addon exceeds the selected loader capacity')
     data_profile = storage()
-    metadata = {'logical_bytes': data_profile['data_logical_bytes'], 'volume_uuid': data_profile['data_volume_uuid']}
+    metadata = {'logical_bytes': data_profile.get('combined_logical_bytes', data_profile['data_logical_bytes']), 'volume_uuid': data_profile['data_volume_uuid']}
     sys.path.insert(0, str(DEVICE / 'shared/sources/XnuPrelink'))
     from kc_image import Image
     collection = Image(kernel.read_bytes())
@@ -506,8 +506,8 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     for name, component in [('OS', 'OS'), ('SystemOS', 'Cryptex1,SystemOS')]:
         item = SYSTEM['images'][component]
         if name == 'OS' and (record := sealed_system_image(root, name, item)):
+            # Combined container stores OS inside the writable container tail, not a separate SHNGROOT window.
             sealed = record
-            images.append(record)
             continue
         path = root / item['path']
         if digest(path) != item['sha256']:

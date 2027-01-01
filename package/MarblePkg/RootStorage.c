@@ -57,7 +57,7 @@ EFI_STATUS MarbleRootStorage(VOID *TemporaryKernel, UINTN TemporaryKernelBytes) 
   Status=Block->ReadBlocks(Block,Block->Media->MediaId,First,4096,Header);
   if (EFI_ERROR(Status)) { FreePages(Header,1); return Status; }
   if (CompareMem(Header,"SHNGROOT",8) || ReadUnaligned32((UINT32 *)(Header+8))!=1 ||
-      ReadUnaligned32((UINT32 *)(Header+12))!=3) { FreePages(Header,1); return EFI_COMPROMISED_DATA; }
+      ReadUnaligned32((UINT32 *)(Header+12))!=2) { FreePages(Header,1); return EFI_COMPROMISED_DATA; }
   UINT64 ImageBytes=ReadUnaligned64((UINT64 *)(Header+16));
   if (ImageBytes/Sector>Last-First+1 || ImageBytes%4096) { FreePages(Header,1); return EFI_BAD_BUFFER_SIZE; }
   EFI_GUID StageGuid=ROOT_STAGE_GUID;
@@ -76,21 +76,22 @@ EFI_STATUS MarbleRootStorage(VOID *TemporaryKernel, UINTN TemporaryKernelBytes) 
     mStorage->KernelBase=(UINTN)Base;
     mStorage->KernelBytes=Bytes;
   }
-  mStorage->DiskCount=2;
+  mStorage->DiskCount=1;
   mStorage->WaitForHost=(UINTN)&StorageReturn;
-  CONST CHAR8 *Names[]={"OS","SystemOS","KernelSeed"};
-  for (UINTN I=0;I<3;I++) {
+  CONST CHAR8 *Names[]={"SystemOS","KernelSeed"};
+  CONST UINTN Slots[]={0,2};
+  for (UINTN I=0;I<2;I++) {
     UINT8 *Entry=Header+24+I*128;
     UINT64 Offset=ReadUnaligned64((UINT64 *)(Entry+32)), Bytes=ReadUnaligned64((UINT64 *)(Entry+40));
     if (CompareMem(Entry,Names[I],AsciiStrLen(Names[I])+1) || !Bytes || Bytes%512 || Offset%4096 ||
         Offset<4096 || Offset>ImageBytes || Bytes>ImageBytes-Offset) { Status=EFI_COMPROMISED_DATA; goto Done; }
-    if (I==2 && TemporaryKernel) Bytes=TemporaryKernelBytes;
-    ROOT_STAGE_DISK *Disk=&mStorage->Disks[I]; Disk->Bytes=Bytes; Disk->Received=Bytes;
+    if (I==1 && TemporaryKernel) Bytes=TemporaryKernelBytes;
+    ROOT_STAGE_DISK *Disk=&mStorage->Disks[Slots[I]]; Disk->Bytes=Bytes; Disk->Received=Bytes;
     for (UINTN J=0;J<16;J++) {
       Disk->Identity[J*2]="0123456789abcdef"[Entry[56+J]>>4];
       Disk->Identity[J*2+1]="0123456789abcdef"[Entry[56+J]&15];
     }
-    if (I<2) continue;
+    if (I<1) continue;
     if (Bytes%4096) { Status=EFI_BAD_BUFFER_SIZE; goto Done; }
     UINT8 *Data=AllocateAlignedPages(EFI_SIZE_TO_PAGES(Bytes),MAX((UINTN)4096,(UINTN)Block->Media->IoAlign));
     if (!Data) { Status=EFI_OUT_OF_RESOURCES; goto Done; }

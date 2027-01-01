@@ -69,9 +69,9 @@ class Recovery:
 
 
 def manifest(raw):
-    if (len(raw) != 4096 or struct.unpack_from('<8sII', raw) != (b'SHNGROOT', 1, 3)
+    if (len(raw) != 4096 or struct.unpack_from('<8sII', raw) != (b'SHNGROOT', 1, 2)
             or hashlib.sha256(raw[:4064]).digest() != raw[4064:]):
-        raise ValueError('Invalid system manifest')
+        raise ValueError('Invalid system manifest (expected SHNGROOT v1, 2 windows)')
     return raw
 
 
@@ -158,23 +158,26 @@ def check_data_extents(image, page, size, extents):
 
 
 def data_image(path, record, profile):
-    """Check a make_data_apfs.py image against the storage profile; return its first page and extents."""
-    from data_template import Volume, apfs
-    size = profile['data_logical_bytes']
+    """Verify a make_combined_apfs.py image (sealed OS vol0 + Data vol1); return block 0 and flash extents."""
+    import make_combined_apfs
+    size = profile.get('combined_logical_bytes', profile['data_logical_bytes'])
     record = read_json(record)
-    image = apfs.Image(str(path))
-    try:
-        page = image.block(0)
-        if (page is None or image.size != size or page[32:36] != b'NXSB' or not apfs.obj_checksum_ok(page)
-                or struct.unpack_from('<IQ', page, 36) != (4096, size//4096)
-                or str(uuid.UUID(bytes=Volume(image).uuid)).upper() != profile['data_volume_uuid']):
-            raise ValueError('New Data image differs from the storage profile')
-        check_data_extents(image, page, size, record.get('extents'))
-    finally:
-        image.close()
-    if record['logical_bytes'] != size or record['volume_uuid'] != profile['data_volume_uuid']:
-        raise ValueError('New Data record differs from its image')
-    return page, record['extents']
+    os_root_hash = SYSTEM['images']['OS']['sealed']['root_hash']
+    if (record.get('logical_bytes') != size
+            or record.get('volume0', {}).get('root_hash') != os_root_hash
+            or record.get('volume1', {}).get('uuid') != profile['data_volume_uuid']
+            or record.get('volume1', {}).get('role') != 0x40):
+        raise ValueError('Combined OS+Data record differs from storage/system profile')
+    vres = make_combined_apfs.verify_combined_container(
+        str(path),
+        expected_vol0_root_hash=os_root_hash,
+        expected_data_uuid=profile['data_volume_uuid'],
+    )
+    if not vres['ok']:
+        raise ValueError('Combined OS+Data verification failed: ' + '; '.join(vres['errors']))
+    with Path(path).open('rb') as stream:
+        page = stream.read(4096)
+    return page, record['flash_extents']
 
 
 def write_data(dev, path, extents, boundary):
@@ -191,12 +194,12 @@ def write_data(dev, path, extents, boundary):
     print('Verified on device: Data', flush=True)
 
 
-def install(dev, folder, write, new_data=None):
+def install(dev, folder, write, new_data=None, replace_layout=False):
     candidate = read_json(OUTPUT/'image.json')
     images = read_json(folder/'storage_images.json')
     build = candidate['system_build']
     profile = storage()
-    size = profile['data_logical_bytes']
+    size = profile.get('combined_logical_bytes', profile['data_logical_bytes'])
     capacity = int(dev.shell('blockdev --getsize64 ' + BLOCK))
     boundary = capacity - profile['userdata_tail_reserve_bytes'] - size
     data, extents = data_image(new_data[0], new_data[1], profile) if new_data else (dev.page(boundary), None)
@@ -205,8 +208,8 @@ def install(dev, folder, write, new_data=None):
             or build != SYSTEM['build'] or digest(Path(candidate['image'])) != candidate['image_sha256']):
         raise ValueError('Check Data geometry, identity and candidate')
     old = dev.page(0)
-    if new_data and old[:8] == b'SHNGROOT':
-        raise ValueError('iOS is already installed; --new-data would erase its Data')
+    if new_data and old[:8] == b'SHNGROOT' and not replace_layout:
+        raise ValueError('iOS is already installed; --new-data would erase its Data (pass --replace-layout to migrate)')
     if not new_data:
         manifest(old)
     header = bytearray(manifest((folder/'root_manifest.bin').read_bytes()))
@@ -233,13 +236,13 @@ def install(dev, folder, write, new_data=None):
     def packed_hash(image):
         gap = image.get('zero_extent')
         return gap['packed_sha256'] if gap else image['sha256']
-    hashes = [packed_hash(expected[k]) for k in ('OS', 'Cryptex1,SystemOS')] + [candidate['ram_seed_sha256']]
+    hashes = [packed_hash(expected['Cryptex1,SystemOS']), candidate['ram_seed_sha256']]
     end = MIB
-    for i, (image, name, h) in enumerate(zip(images, ['OS','SystemOS','KernelSeed'], hashes, strict=True)):
+    for i, (image, name, h) in enumerate(zip(images, ['SystemOS','KernelSeed'], hashes, strict=True)):
         at = 24 + i*128
         start, length = struct.unpack_from('<QQ', header, at+32)
         src = Path(image['source'])
-        original = expected[('OS', 'Cryptex1,SystemOS')[i]] if i < 2 else None
+        original = expected['Cryptex1,SystemOS'] if i == 0 else None
         gap = original.get('zero_extent') if original else None
         record = struct.pack('<8sQQ', b'MRBLZ001', gap['offset'], gap['length']) if gap else bytes(24)
         if (header[at+88:at+112] != record or image.get('zero_extent') != gap
@@ -310,5 +313,7 @@ if __name__ == '__main__':
     parser.add_argument('--write', action='store_true')
     parser.add_argument('--new-data', type=Path, nargs=2, metavar=('IMAGE', 'RECORD'),
                         help='first installation: write this Data volume to an empty unixnu partition')
+    parser.add_argument('--replace-layout', action='store_true',
+                        help='explicitly allow --new-data to replace an existing SHNGROOT layout')
     args = parser.parse_args()
-    install(Recovery(args.serial), BUILD/'package', args.write, args.new_data)
+    install(Recovery(args.serial), BUILD/'package', args.write, args.new_data, args.replace_layout)

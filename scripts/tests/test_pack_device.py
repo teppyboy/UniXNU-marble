@@ -24,10 +24,10 @@ class UnencryptedDataFlag(unittest.TestCase):
         fstab_props, fstab_entries = fs_children[0]
         self.assertEqual(fstab_props['name'], b'fstab\0')
         self.assertEqual(fstab_props['os_env_type'], (1).to_bytes(4, 'little'))
-        self.assertEqual(fstab_props['max_fs_entries'], (1).to_bytes(4, 'little'))
-        self.assertEqual(len(fstab_entries), 1)
+        self.assertEqual(fstab_props['max_fs_entries'], (2).to_bytes(4, 'little'))
+        self.assertEqual(len(fstab_entries), 2)
 
-        # Decode emitted entry using 24B119 apfs.kext DT_get_fstab_entries struct edt_fstab layout (0xec bytes).
+        # Decode emitted entries using 24B119 apfs.kext DT_get_fstab_entries struct edt_fstab layout (0xec bytes).
         entry_props, entry_children = fstab_entries[0]
         self.assertEqual(entry_children, [])
         self.assertEqual(entry_props['name'], b'system-vol\0')
@@ -38,6 +38,17 @@ class UnencryptedDataFlag(unittest.TestCase):
         self.assertLessEqual(len(entry_props['vol.fs_mntopts']), 0x40)
         self.assertEqual(len(entry_props['vol.fs_passno']), 4)
         self.assertEqual(len(entry_props['vol.fs_role']), 4)
+
+        data_props, data_children = fstab_entries[1]
+        self.assertEqual(data_children, [])
+        self.assertEqual(data_props['name'], b'data-vol\0')
+        self.assertEqual(data_props['vol.fs_name'], b'Data\0')
+        self.assertEqual(data_props['vol.fs_file'], b'/private/var\0')
+        self.assertEqual(data_props['vol.fs_type'], b'rw\0')
+        self.assertEqual(data_props['vol.fs_mntopts'], b'nosuid,nodev\0')
+        self.assertEqual(data_props['vol.fs_role'], (0x40).to_bytes(4, 'little'))
+        self.assertEqual(data_props['vol.fs_passno'], (2).to_bytes(4, 'little'))
+        self.assertEqual(data_props['vol.fs_mntorder'], (3).to_bytes(4, 'little'))
 
         buf = bytearray(0xec)
         spec = b'/dev/disk3s1'

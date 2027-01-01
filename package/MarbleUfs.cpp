@@ -874,19 +874,17 @@ RootLayout layout;
 // SHNGROOT records physical lengths. Each read-only APFS image can omit one
 // verified zero extent. Data and KernelSeed always use physical offsets.
 struct RootZeroExtent { uint64_t offset, length; };
-RootZeroExtent rootZeros[2];
+RootZeroExtent rootZeros[1];
 
 static bool loadRootExtents(const uint8_t *manifest) {
-  for (unsigned i = 0; i < 2; ++i) {
-    const uint8_t *record = manifest + 24 + 128 * i + 88;
-    if (!le64(record)) { rootZeros[i] = {}; continue; }
-    if (memcmp(record, "MRBLZ001", 8)) return false;
-    uint64_t at = le64(record + 8), count = le64(record + 16);
-    uint64_t physical = layout.window[i].size;
-    if (!at || !count || ((at | count) & 4095) || at > physical ||
-        count > physical || physical + count < physical) return false;
-    rootZeros[i] = {at, count};
-  }
+  const uint8_t *record = manifest + 24 + 88;
+  if (!le64(record)) { rootZeros[0] = {}; return true; }
+  if (memcmp(record, "MRBLZ001", 8)) return false;
+  uint64_t at = le64(record + 8), count = le64(record + 16);
+  uint64_t physical = layout.window[0].size;
+  if (!at || !count || ((at | count) & 4095) || at > physical ||
+      count > physical || physical + count < physical) return false;
+  rootZeros[0] = {at, count};
   return true;
 }
 uint64_t storeFirst, storeBlocks;
@@ -940,8 +938,8 @@ extern "C" bool marble_ufs_start(void) {
     rootDiagnosticFailure(why);
     return false;
   }
-  if (layout.windows != 3 || strcmp(layout.window[0].name, "OS") ||
-      strcmp(layout.window[1].name, "SystemOS") || strcmp(layout.window[2].name, "KernelSeed")) {
+  if (layout.windows != 2 || strcmp(layout.window[0].name, "SystemOS") ||
+      strcmp(layout.window[1].name, "KernelSeed")) {
     return false;
   }
   // findRootLayout leaves the SHA-256-verified manifest in gScratch.
@@ -974,16 +972,16 @@ extern "C" bool marble_ufs_start(void) {
 }
 
 extern "C" uint64_t marble_ufs_root_bytes(unsigned index) {
-  return index < 2 ? layout.window[index].size + rootZeros[index].length : 0;
+  return index == 1 ? layout.window[0].size + rootZeros[0].length : 0;
 }
 
 extern "C" uint64_t marble_ufs_root_read(unsigned index, IOMemoryDescriptor *buffer,
                                          uint64_t offset, uint64_t bytes) {
   const uint64_t logical = marble_ufs_root_bytes(index);
-  if (index >= 2 || !buffer || offset > logical || bytes > logical - offset) return 0;
-  const RootZeroExtent gap = rootZeros[index];
+  if (index != 1 || !buffer || offset > logical || bytes > logical - offset) return 0;
+  const RootZeroExtent gap = rootZeros[0];
   const uint64_t t0 = mach_absolute_time();
-  const uint64_t base = layout.userdataFirst * 4096ULL + layout.window[index].offset;
+  const uint64_t base = layout.userdataFirst * 4096ULL + layout.window[0].offset;
   RootPoolOps poolOps = { gRootPoolLock };
   uint8_t *scratch = gRootPool.take(poolOps);
   uint64_t done = 0;
@@ -1078,7 +1076,7 @@ extern "C" bool marble_ufs_rtc_store(int64_t offset) {
   IOLockLock(gRtcLock);
   bool result = false;
   if (hostRead4k(0, layout.userdataFirst, 1, gRtcScratch) == kIOReturnSuccess &&
-      !memcmp(gRtcScratch, "SHNGROOT", 8) && le32(gRtcScratch + 8) == 1 && le32(gRtcScratch + 12) == 3) {
+      !memcmp(gRtcScratch, "SHNGROOT", 8) && le32(gRtcScratch + 8) == 1 && le32(gRtcScratch + 12) == 2) {
     SHA256_CTX context;
     uint8_t digest[32];
     SHA256_Init(&context);

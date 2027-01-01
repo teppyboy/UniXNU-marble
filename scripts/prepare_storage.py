@@ -72,13 +72,15 @@ def patch_gpt_ios_only(primary, backup, sector, entries, userdata_index, unixnu_
 def minimum_bytes(storage, system):
     """Lower bound only: the actual KernelSeed depends on the build."""
     cursor = MIB
-    for name in ('OS', 'Cryptex1,SystemOS'):
-        image = system['images'][name].get('sealed', system['images'][name])
-        gap = image.get('zero_extent')
-        packed = image['bytes'] - (gap['length'] if gap else 0)
-        cursor += packed + (-packed % MIB)
+    # Combined single-container APFS places OS inside the writable container tail;
+    # only SystemOS and KernelSeed remain as read-only SHNGROOT windows.
+    image = system['images']['Cryptex1,SystemOS']
+    gap = image.get('zero_extent')
+    packed = image['bytes'] - (gap['length'] if gap else 0)
+    cursor += packed + (-packed % MIB)
+    container = storage.get('combined_logical_bytes', storage['data_logical_bytes'])
     # Firmware plus the 1 MiB mailbox rounds to at least 2 MiB before UFS clearance.
-    return (cursor + 2*MIB + 4*MIB + storage['data_logical_bytes']
+    return (cursor + 2*MIB + 4*MIB + container
             + storage['userdata_tail_reserve_bytes'])
 
 

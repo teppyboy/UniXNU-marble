@@ -1,6 +1,7 @@
 {
   "build": "24C101",
   "data_logical_bytes": 68719476736,
+  "combined_logical_bytes": 78383153152,
   "data_volume_uuid": "1638291E-1779-42CC-BB9D-6C19D814759A",
   "userdata_tail_reserve_bytes": 1048576
 }

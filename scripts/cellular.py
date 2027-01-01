@@ -76,7 +76,7 @@ def require_cellular(runtime, native):
 
 
 def add_baseband(tree, product, chosen, manifest):
-    if (len(manifest) != 4096 or manifest[:16] != b'SHNGROOT' + struct.pack('<II', 1, 3)
+    if (len(manifest) != 4096 or manifest[:16] != b'SHNGROOT' + struct.pack('<II', 1, 2)
             or hashlib.sha256(manifest[:4064]).digest() != manifest[4064:]):
         raise ValueError('Invalid marble storage manifest')
     if any(node[0]['name'] == b'baseband\0' for node in tree[1]):

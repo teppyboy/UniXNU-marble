@@ -347,7 +347,9 @@ static int rootBlockIndex(dev_t device)
 
 extern "C" int native_root_block_authorized(dev_t device)
 {
-    return rootBlockIndex(device) == 0;
+    /* Combined single-container APFS: OS (0x1, sealed, MNT_RDONLY) and Data (0x40, rw)
+     * share the writable UFS container disk (diskIndex == 2, disk0 -> disk1s1/disk1s2). */
+    return rootBlockIndex(device) == 2;
 }
 
 extern "C" int native_root_block_cache_authorized(dev_t device)
@@ -583,7 +585,7 @@ extern "C" void native_marble_root_start(void)
     OSSafeReleaseNULL(memory);
     if (!mapping) panic("MarbleStorage: RootDisks table mapping failed");
     const ROOT_STAGE_TABLE *table = reinterpret_cast<const ROOT_STAGE_TABLE *>(mapping->getVirtualAddress());
-    if (table->Magic != ROOT_STAGE_MAGIC || table->Version != ROOT_STAGE_VERSION || table->DiskCount > 2)
+    if (table->Magic != ROOT_STAGE_MAGIC || table->Version != ROOT_STAGE_VERSION || table->DiskCount != 1)
         panic("MarbleStorage: RootDisks header invalid");
     uint64_t dataBytes = prepareDataHandoff(table->Disks[2]);
     residentControlMapping=mapping;
@@ -591,16 +593,15 @@ extern "C" void native_marble_root_start(void)
     native_resident_usb_control(table);
     if (!marble_ufs_start()) panic("MarbleStorage: UFS initialization failed");
     IOService *provider = IOService::getPlatform();
-    // Publish Data first so it claims disk0 for MobileGestalt NANDSize queries;
-    // root and SystemOS volumes match strictly by APFS UUID and sourceIndex().
+    // Publish combined OS+Data container first (disk0 -> disk1s1 sealed OS, disk1s2 Data),
+    // then SystemOS (diskIndex 1 -> disk2 -> disk3s1). Both OS and Data share disk1 so
+    // usermanagerd CFStringHasPrefix and apfs.kext DT_get_fstab_entries match natively.
     publishData(dataBytes, provider);
-    for (unsigned i = 0; i < table->DiskCount; ++i) {
-        MarbleRootDisk *disk = new MarbleRootDisk;
-        if (!disk) panic("MarbleStorage: root disk allocation failed");
-        disk->configure(table->Disks[i], i);
-        if (!disk->init(nullptr) || !disk->attach(provider) || !disk->start(provider))
-            panic("MarbleStorage: root disk %u start failed", i);
-        disk->registerService(kIOServiceSynchronous);
-        IOLog("MarbleStorage: root disk %u published, bytes %llu\n", i, table->Disks[i].Bytes);
-    }
+    MarbleRootDisk *cacheDisk = new MarbleRootDisk;
+    if (!cacheDisk) panic("MarbleStorage: SystemOS disk allocation failed");
+    cacheDisk->configure(table->Disks[0], 1);
+    if (!cacheDisk->init(nullptr) || !cacheDisk->attach(provider) || !cacheDisk->start(provider))
+        panic("MarbleStorage: SystemOS disk start failed");
+    cacheDisk->registerService(kIOServiceSynchronous);
+    IOLog("MarbleStorage: SystemOS disk published, bytes %llu\n", table->Disks[0].Bytes);
 }
