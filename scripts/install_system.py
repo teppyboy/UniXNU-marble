@@ -1,11 +1,11 @@
 """Install the three iOS 27 windows from OrangeFox, preserving the existing APFS container."""
 import argparse
 import hashlib
-import json
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
+from marble_workspace import read_json
 from target import BUILD, OUTPUT, SYSTEM, digest, save, storage
 
 BLOCK = '/dev/block/by-name/unixnu'
@@ -81,8 +81,8 @@ def stored_chunks(image, chunk=CHUNK):
 
 
 def install(dev, folder, write):
-    candidate = json.loads((OUTPUT/'image.json').read_text())
-    images = json.loads((folder/'storage_images.json').read_text())
+    candidate = read_json(OUTPUT/'image.json')
+    images = read_json(folder/'storage_images.json')
     build = candidate['system_build']
     profile = storage()
     size = profile['data_logical_bytes']
@@ -105,7 +105,7 @@ def install(dev, folder, write):
     key = dict(device=dev.serial, source=hashlib.sha256(old).hexdigest(),
                target=hashlib.sha256(header).hexdigest(), boundary=boundary,
                container=hashlib.sha256(data).hexdigest())
-    prior = json.loads(progress.read_text()) if progress.exists() else {}
+    prior = read_json(progress) if progress.exists() else {}
     done = prior.get('chunks', {}) if prior.get('key') == key else {}
     if not done:
         mail = dev.page(pos + length - MIB)
