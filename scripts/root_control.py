@@ -331,10 +331,14 @@ def main():
                 parser.error('screen requires --output')
             channel.command('oem select:2')
             data = channel.read_back()
+            offset = LOG_BYTES + 32
+            if len(data) < offset:
+                raise RuntimeError('Incomplete framebuffer snapshot header')
             magic, width, height, stride, size, frames = struct.unpack_from('<8sIIIIQ', data, LOG_BYTES)
-            if magic != b'ROOTRGB1' or size != stride * height:
+            if (magic != b'ROOTRGB1' or not width or not height or stride != width * 3 or
+                    size != stride * height or offset + size > min(len(data), OUTPUT_BYTES)):
                 raise RuntimeError('Framebuffer snapshot has not been captured')
-            pixels = data[LOG_BYTES + 32:LOG_BYTES + 32 + size]
+            pixels = data[offset:offset + size]
             def chunk(kind, payload):
                 return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
             scanlines = b''.join(b'\0' + pixels[y * stride:(y + 1) * stride] for y in range(height))
