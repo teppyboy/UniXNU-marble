@@ -20,6 +20,7 @@
 
 extern "C" {
 int armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *);
+uint64_t armcpu_spi_count(uint32_t) __attribute__((weak_import));
 extern uint8_t *native_ufs_extra_va;
 extern volatile uint32_t native_ufs_extra_bytes,native_ufs_extra_iova,native_ufs_extra_stream,native_ufs_extra_uncached;
 extern volatile uint32_t native_ufs_extra_atos[8];
@@ -93,6 +94,13 @@ void logLine(int level,const char *line) {
     unsigned at=__atomic_fetch_add(&native_marble_wifi_text_count,1u,__ATOMIC_RELAXED)%128;
     snprintf(native_marble_wifi_text[at],160,"%llu %d %.130s",nowMs(),level,line);
     if (level<=4) IOLog("MarbleWifi %s\n",line);
+    if (gDbi && strnstr(line,"wmi-diag: eid=",strlen(line))) {
+        uint64_t spi=armcpu_spi_count?armcpu_spi_count(MarbleWifiMsiInterrupt):0;
+        IOLog("MarbleWifi wmi-diag: msi en=%08x mask=%08x sts=%08x cnt=%u seen=%08x pend=%08x spi=%llu\n",
+              gDbi[0x828/4],gDbi[0x82c/4],gDbi[0x830/4],
+              native_marble_wifi_runtime_stats[2],native_marble_wifi_runtime_stats[3],
+              __atomic_load_n(&gPending,__ATOMIC_ACQUIRE),static_cast<unsigned long long>(spi));
+    }
 }
 void *heapAlloc(size_t n) {auto *p=static_cast<size_t *>(IOMallocData(n+16)); if (!p) return nullptr; *p=n+16; return reinterpret_cast<uint8_t *>(p)+16;}
 void heapFree(void *p) {if (p) {auto *base=static_cast<uint8_t *>(p)-16; IOFreeData(base,*reinterpret_cast<size_t *>(base));}}
@@ -154,18 +162,25 @@ int configWrite(int offset,int size,uint32_t value) {
     return 0;
 }
 int msiTarget(uint32_t *lo,uint32_t *hi,uint32_t *data) {*lo=gArena.iova; *hi=0; *data=0; return 0;}
-void msiInterrupt(void *) {
+uint32_t drainMsiStatus(bool fromIrq) {
+    if (!gDbi) return 0;
     uint32_t bits=gDbi[0x830/4];
-    __atomic_fetch_add(&native_marble_wifi_power_stats[5],1ULL,__ATOMIC_RELAXED);
-    if (!bits) { __atomic_fetch_add(&native_marble_wifi_power_stats[6],1ULL,__ATOMIC_RELAXED); return; }
+    if (fromIrq) __atomic_fetch_add(&native_marble_wifi_power_stats[5],1ULL,__ATOMIC_RELAXED);
+    if (!bits) {
+        if (fromIrq) __atomic_fetch_add(&native_marble_wifi_power_stats[6],1ULL,__ATOMIC_RELAXED);
+        return 0;
+    }
     gDbi[0x830/4]=bits;
     __asm__ volatile("dsb sy" ::: "memory");
-    native_marble_wifi_runtime_stats[2]++;
-    native_marble_wifi_runtime_stats[3]|=bits;
+    __atomic_fetch_add(&native_marble_wifi_runtime_stats[2],1u,__ATOMIC_RELAXED);
+    __atomic_fetch_or(&native_marble_wifi_runtime_stats[3],bits,__ATOMIC_RELAXED);
     __atomic_fetch_or(&gPending,bits,__ATOMIC_RELEASE);
-    wakeWorker(false);
+    return bits;
 }
-void poll() {nw_wifi_irq_mode(1);nw_wifi_irq_pending(__atomic_exchange_n(&gPending,0,__ATOMIC_ACQ_REL));nw_wifi_poll();}
+void msiInterrupt(void *) {
+    if (drainMsiStatus(true)) wakeWorker(false);
+}
+void poll() {nw_wifi_irq_mode(1);drainMsiStatus(false);nw_wifi_irq_pending(__atomic_exchange_n(&gPending,0,__ATOMIC_ACQ_REL));nw_wifi_poll();}
 void wait(unsigned ms) {
     if (__atomic_exchange_n(&gWake,0,__ATOMIC_ACQ_REL)) return;
     assert_wait_timeout(event_t(&gWake),THREAD_UNINT,ms,NSEC_PER_MSEC);
