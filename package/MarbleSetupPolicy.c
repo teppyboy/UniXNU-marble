@@ -87,6 +87,7 @@ static int refreshDisplayCache(proc_t process, user_addr_t scratch, int force)
     PE_parse_boot_argn("marble-ui-identity", &identity, sizeof(identity));
     static const char *paths[] = {
         "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        "/private/var/mobile/Library/Caches/com.apple.MobileGestalt.plist",
         "/private/var/mobile/Library/Preferences/com.apple.MobileGestalt.plist",
         "/private/var/mobile/Library/Preferences/com.apple.mobilegestalt.plist"
     };
