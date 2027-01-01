@@ -60,6 +60,8 @@ git fetch --no-tags upstream
 | `firmware/` | `adsp2.mbn` 和 `slpi2.mbn` |
 | `board.json`、`identity.adt` | 安装数据与本机身份 |
 
+系统清单的 `OS.sealed` 记录本机封存的 OS 卷、元数据、根哈希、快照名与测量出的零区段；打包器先校验未封存的 Apple 输入，再按哈希绑定封存镜像与元数据、检查根哈希，并把根哈希与快照名写入设备树的 `/chosen` 属性。
+
 蜂窝组件使用 `work/upstream/QcomBaseband-marble` 与 `work/upstream/unixnu-xigua`，可用 `MARBLE_QCOM_BASEBAND` 与 `MARBLE_XIGUA` 指向其他路径。语音校准来自 `cache/marble-voice-local/packs`（可用 `MARBLE_VOICE_DIR` 指定，同级 `vendor_acdb/` 存放 `Forte_acdb_cal.acdb`），界面设备树来自 `cache/device-identity/d37`。设备专属输入、签名材料与调试日志存放在本机。
 
 ## 启动与刷写
