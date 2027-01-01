@@ -1,6 +1,8 @@
 import io
 import json
+import struct
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -114,6 +116,47 @@ class StoragePlanTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'must shrink'):
             prepare_storage.plan_allocation(self.FIRST, self.LAST, self.LAST, 1,
                                             1024, 2048, MIB)
+
+
+class GptPatchTests(unittest.TestCase):
+    SECTOR = 4096
+    COUNT = 64
+
+    def build(self):
+        blocks = prepare_storage.gpt_blocks(self.SECTOR, self.COUNT * 128)
+        primary = bytearray((2 + blocks) * self.SECTOR)
+        backup = bytearray((1 + blocks) * self.SECTOR)
+        for data, at in ((primary, self.SECTOR), (backup, blocks * self.SECTOR)):
+            struct.pack_into('<8sIIIIQQQQ16sQIII', data, at, b'EFI PART', 0x10000, 92, 0, 0,
+                             1, 0, 6, 100, bytes(16), 2, self.COUNT, 128, 0)
+        entries = bytearray(self.COUNT * 128)
+        entries[:16] = b'\x01' * 16
+        entries[16:32] = b'\x02' * 16
+        struct.pack_into('<QQ', entries, 32, 3107328, 30640122)
+        return blocks, bytes(primary), bytes(backup), entries
+
+    def test_gpt_region_size_follows_the_sector_size(self):
+        self.assertEqual(prepare_storage.gpt_blocks(4096, 64 * 128), 4)
+        self.assertEqual(prepare_storage.gpt_blocks(512, 64 * 128), 32)
+
+    def test_patch_places_both_copies_and_recomputes_the_crcs(self):
+        blocks, primary, backup, entries = self.build()
+        new_primary, new_backup = prepare_storage.patch_gpt(
+            primary, backup, self.SECTOR, entries, 0, 1, 999, 1000, 2000, True)
+        table = bytes(entries)
+        self.assertEqual(len(new_primary), (2 + blocks) * self.SECTOR)
+        self.assertEqual(len(new_backup), (1 + blocks) * self.SECTOR)
+        self.assertEqual(new_primary[2 * self.SECTOR:2 * self.SECTOR + len(table)], table)
+        self.assertEqual(new_backup[:len(table)], table)
+        self.assertEqual(new_primary[:self.SECTOR], primary[:self.SECTOR])
+        for region, at in ((new_primary, self.SECTOR), (new_backup, blocks * self.SECTOR)):
+            self.assertEqual(struct.unpack_from('<I', region, at + 88)[0], zlib.crc32(table))
+            check = bytearray(region[at:at + 92])
+            struct.pack_into('<I', check, 16, 0)
+            self.assertEqual(struct.unpack_from('<I', region, at + 16)[0], zlib.crc32(check))
+        self.assertEqual(struct.unpack_from('<Q', table, 40)[0], 999)
+        self.assertEqual(struct.unpack_from('<QQ', table, 128 + 32), (1000, 2000))
+        self.assertEqual(table[128 + 56:128 + 68], 'unixnu'.encode('utf-16le'))
 
 
 if __name__ == '__main__':

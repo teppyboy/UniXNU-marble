@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Save Android boot/GPT backups and calculate the marble UFS allocation."""
 import argparse
+import hashlib
 import json
 import shlex
 import struct
@@ -12,6 +13,42 @@ from pathlib import Path
 from marble_workspace import read_json
 
 MIB = 1 << 20
+LINUX_DATA = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le
+
+
+def device_identity(disk_guid, total_bytes, sector, userdata_first, userdata_guid):
+    """Stable hash of the disk's own GPT identity; never printed in the clear."""
+    text = (f'{uuid.UUID(bytes_le=disk_guid)} {total_bytes} {sector} '
+            f'{userdata_first} {uuid.UUID(bytes_le=userdata_guid)}')
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def gpt_blocks(sector, entries_bytes):
+    """GPT keeps a 16 KiB entry area, so the region size depends on the sector size."""
+    return (max(16384, entries_bytes) + sector - 1) // sector
+
+
+def patch_gpt(primary, backup, sector, entries, userdata_index, free_index,
+              new_last, new_first, last, fresh):
+    """Shorten userdata and add unixnu in both GPT copies, with fresh CRCs."""
+    blocks = gpt_blocks(sector, len(entries))
+    primary, backup = bytearray(primary), bytearray(backup)
+    struct.pack_into('<Q', entries, userdata_index * 128 + 40, new_last)
+    entry = bytearray(entries[free_index * 128:(free_index + 1) * 128])
+    if fresh:
+        entry[:16] = LINUX_DATA
+        entry[16:32] = uuid.uuid4().bytes_le
+    struct.pack_into('<QQ', entry, 32, new_first, last)
+    entry[56:68] = 'unixnu'.encode('utf-16le')
+    entries[free_index * 128:(free_index + 1) * 128] = entry
+    for data, at in ((primary, sector), (backup, blocks * sector)):
+        struct.pack_into('<I', data, at + 88, zlib.crc32(entries))
+        struct.pack_into('<I', data, at + 16, 0)
+        size = struct.unpack_from('<I', data, at + 12)[0]
+        struct.pack_into('<I', data, at + 16, zlib.crc32(data[at:at + size]))
+    primary[2 * sector:2 * sector + len(entries)] = entries
+    backup[:len(entries)] = entries
+    return bytes(primary), bytes(backup)
 
 
 def minimum_bytes(storage, system):
@@ -90,11 +127,19 @@ def main():
                     '-o',str(cache/'f2fs_resize')],check=True)
     def read(command):
         return subprocess.check_output(['adb','-s',args.serial,'exec-out','su -c '+shlex.quote(command)])
-    primary=read('dd if=/dev/block/sda bs=4096 count=4 2>/dev/null')
-    header=primary[4096:8192];entry_lba,count,entry_size=struct.unpack_from('<QII',header,72)
+    sector=int(read('blockdev --getss /dev/block/sda'))
+    total_bytes=int(read('blockdev --getsize64 /dev/block/sda'))
+    if sector not in (512,4096) or total_bytes<=0 or total_bytes%sector:
+        raise RuntimeError('Unexpected marble disk geometry')
+    total=total_bytes//sector
+    header=read(f'dd if=/dev/block/sda bs={sector} skip=1 count=1 2>/dev/null')
+    entry_lba,count,entry_size=struct.unpack_from('<QII',header,72)
     if count!=64 or entry_size!=128 or entry_lba!=2:
         raise RuntimeError('Unexpected marble GPT geometry')
-    entries=bytearray(primary[8192:16384]);names=[entries[i*128+56:(i+1)*128].decode('utf-16le').rstrip('\0') for i in range(count)]
+    blocks=gpt_blocks(sector,count*entry_size)
+    primary=read(f'dd if=/dev/block/sda bs={sector} count={2+blocks} 2>/dev/null')
+    entries=bytearray(primary[2*sector:2*sector+count*entry_size])
+    names=[entries[i*128+56:(i+1)*128].decode('utf-16le').rstrip('\0') for i in range(count)]
     index=names.index('userdata');first,last=struct.unpack_from('<QQ',entries,index*128+32)
     userdata_old_last=last
     unixnu_index=names.index('unixnu') if 'unixnu' in names else None
@@ -107,8 +152,8 @@ def main():
            for i,name in enumerate(names) if name):
         raise RuntimeError('UniXNU allocation must end at the last occupied partition')
     check_device_fit(first, last, minimum)
-    backup_lba=struct.unpack_from('<Q',header,32)[0]-2
-    backup=read(f'dd if=/dev/block/sda bs=4096 skip={backup_lba} count=3 2>/dev/null')
+    backup_lba=total-1-blocks
+    backup=read(f'dd if=/dev/block/sda bs={sector} skip={backup_lba} count={1+blocks} 2>/dev/null')
     superblock=read('dd if=/dev/block/mapper/userdata bs=4096 count=1 2>/dev/null')
     if struct.unpack_from('<I',superblock,1024)[0]!=0xf2f52010:
         raise RuntimeError('Android userdata requires F2FS')
@@ -128,18 +173,15 @@ def main():
         with path.open('wb') as stream:
             subprocess.run(['adb','-s',args.serial,'exec-out','su -c '+shlex.quote(f'dd if=/dev/block/by-name/{name} bs=1048576 2>/dev/null')],check=True,stdout=stream)
     free=unixnu_index if unixnu_index is not None else next(i for i in range(count) if entries[i*128:i*128+16]==bytes(16))
-    struct.pack_into('<Q',entries,index*128+40,new_first-1)
-    entry=bytearray(entries[free*128:(free+1)*128])
-    if unixnu_index is None:
-        entry[:16]=uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le;entry[16:32]=uuid.uuid4().bytes_le
-    struct.pack_into('<QQ',entry,32,new_first,last);entry[56:68]='unixnu'.encode('utf-16le');entries[free*128:(free+1)*128]=entry
-    primary=bytearray(primary);backup=bytearray(backup)
-    for data,at in [(primary,4096),(backup,8192)]:
-        struct.pack_into('<I',data,at+88,zlib.crc32(entries));struct.pack_into('<I',data,at+16,0)
-        size=struct.unpack_from('<I',data,at+12)[0];struct.pack_into('<I',data,at+16,zlib.crc32(data[at:at+size]))
-    primary[8192:16384]=entries;backup[:8192]=entries
+    primary,backup=patch_gpt(primary,backup,sector,entries,index,free,new_first-1,new_first,last,unixnu_index is None)
     (cache/'sda_gpt_primary_new.bin').write_bytes(primary);(cache/'sda_gpt_backup_new.bin').write_bytes(backup)
     plan['gpt_backup_lba'] = backup_lba
+    plan['gpt_blocks'] = blocks
+    plan['sector'] = sector
+    plan['total_bytes'] = total_bytes
+    plan['minimum_bytes'] = minimum
+    plan['identity'] = device_identity(header[56:72], total_bytes, sector, first,
+                                       entries[index*128+16:index*128+32])
     (cache/'storage_plan.json').write_text(json.dumps(plan,indent=2)+'\n')
     print(plan)
 
