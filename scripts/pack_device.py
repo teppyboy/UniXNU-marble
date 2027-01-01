@@ -373,18 +373,66 @@ def read_report(path, **fields):
         raise ValueError(f'Invalid report {path}: {exc}') from exc
 
 
+def _u32(value):
+    return value.to_bytes(4, 'little')
+
+
+def _fstab_entry(name, fs_name, fs_file, fs_type, fs_mntopts, fs_role, fs_passno, fs_mntorder):
+    """Build a /filesystems/fstab child node matching the D83AP ADT schema and DT_get_fstab_entries."""
+    return ({
+        'name': (name + '\0').encode('ascii'),
+        'vol.fs_name': (fs_name + '\0').encode('ascii'),
+        'vol.fs_file': (fs_file + '\0').encode('ascii'),
+        'vol.fs_type': (fs_type + '\0').encode('ascii'),
+        'vol.fs_mntopts': (fs_mntopts + '\0').encode('ascii') if fs_mntopts else b'',
+        'vol.fs_role': _u32(fs_role),
+        'vol.fs_passno': _u32(fs_passno),
+        'vol.fs_mntorder': _u32(fs_mntorder),
+    }, [])
+
+
 def allow_unencrypted_data(tree):
     """Allow the stock APFS check to mount unencrypted Data on this SEP-less port via /filesystems/DoNotUseSEP.
 
     Also advertise /filesystems/e-apfs = 1 matching the reference D83AP ADT so keybagd's
-    MKBDeviceSupportsEnhancedAPFS() matches the target APFS container role model.
+    MKBDeviceSupportsEnhancedAPFS() matches the target APFS container role model, and populate
+    /filesystems/fstab with the boot-container APFS volume role present on marble (System, 0x1).
+    Data (0x40) and SystemCryptex (0x0) live in separate containers on marble; apfs.kext's
+    DT_get_fstab_entries only searches the boot container for matching RoleValue entries.
     """
     _, nodes = tree
     if any(props['name'] == b'filesystems\0' for props, _ in nodes):
         raise ValueError('ADT already has a filesystems node')
-    nodes.append(({'name': b'filesystems\0',
-                   'DoNotUseSEP': (1).to_bytes(4, 'little'),
-                   'e-apfs': (1).to_bytes(4, 'little')}, []))
+    entries = [
+        _fstab_entry('system-vol', 'System', '/', 'ro', '', 0x1, 1, 0),
+    ]
+    fstab = ({
+        'name': b'fstab\0',
+        'os_env_type': _u32(1),
+        'max_fs_entries': _u32(len(entries)),
+    }, entries)
+    nodes.append(({
+        'name': b'filesystems\0',
+        'DoNotUseSEP': _u32(1),
+        'e-apfs': _u32(1),
+    }, [fstab]))
+
+
+def add_bluetooth_node(armio, mac):
+    """Append /arm-io/bluetooth with the H4/3 Mbps properties read by MarbleBluetooth.cpp."""
+    if len(mac) != 6:
+        raise ValueError('Bluetooth local-mac-address must be 6 bytes')
+    _, children = armio
+    if any(props['name'] == b'bluetooth\0' for props, _ in children):
+        raise ValueError('ADT already has an /arm-io/bluetooth node')
+    children.append(({
+        'name': b'bluetooth\0',
+        'compatible': b'qcom,wcn6855-bt\0',
+        'status': b'okay\0',
+        'transport-encoding': struct.pack('<I', 1),
+        'transport-speed': struct.pack('<I', 3000000),
+        'local-mac-address': bytes(mac),
+    }, []))
 
 
 def pack(kernel, runtime_dir, destination, *, bluetooth=False):
@@ -618,6 +666,12 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     intc[0]['firmware-awake']=bytes(4)
     armio[1].append(({'name': b'wlan\0', 'compatible': b'qcom,wcn6855\0', 'status': b'okay\0',
                       'local-mac-address': bytes(mac)}, []))
+    bt_hashed = 0xcbf29ce484222325
+    for byte in b'unixnu-bluetooth' + seed.to_bytes(8, 'little'):
+        bt_hashed = ((bt_hashed ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+    bt_mac = bytearray(bt_hashed.to_bytes(8, 'little')[:6])
+    bt_mac[0] = (bt_mac[0] & 0xfe) | 2
+    add_bluetooth_node(armio, bt_mac)
     memory = next(node[0] for node in chosen[1] if node[0]['name'] == b'memory-map\0')
     memory['RootDisks'] = bytes(16)
     # Persistent Data is published by MarbleRootDisk using the mailbox UUID
