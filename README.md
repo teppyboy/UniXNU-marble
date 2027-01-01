@@ -105,7 +105,7 @@ SSH 直连无需 USB 转发。查看系统日志可用 `./marble debug`。开发
 
 ## 启动与刷写
 
-> **首次安装请停在分区和刷写之前。** `make_data_apfs.py` 生成的 Data 卷未加密，当前系统启动时拒绝挂载明文 Data。镜像结构检查通过不代表可以启动。已有 Data 卷请原样保留，升级或恢复时不要重新分区、重建或覆盖 Data。
+> marble 没有 Apple SEP。Data 卷按设计保持未加密，启动镜像通过设备树 `/filesystems/DoNotUseSEP` 让原版 APFS 挂载它；这不提供内容保护或锁屏加密。已有 Data 卷请原样保留，升级或恢复时不要重新分区、重建或覆盖 Data。
 
 每次采集启动日志时，请为本次启动指定全新的输出目录，保留旧目录。只对照同一次启动的内核日志和 panic 记录。
 
@@ -125,7 +125,7 @@ fastboot -s "$serial" reboot
 
 ### 首次安装系统卷
 
-以下命令仅供查阅，不是可用的首次安装步骤。不要用生成的明文镜像执行 `--new-data` 安装，也不要在中断后重试写入。首次安装写入会覆盖整个 `unixnu` 分区。
+以下命令创建并写入未加密 Data 卷和系统卷。首次安装写入会覆盖整个 `unixnu` 分区；中断后可按提示重试写入。
 
 ```sh
 python3 scripts/make_data_apfs.py --os-image outputs/UniXNU_marble/inputs/system/ipsw/141-82131-106.dmg --gib 64 --out data.img --json data.json
