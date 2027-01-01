@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Compile the production device tree parser and check the window properties of /chosen."""
 import ctypes
+import shutil
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 
-driver = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver'
-source = (driver / 'DarwinBoot.c').read_text()
-parser = source[source.index('STATIC\nBOOLEAN\nAdtNode ('):source.index('STATIC\nBOOLEAN\nValidTrustCaches')]
+package = Path(__file__).resolve().parents[1]
+board = Path(__file__).resolve().parents[4] / 'patches/DarwinBoot/board.patch'
+
 preamble = '''
 #include <stdint.h>
 #include <stddef.h>
@@ -52,6 +53,12 @@ def node(name, properties=(), children=()):
 
 with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
     work = Path(temporary)
+    # The board patch carries the device tree parser the loader ships with.
+    shutil.copytree(package / 'DarwinBootPkg', work / 'DarwinBootPkg')
+    subprocess.run(['patch', '-s', '-p1', '-i', str(board)], cwd=work, check=True)
+    driver = work / 'DarwinBootPkg/Driver'
+    source = (driver / 'DarwinBoot.c').read_text()
+    parser = source[source.index('STATIC\nBOOLEAN\nAdtNode ('):source.index('STATIC\nBOOLEAN\nValidTrustCaches')]
     (work / 'parser.c').write_text(preamble + parser + entry)
     subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all', '-shared', '-fPIC',
                     '-I', str(driver), str(work / 'parser.c'), '-o', str(work / 'parser.dylib')], check=True)

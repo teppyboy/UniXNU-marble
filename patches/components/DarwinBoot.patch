@@ -1640,21 +1640,22 @@ index 87501abdcfb4f1abf7cc6eb0746ff26060b0b7c5..495dc15a91c32f7e29123ce34f4fd17f
      if blob[:8] == b'DBRDISK1':
 diff --git a/Test/test-adt-window.py b/Test/test-adt-window.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c8a71285709ba20ab64dcc18c1335ae6034131ed
+index 0000000000000000000000000000000000000000..7942f85b5cd7089efbabf344ead5cbce3defdb8c
 --- /dev/null
 +++ b/Test/test-adt-window.py
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,127 @@
 +#!/usr/bin/env python3
 +"""Compile the production device tree parser and check the window properties of /chosen."""
 +import ctypes
++import shutil
 +import struct
 +import subprocess
 +import tempfile
 +from pathlib import Path
 +
-+driver = Path(__file__).resolve().parents[1] / 'DarwinBootPkg/Driver'
-+source = (driver / 'DarwinBoot.c').read_text()
-+parser = source[source.index('STATIC\nBOOLEAN\nAdtNode ('):source.index('STATIC\nBOOLEAN\nValidTrustCaches')]
++package = Path(__file__).resolve().parents[1]
++board = Path(__file__).resolve().parents[4] / 'patches/DarwinBoot/board.patch'
++
 +preamble = '''
 +#include <stdint.h>
 +#include <stddef.h>
@@ -1698,6 +1699,12 @@ index 0000000000000000000000000000000000000000..c8a71285709ba20ab64dcc18c1335ae6
 +
 +with tempfile.TemporaryDirectory(prefix='darwinboot-adt-') as temporary:
 +    work = Path(temporary)
++    # The board patch carries the device tree parser the loader ships with.
++    shutil.copytree(package / 'DarwinBootPkg', work / 'DarwinBootPkg')
++    subprocess.run(['patch', '-s', '-p1', '-i', str(board)], cwd=work, check=True)
++    driver = work / 'DarwinBootPkg/Driver'
++    source = (driver / 'DarwinBoot.c').read_text()
++    parser = source[source.index('STATIC\nBOOLEAN\nAdtNode ('):source.index('STATIC\nBOOLEAN\nValidTrustCaches')]
 +    (work / 'parser.c').write_text(preamble + parser + entry)
 +    subprocess.run(['clang', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all', '-shared', '-fPIC',
 +                    '-I', str(driver), str(work / 'parser.c'), '-o', str(work / 'parser.dylib')], check=True)
