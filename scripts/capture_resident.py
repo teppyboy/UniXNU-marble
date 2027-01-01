@@ -18,6 +18,32 @@ def png_chunk(kind, payload):
     return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
 
 
+def display_png(memory, symbols):
+    width, height, stride = struct.unpack('<3I', memory.read(symbols['_marble_display_geometry'], 12))
+    capacity, = struct.unpack('<Q', memory.read(symbols['_marble_display_bytes'], 8))
+    pixels, = struct.unpack('<Q', memory.read(symbols['_marble_display_pixels'], 8))
+    if not pixels or not width or not height or stride < width * 4 or stride % 4:
+        raise ValueError('Invalid display snapshot geometry or pointer')
+    if stride * height > capacity:
+        # Scanout cannot fit; only an exact packed GOP mapping identifies the fallback pitch.
+        if capacity != width * 4 * height:
+            raise ValueError('Display snapshot exceeds allocation')
+        stride = width * 4
+    raw = memory.read(pixels, stride * height)
+    if len(raw) != stride * height:
+        raise OSError('Short display snapshot')
+    rgb = bytearray(width * height * 3)
+    for row in range(height):
+        source = raw[row * stride:row * stride + width * 4]
+        line = bytearray(width * 3)
+        line[0::3], line[1::3], line[2::3] = source[2::4], source[1::4], source[0::4]
+        rgb[row * width * 3:(row + 1) * width * 3] = line
+    rows = b''.join(b'\0' + rgb[row * width * 3:(row + 1) * width * 3] for row in range(height))
+    png = b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', struct.pack('>2I5B', width, height, 8, 2, 0, 0, 0))
+    png += png_chunk(b'IDAT', zlib.compress(rows)) + png_chunk(b'IEND', b'')
+    return png
+
+
 class RetainedKernel:
     def __init__(self, channel, symbols=None):
         self.channel = channel
@@ -494,20 +520,13 @@ def capture(channel, kernel, output, data_snapshot=False):
             except (ValueError, IOError) as error:
                 result['process_capture_error'] = str(error)
         if '_marble_display_snapshot_ready' in symbols and int.from_bytes(memory.read(symbols['_marble_display_snapshot_ready'], 4), 'little'):
-            width, height, stride = struct.unpack('<3I', memory.read(symbols['_marble_display_geometry'], 12))
-            pixels = int.from_bytes(memory.read(symbols['_marble_display_pixels'], 8), 'little')
-            raw = memory.read(pixels, stride * height)
-            rgb = bytearray(width * height * 3)
-            for row in range(height):
-                source = raw[row * stride:row * stride + width * 4]
-                line = bytearray(width * 3)
-                line[0::3], line[1::3], line[2::3] = source[2::4], source[1::4], source[0::4]
-                rgb[row * width * 3:(row + 1) * width * 3] = line
-            rows = b''.join(b'\0' + rgb[row * width * 3:(row + 1) * width * 3] for row in range(height))
-            png = b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', struct.pack('>2I5B', width, height, 8, 2, 0, 0, 0))
-            png += png_chunk(b'IDAT', zlib.compress(rows)) + png_chunk(b'IEND', b'')
-            (output / 'display.png').write_bytes(png)
-            result['display'] = str(output / 'display.png')
+            try:
+                png = display_png(memory, symbols)
+            except (KeyError, struct.error, ValueError, OSError) as error:
+                result['display_capture_error'] = str(error)
+            else:
+                (output / 'display.png').write_bytes(png)
+                result['display'] = str(output / 'display.png')
         for name in ('_native_adsp_stats', '_native_battery_stats', '_native_charger_stats', '_native_qrtr_stats'):
             if name in symbols:
                 result[name[1:]] = list(struct.unpack('<16i', memory.read(symbols[name], 64)))
