@@ -33,6 +33,25 @@ enum {
     MARBLE_DISPLAY_COLOR_PIPELINE_COMPOSITOR = 1,
 };
 
+enum {
+    MARBLE_DISPLAY_SNAPSHOT_NONE = 0,
+    MARBLE_DISPLAY_SNAPSHOT_RING = 1,
+    MARBLE_DISPLAY_SNAPSHOT_DIRECT = 2,
+};
+
+/* Snapshot path diagnostics: [0] requests, [1] last path, [2] pixels valid,
+ * [3] scanout-ring failure code. */
+typedef struct {
+    uint32_t requests;
+    uint32_t path;
+    uint32_t pixels_valid;
+    uint32_t ring_status;
+} MarbleDisplaySnapshotState;
+
+static inline uint32_t marble_display_snapshot_path(bool ring_ok) {
+    return ring_ok ? MARBLE_DISPLAY_SNAPSHOT_RING : MARBLE_DISPLAY_SNAPSHOT_DIRECT;
+}
+
 typedef struct {
     uint32_t features;
     uint32_t sources;

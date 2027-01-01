@@ -16,6 +16,7 @@
 #include <kern/thread.h>
 #include "MarbleInputLatency.h"
 #include "MarbleDisplayFeatures.h"
+#include "MarbleRefreshPolicy.h"
 #include "AppleBootSplash.h"
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
@@ -49,18 +50,31 @@ extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surfa
 extern "C" uint64_t native_legacy_surface_stride(OSObject *), native_legacy_surface_allocation(OSObject *);
 extern "C" uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
 extern "C" IOReturn native_marble_panel_set_refresh(uint32_t);
+extern "C" bool native_legacy_set_refresh_properties(void *);
 extern "C" char native_root_block_panic_text[];
+extern "C" {
+extern volatile uint32_t marble_vrr_diag[8];
+extern volatile uint32_t marble_vrr_publish[4];
+extern volatile uint32_t marble_panel_mode_state[12];
+extern volatile uint64_t marble_scanout_state[17];
+extern volatile uint32_t marble_scanout_snapshot_state[4];
+void marble_vrr_report(char *, unsigned) __attribute__((weak_import));
+}
 static unsigned displayRefreshHz;
 static unsigned displayMaxRefreshHz;
+static MarbleRefreshPublication displayPublication;
 static volatile bool splashStarted, splashStop, splashActive;
 static uint32_t splashWidth, splashHeight, splashRowBytes;
 static uintptr_t splashFb;
 static void appleSplashWorker(void *, wait_result_t);
 
 extern "C" unsigned native_legacy_refresh_hz(void) { return __atomic_load_n(&displayRefreshHz, __ATOMIC_RELAXED); }
-extern "C" unsigned native_marble_get_max_refresh_hz(void) { return __atomic_load_n(&displayMaxRefreshHz, __ATOMIC_RELAXED); }
+// NativeLegacyDisplay::getRefreshAttributes() reads this for the interval it
+// publishes in IOMFBDisplayRefresh. It must track the live panel rate so a VRR
+// switch updates the compositor's pacing.
+extern "C" unsigned native_marble_get_max_refresh_hz(void) { return __atomic_load_n(&displayRefreshHz, __ATOMIC_RELAXED); }
 extern "C" void native_marble_set_current_refresh_hz(unsigned hz) {
-    if (hz == 60u || hz == 90u || hz == 120u)
+    if (marble_refresh_hz_valid(hz))
         __atomic_store_n(&displayRefreshHz, hz, __ATOMIC_RELEASE);
 }
 
@@ -81,6 +95,8 @@ volatile uint32_t marble_display_timing_state, marble_display_timing_error;
 char marble_touch_status[256];
 volatile uint64_t marble_display_frame[6], marble_display_surface[7];
 volatile uint32_t marble_display_pm[3], marble_display_vsync[2];
+volatile uint32_t marble_display_refresh[4];
+volatile uint32_t marble_display_snapshot_state[4];
 volatile int marble_display_client_status, marble_display_transfer_status;
 struct MarbleDisplayTrace { uint32_t event, pid, count; uint64_t values[12]; };
 MarbleDisplayTrace marble_display_trace[256];
@@ -179,8 +195,16 @@ static void appleSplashWorker(void *, wait_result_t)
 void native_marble_display_snapshot(void)
 {
     native_marble_touch_report(marble_touch_status, sizeof(marble_touch_status));
-    if (!marble_display_mapping || !marble_display_pixels) return;
-    if (!native_gop_scanout_snapshot(marble_display_pixels, marble_display_bytes)) {
+    __atomic_add_fetch(&marble_display_snapshot_state[0], 1u, __ATOMIC_RELAXED);
+    if (!marble_display_mapping || !marble_display_pixels) {
+        __atomic_store_n(&marble_display_snapshot_state[1], uint32_t(MARBLE_DISPLAY_SNAPSHOT_NONE), __ATOMIC_RELAXED);
+        __atomic_store_n(&marble_display_snapshot_state[2], 0u, __ATOMIC_RELAXED);
+        return;
+    }
+    const bool ring = native_gop_scanout_snapshot(marble_display_pixels, marble_display_bytes);
+    __atomic_store_n(&marble_display_snapshot_state[1], marble_display_snapshot_path(ring), __ATOMIC_RELAXED);
+    __atomic_store_n(&marble_display_snapshot_state[3], __atomic_load_n(&marble_scanout_snapshot_state[0], __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    if (!ring) {
         native_legacy_direct_snapshot();
         const volatile uint32_t *source = reinterpret_cast<const volatile uint32_t *>(marble_display_mapping);
         for (uint64_t i = 0; i < marble_display_bytes / 4; ++i) marble_display_pixels[i] = source[i];
@@ -192,6 +216,7 @@ void native_marble_display_snapshot(void)
     for (uintptr_t line = start & ~uintptr_t(63); line < end; line += 64)
         __asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n(&marble_display_snapshot_state[2], 1u, __ATOMIC_RELAXED);
     marble_display_snapshot_ready = 1;
 }
 
@@ -249,6 +274,54 @@ void native_marble_display_timing_request(void)
 }
 
 static IOService *mainPowerDisplay;
+
+static void marblePublishDisplayDiagnostics(IOService *display)
+{
+    if (!display) return;
+    uint32_t vrr[8];
+    for (unsigned i = 0; i < 8; ++i) vrr[i] = __atomic_load_n(&marble_vrr_diag[i], __ATOMIC_RELAXED);
+    display->setProperty("MarbleVrrDiag", static_cast<const void *>(vrr), sizeof(vrr));
+    uint32_t pub[4];
+    for (unsigned i = 0; i < 4; ++i) pub[i] = __atomic_load_n(&marble_vrr_publish[i], __ATOMIC_RELAXED);
+    display->setProperty("MarbleVrrPublish", static_cast<const void *>(pub), sizeof(pub));
+    uint32_t mode[12];
+    for (unsigned i = 0; i < 12; ++i) mode[i] = __atomic_load_n(&marble_panel_mode_state[i], __ATOMIC_RELAXED);
+    display->setProperty("MarblePanelModeState", static_cast<const void *>(mode), sizeof(mode));
+    uint64_t scanout[17];
+    for (unsigned i = 0; i < 17; ++i) scanout[i] = __atomic_load_n(&marble_scanout_state[i], __ATOMIC_RELAXED);
+    display->setProperty("MarbleScanoutState", static_cast<const void *>(scanout), sizeof(scanout));
+    uint32_t snap[4];
+    for (unsigned i = 0; i < 4; ++i) snap[i] = __atomic_load_n(&marble_display_snapshot_state[i], __ATOMIC_RELAXED);
+    display->setProperty("MarbleDisplaySnapshotState", static_cast<const void *>(snap), sizeof(snap));
+    uint32_t refresh[4];
+    for (unsigned i = 0; i < 4; ++i) refresh[i] = __atomic_load_n(&marble_display_refresh[i], __ATOMIC_RELAXED);
+    display->setProperty("MarbleDisplayRefresh", static_cast<const void *>(refresh), sizeof(refresh));
+    if (marble_vrr_report) {
+        char text[256] = {};
+        marble_vrr_report(text, sizeof(text));
+        if (text[0]) display->setProperty("MarbleVrrStatus", text);
+    }
+}
+
+// Republish IOMFBDisplayRefresh and the display diagnostics after a VRR switch.
+extern "C" bool native_marble_publish_refresh(unsigned hz)
+{
+    if (!marble_refresh_publication_update(&displayPublication, hz)) return false;
+    __atomic_store_n(&displayRefreshHz, displayPublication.hz, __ATOMIC_RELEASE);
+    __atomic_store_n(&marble_display_refresh[0], displayPublication.hz, __ATOMIC_RELAXED);
+    __atomic_store_n(&marble_display_refresh[1], uint32_t(displayPublication.interval_fixed), __ATOMIC_RELAXED);
+    __atomic_store_n(&marble_display_refresh[2], uint32_t(displayPublication.interval_fixed >> 32), __ATOMIC_RELAXED);
+    IOService *display = __atomic_load_n(&mainPowerDisplay, __ATOMIC_ACQUIRE);
+    const bool republished = display && native_legacy_set_refresh_properties(display);
+    __atomic_store_n(&marble_display_refresh[3], republished ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&marble_vrr_publish[2], 1u, __ATOMIC_RELAXED);
+    if (republished) __atomic_add_fetch(&marble_vrr_publish[0], 1u, __ATOMIC_RELAXED);
+    else __atomic_add_fetch(&marble_vrr_publish[1], 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&marble_vrr_publish[3], republished ? 1u : 0u, __ATOMIC_RELAXED);
+    marblePublishDisplayDiagnostics(display);
+    return republished;
+}
+
 extern "C" void native_marble_display_backlight_state(bool);
 extern "C" void native_marble_cpu_display_power(bool) __attribute__((weak_import));
 extern "C" void native_marble_wifi_display_power(bool) __attribute__((weak_import));

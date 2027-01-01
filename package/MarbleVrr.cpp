@@ -20,7 +20,7 @@ IOReturn native_marble_panel_set_refresh(uint32_t hz);
 bool native_gop_scanout_is_parked(void);
 unsigned native_legacy_refresh_hz(void);
 unsigned native_marble_get_max_refresh_hz(void);
-void native_marble_set_current_refresh_hz(unsigned hz);
+bool native_marble_publish_refresh(unsigned hz);
 void native_legacy_refresh_changed(unsigned hz) __attribute__((weak_import));
 
 extern uint64_t marbleLastTouch __attribute__((weak_import));
@@ -33,6 +33,7 @@ extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t marble_panel_mode_state[12];
 
 volatile uint32_t marble_vrr_diag[8];
+volatile uint32_t marble_vrr_publish[4];
 }
 
 namespace {
@@ -86,7 +87,7 @@ static void vrrWorker(void *, wait_result_t) {
     uint64_t prevMs = absToMs(prevAbs);
     uint32_t prevFrames = native_legacy_direct[0] + marble_display_transfers;
     uint32_t curHz = native_legacy_refresh_hz();
-    if (curHz != 60u && curHz != 90u && curHz != 120u) curHz = 120u;
+    if (!marble_refresh_hz_valid(curHz)) curHz = 120u;
 
     MarbleRefreshPolicy policy;
     marble_refresh_policy_init(&policy, gVrrMode, curHz, prevMs);
@@ -165,9 +166,10 @@ static void vrrWorker(void *, wait_result_t) {
         const IOReturn rc = native_marble_panel_set_refresh(target);
         __atomic_store_n(&gVrrLastErr, int32_t(rc), __ATOMIC_RELAXED);
         if (rc == kIOReturnSuccess) {
-            native_marble_set_current_refresh_hz(target);
+            const bool published = native_marble_publish_refresh(target);
             if (&native_legacy_refresh_changed) native_legacy_refresh_changed(target);
             marble_refresh_policy_note_result(&policy, target, true, absToMs(mach_absolute_time()));
+            IOLog("MarbleVrr: switch %u->%u published=%u\n", policy.current_hz, target, published ? 1u : 0u);
             const uint32_t sw = __atomic_add_fetch(&gVrrSwitches, 1u, __ATOMIC_RELAXED);
             marble_vrr_diag[0] = target;
             marble_vrr_diag[1] = sw;

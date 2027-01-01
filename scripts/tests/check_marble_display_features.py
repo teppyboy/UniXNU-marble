@@ -9,6 +9,7 @@ harness = r"""
 #include <cassert>
 #include <cstdint>
 #include "MarbleDisplayFeatures.h"
+#include "MarbleRefreshPolicy.h"
 #include "MarbleButtonReports.h"
 #include "MarbleTouchReport.h"
 
@@ -88,6 +89,45 @@ int main() {
     assert(dark == 4 && room > dark && sun == 4095);
     assert(marble_display_auto_brightness_level(100000, 4, 4095) == 4095);
     assert(marble_display_auto_brightness_level(300, 90, 40) == 90);
+
+    // Refresh policy selection table across modes, LPM cap and touch/GPU ramps.
+    MarbleRefreshPolicy policy;
+    marble_refresh_policy_init(&policy, MARBLE_VRR_OFF, 120, 0);
+    assert(marble_refresh_policy_decide(&policy, 1000, true, 1000, 0, false, 120) == 120);
+    assert(marble_refresh_policy_decide(&policy, 1000, true, 10, 120, true, 60) == 60);
+    marble_refresh_policy_init(&policy, MARBLE_VRR_60_90_120, 120, 0);
+    assert(marble_refresh_policy_decide(&policy, 100, true, 10, 120, false, 120) == 120);
+    assert(marble_refresh_policy_decide(&policy, 5000, true, 5000, 0, false, 120) == 120);
+    assert(marble_refresh_policy_decide(&policy, 7000, true, 7000, 0, false, 120) == 60);
+    marble_refresh_policy_init(&policy, MARBLE_VRR_60_120, 120, 0);
+    // The first static poll arms the 2 s hold; the drop lands once the hold elapses.
+    assert(marble_refresh_policy_decide(&policy, 2600, true, 5000, 0, false, 120) == 120);
+    assert(marble_refresh_policy_decide(&policy, 4600, true, 5000, 0, false, 120) == 60);
+    marble_refresh_policy_init(&policy, MARBLE_VRR_60_90_120, 120, 0);
+    assert(marble_refresh_policy_decide(&policy, 4600, true, 4600, 120, false, 120) == 90);
+    marble_refresh_policy_note_result(&policy, 90, true, 4600);
+    assert(marble_refresh_policy_decide(&policy, 9200, true, 9200, 90, false, 120) == 60);
+
+    // VRR publication: every switch changes the IOMFBDisplayRefresh interval.
+    MarbleRefreshPublication publication = {};
+    assert(marble_refresh_publication_update(&publication, 120));
+    const uint64_t interval120 = publication.interval_fixed;
+    assert(publication.hz == 120 && interval120 == (uint64_t(1) << 32) / 120);
+    assert(marble_refresh_publication_update(&publication, 60));
+    assert(publication.hz == 60 && publication.interval_fixed == (uint64_t(1) << 32) / 60);
+    assert(publication.interval_fixed != interval120 && publication.switches == 2);
+    assert(marble_refresh_publication_update(&publication, 90));
+    assert(publication.hz == 90 && publication.interval_fixed == (uint64_t(1) << 32) / 90);
+    assert(!marble_refresh_publication_update(&publication, 75));
+    assert(publication.hz == 90 && publication.failures == 1 && publication.switches == 3);
+
+    // Snapshot path selection records scanout ring vs direct fallback.
+    MarbleDisplaySnapshotState snapshot = {};
+    snapshot.path = marble_display_snapshot_path(true);
+    assert(snapshot.path == MARBLE_DISPLAY_SNAPSHOT_RING);
+    snapshot.path = marble_display_snapshot_path(false);
+    assert(snapshot.path == MARBLE_DISPLAY_SNAPSHOT_DIRECT);
+    assert(snapshot.path != MARBLE_DISPLAY_SNAPSHOT_NONE);
     return 0;
 }
 """
@@ -99,4 +139,13 @@ with tempfile.TemporaryDirectory(prefix='marble-display-features-') as directory
     subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
                     '-I', str(repo / 'package'), str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-print('PASS: Goodix HID coordinates, display capability gating, power-key dispatch and ambient-light policy')
+vrr = (repo / 'package/MarbleVrr.cpp').read_text()
+display = (repo / 'package/MarbleDisplay.cpp').read_text()
+scanout = (repo / 'package/MarbleScanout.cpp').read_text()
+assert 'native_marble_publish_refresh(target)' in vrr, 'VRR switch must republish refresh attributes'
+assert 'native_legacy_refresh_changed(target)' in vrr, 'VRR switch must update the vsync timer'
+assert 'native_legacy_set_refresh_properties(display)' in display, 'display must republish IOMFBDisplayRefresh'
+assert 'native_marble_get_max_refresh_hz(void) { return __atomic_load_n(&displayRefreshHz' in display, 'getRefreshAttributes must read the live rate'
+assert 'marble_display_snapshot_path(ring)' in display, 'snapshot must record its path'
+assert 'marble_scanout_snapshot_state[0]' in scanout, 'scanout snapshot must report its failure code'
+print('PASS: Goodix HID coordinates, display capability gating, power-key dispatch, ambient-light policy, VRR refresh publication, refresh-policy table and snapshot path')

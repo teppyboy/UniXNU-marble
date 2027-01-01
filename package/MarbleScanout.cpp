@@ -34,6 +34,7 @@ volatile uint32_t native_ufs_dpu_state;
 volatile uint32_t native_ufs_dpu_check[8];
 volatile uint32_t marble_scanout_scaler[5];
 volatile uint32_t marble_ubwc_diag[8];
+volatile uint32_t marble_scanout_snapshot_state[4];
 }
 namespace {
 // Sheng display translation, with marble stream IDs from marble_live.dts.
@@ -501,12 +502,19 @@ extern "C" IOReturn native_gop_scanout_present(uint32_t slot) {
     IOLockUnlock(scanoutLock);return status;
 }
 extern "C" bool native_gop_scanout_snapshot(void *output, uint64_t capacity) {
-    if (!ready || !output) return false;
+    if (!ready || !output) { __atomic_store_n(&marble_scanout_snapshot_state[0], 1u, __ATOMIC_RELAXED); return false; }
     const uint64_t pictureBytes = uint64_t(mailbox->stride) * mailbox->height;
-    if (!pictureBytes || pictureBytes > layout.slotBytes || capacity < pictureBytes) return false;
+    if (!pictureBytes || pictureBytes > layout.slotBytes || capacity < pictureBytes) {
+        __atomic_store_n(&marble_scanout_snapshot_state[0], 2u, __ATOMIC_RELAXED);
+        return false;
+    }
     IOLockLock(scanoutLock);
     const uint32_t slot = ownership.shown;
-    if (slot >= MarbleScanoutSlots) { IOLockUnlock(scanoutLock); return false; }
+    if (slot >= MarbleScanoutSlots) {
+        IOLockUnlock(scanoutLock);
+        __atomic_store_n(&marble_scanout_snapshot_state[0], 3u, __ATOMIC_RELAXED);
+        return false;
+    }
     auto *memory = IODeviceMemory::withRange(layout.address + uint64_t(slot) * layout.slotBytes,
                                             layout.slotBytes);
     auto *mapping = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
@@ -516,6 +524,11 @@ extern "C" bool native_gop_scanout_snapshot(void *output, uint64_t capacity) {
         auto *destination = static_cast<uint32_t *>(output);
         for (uint64_t word = 0; word < pictureBytes / 4; ++word) destination[word] = source[word];
         mapping->release();
+        __atomic_store_n(&marble_scanout_snapshot_state[1], slot, __ATOMIC_RELAXED);
+        __atomic_store_n(&marble_scanout_snapshot_state[2], uint32_t(pictureBytes), __ATOMIC_RELAXED);
+        __atomic_store_n(&marble_scanout_snapshot_state[0], 0u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&marble_scanout_snapshot_state[0], 4u, __ATOMIC_RELAXED);
     }
     IOLockUnlock(scanoutLock);
     return mapping != nullptr;

@@ -16,6 +16,35 @@ enum {
     MARBLE_VRR_60_120 = 2,    /* Adaptive 60 / 120 Hz (skip 90 Hz) */
 };
 
+static inline bool marble_refresh_hz_valid(uint32_t hz) {
+    return hz == 60u || hz == 90u || hz == 120u;
+}
+
+/* IOMFBDisplayRefresh interval in 32.32 fixed-point seconds (words 0 and 2). */
+static inline uint64_t marble_refresh_interval_fixed(uint32_t hz) {
+    return marble_refresh_hz_valid(hz) ? (((uint64_t)1 << 32) / hz) : 0;
+}
+
+/* Tracks the attributes published through getRefreshAttributes so every VRR
+ * switch updates IOMFBDisplayRefresh instead of leaving the boot rate cached. */
+typedef struct {
+    uint32_t hz;
+    uint64_t interval_fixed;
+    uint32_t switches;
+    uint32_t failures;
+} MarbleRefreshPublication;
+
+static inline bool marble_refresh_publication_update(MarbleRefreshPublication *pub, uint32_t hz) {
+    if (!pub || !marble_refresh_hz_valid(hz)) {
+        if (pub) ++pub->failures;
+        return false;
+    }
+    pub->hz = hz;
+    pub->interval_fixed = marble_refresh_interval_fixed(hz);
+    ++pub->switches;
+    return true;
+}
+
 typedef struct {
     uint32_t mode;
     uint32_t current_hz;
@@ -30,7 +59,7 @@ typedef struct {
 static inline void marble_refresh_policy_init(MarbleRefreshPolicy *p, uint32_t mode, uint32_t initial_hz, uint64_t now_ms) {
     if (!p) return;
     p->mode = mode;
-    p->current_hz = (initial_hz == 60u || initial_hz == 90u || initial_hz == 120u) ? initial_hz : 120u;
+    p->current_hz = marble_refresh_hz_valid(initial_hz) ? initial_hz : 120u;
     p->last_switch_ms = now_ms;
     p->low_since_ms = 0;
     p->backoff_until_ms = 0;
