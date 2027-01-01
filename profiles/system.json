@@ -11,6 +11,20 @@
         "offset": 83673088,
         "length": 184762368,
         "packed_sha256": "e6876ced5cb820d979e3f24479265ac6771245ec92d43ee29a063f955fa24c7b"
+      },
+      "sealed": {
+        "path": "ipsw/141-82131-106.sealed.dmg",
+        "metadata": "ipsw/141-82131-106.sealed.json",
+        "sha256": "309614fd5b1158a8f17f59c8d5d6b1594739abb4d3dadd70c686bfd382246b9d",
+        "bytes": 10764681216,
+        "source_sha256": "93ca6abf612997ad914c1c0485439c2b2023c3e95a82e2a942bfdae48a3d8566",
+        "root_hash": "46ed57af81c8711b8b565fddbda270abb428eb2630d4fc8bb9b823a8970e4756",
+        "snapshot_name": "com.apple.os.update-1e8",
+        "zero_extent": {
+          "offset": 134217728,
+          "length": 134217728,
+          "packed_sha256": "fc116d001e37c664efdc077486978f42b6777226d81fd20c30750bfc27346127"
+        }
       }
     },
     "Cryptex1,SystemOS": {

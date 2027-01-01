@@ -7,9 +7,11 @@ import struct
 import subprocess
 import sys
 import tomllib
+import uuid
 import zlib
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
 
 from adt import read_adt, write_adt
 from build_pac_uefi import pack_boot_image
@@ -81,6 +83,227 @@ def kernel_window(kernel, dsp, metadata, arguments, destination, slpi):
     data += mailbox
     destination.write_bytes(data)
     return destination
+
+
+def sealed_volume_summary(path) -> dict[str, Any]:
+    """Read a sealed volume's header, integrity meta, root block and snapshot names.
+
+    Only a handful of 4 KiB reads, unlike apfs_verify.verify_image: enough to bind a
+    locally sealed image to its metadata and refuse a mismatched pair.
+    """
+    sys.path.insert(0, str(DEVICE / 'shared/source/scripts'))
+    from unixnu.apfs_verify import (BS, HASH_TYPES, OBJ_TYPE_INTEGRITY_META, Image, load_omap,
+                                    obj_checksum_ok, obj_hdr, parse_node, parse_volume_sb)
+    img = Image(path)
+    errors = []
+    result = dict(path=str(path), size=img.size, errors=errors, ok=False, sealed=False,
+                  volume_uuid=None, root_hash=None, root_hash_ok=False,
+                  num_snapshots=0, snapshot_names=[])
+    try:
+        b0 = img.block(0)
+        if b0 is None or b0[0x20:0x24] != b'NXSB':
+            errors.append('block 0: not an NXSB superblock')
+            return result
+        if struct.unpack_from('<I', b0, 0x24)[0] != BS:
+            errors.append('nx block_size is not 4096')
+            return result
+        if not obj_checksum_ok(b0):
+            errors.append('nx superblock Fletcher-64 mismatch')
+        cmap, _ = load_omap(img, struct.unpack_from('<Q', b0, 0xa0)[0], errors, 'container-omap')
+        fs_oids = [oid for oid in struct.unpack_from('<64Q', b0, 0xb8) if oid]
+        if len(fs_oids) != 1:
+            errors.append(f'expected one volume, found {len(fs_oids)}')
+            return result
+        entry = cmap.get(fs_oids[0])
+        if entry is None:
+            errors.append(f'volume oid {fs_oids[0]:#x} not in container omap')
+            return result
+        sb = img.block(entry[3])
+        if sb is None or sb[0x20:0x24] != b'APSB':
+            errors.append(f'volume oid {fs_oids[0]:#x} at {entry[3]:#x}: not APSB')
+            return result
+        if not obj_checksum_ok(sb):
+            errors.append('volume superblock Fletcher-64 mismatch')
+        fields = parse_volume_sb(sb)
+        result['volume_uuid'] = str(uuid.UUID(bytes=sb[0xf0:0x100])).upper()
+        result['incompat'] = fields['incompat']
+        result['sealed'] = bool(fields['incompat'] & 0x20)
+        result['num_snapshots'] = fields['num_snapshots']
+        if not result['sealed']:
+            errors.append('volume is not sealed')
+            return result
+        vmap, _ = load_omap(img, fields['omap_oid'], errors, 'volume-omap')
+        im_oid = fields['integrity_meta_oid']
+        ime = vmap.get(im_oid) if im_oid else None
+        if ime is None:
+            errors.append(f'integrity_meta oid {im_oid:#x} not in volume omap')
+            return result
+        im = img.block(ime[3])
+        if im is None:
+            errors.append(f'integrity_meta block {ime[3]:#x} unreadable')
+            return result
+        header = obj_hdr(im)
+        if header['oid'] != im_oid or header['type'] != OBJ_TYPE_INTEGRITY_META:
+            errors.append('integrity_meta object header differs')
+        if not obj_checksum_ok(im):
+            errors.append('integrity_meta Fletcher-64 mismatch')
+        ver, flags, htype, hoff = struct.unpack_from('<IIII', im, 0x20)
+        if ver not in (1, 2) or flags & 1 or htype not in HASH_TYPES:
+            errors.append('integrity_meta version, flags or hash type invalid')
+            return result
+        hname, hsize = HASH_TYPES[htype]
+        if hoff + hsize > BS:
+            errors.append('integrity_meta root hash offset out of block')
+            return result
+        roothash = im[hoff:hoff + hsize]
+        result['root_hash'] = roothash.hex()
+        re_ = vmap.get(fields['root_tree_oid'])
+        if re_ is None:
+            errors.append(f'root_tree oid {fields["root_tree_oid"]:#x} not in volume omap')
+            return result
+        root = img.block(re_[3])
+        if root is None:
+            errors.append(f'root node block {re_[3]:#x} unreadable')
+            return result
+        result['root_hash_ok'] = hashlib.new(hname, root).digest() == roothash
+        if not result['root_hash_ok']:
+            errors.append('root node hash differs from the integrity meta root hash')
+        sm_oid = fields['snap_meta_tree_oid']
+        if sm_oid:
+            names, seen = [], set()
+
+            def walk(paddr):
+                if paddr in seen or len(seen) >= 64:
+                    return
+                seen.add(paddr)
+                nb = img.block(paddr)
+                if nb is None:
+                    errors.append(f'snap_meta node {paddr:#x} unreadable')
+                    return
+                parsed = parse_node(nb, None)
+                if parsed['is_leaf']:
+                    for key, _ in parsed['entries']:
+                        if struct.unpack_from('<Q', key, 0)[0] >> 60 == 11:
+                            names.append(key[10:].split(b'\0')[0].decode('utf-8', 'replace'))
+                else:
+                    for _, value in parsed['entries']:
+                        walk(struct.unpack_from('<Q', value, 0)[0])
+
+            walk(vmap[sm_oid][3] if sm_oid in vmap else sm_oid)
+            result['snapshot_names'] = names
+        result['ok'] = not errors
+        return result
+    finally:
+        img.close()
+
+
+def packed_digest(path, extent, block=4096):
+    """SHA-256 of an image with one zero extent omitted."""
+    size = path.stat().st_size
+    if extent and (extent['offset'] <= 0 or extent['length'] <= 0
+                   or (extent['offset'] | extent['length']) % block
+                   or extent['offset'] + extent['length'] > size):
+        raise ValueError(f'Invalid zero extent for {path}')
+    digest_stream = hashlib.sha256()
+    with path.open('rb') as stream:
+        pos = 0
+        while pos < size:
+            if extent and pos == extent['offset']:
+                stream.seek(extent['length'], 1)
+                pos += extent['length']
+                continue
+            limit = min(size, extent['offset']) if extent and pos < extent['offset'] else size
+            data = stream.read(min(4 << 20, limit - pos))
+            if not data:
+                raise ValueError(f'Short image read: {path}')
+            digest_stream.update(data)
+            pos += len(data)
+    return digest_stream.hexdigest()
+
+
+def measure_sealed_image(path, block=4096):
+    """Measure the sealed file: full digest, largest usable zero extent and packed digest."""
+    digest_stream = hashlib.sha256()
+    runs, current = [], None
+    with path.open('rb') as stream:
+        pos = 0
+        while chunk := stream.read(4 << 20):
+            if len(chunk) % block:
+                raise ValueError(f'Short image read: {path}')
+            digest_stream.update(chunk)
+            for at in range(0, len(chunk), block):
+                if any(chunk[at:at + block]):
+                    if current:
+                        runs.append(tuple(current))
+                        current = None
+                elif current:
+                    current[1] += block
+                else:
+                    current = [pos + at, block]
+            pos += len(chunk)
+    if current:
+        runs.append(tuple(current))
+    candidates = [run for run in runs if run[0] > 0 and run[1] % block == 0]
+    gap = max(candidates, key=lambda run: (run[1], -run[0])) if candidates else None
+    extent = {'offset': gap[0], 'length': gap[1]} if gap else None
+    return {'bytes': path.stat().st_size, 'sha256': digest_stream.hexdigest(),
+            'zero_extent': extent,
+            'packed_sha256': packed_digest(path, extent, block) if extent else digest_stream.hexdigest()}
+
+
+def sealed_system_image(root, name, item) -> dict[str, Any] | None:
+    """Validate a locally sealed system image against its Apple source and metadata."""
+    sealed = item.get('sealed')
+    if not sealed:
+        return None
+    source = root / item['path']
+    if source.stat().st_size != item['bytes'] or digest(source) != item['sha256']:
+        raise ValueError('System disk differs from its source record: ' + name)
+    if sealed.get('source_sha256') != item['sha256']:
+        raise ValueError('Sealed image source record differs from the unsealed input')
+    path = root / sealed['path']
+    if path.stat().st_size != sealed['bytes'] or sealed['bytes'] != item['bytes']:
+        raise ValueError('Sealed system disk differs in size: ' + name)
+    measured = measure_sealed_image(path)
+    if measured['sha256'] != sealed['sha256']:
+        raise ValueError('Sealed system disk differs from its pinned digest: ' + name)
+    gap = sealed.get('zero_extent')
+    expected = {'offset': gap['offset'], 'length': gap['length']} if gap else None
+    if measured['zero_extent'] != expected:
+        raise ValueError('Sealed zero extent differs from its measured record: ' + name)
+    if measured['packed_sha256'] != (gap or {}).get('packed_sha256'):
+        raise ValueError('Sealed packed digest differs from its measured record: ' + name)
+    metadata_path = root / sealed['metadata']
+    metadata = read_report(metadata_path, volume_uuid=str, snapshot_name=str, root_hash_blob_hex=str)
+    sys.path.insert(0, str(DEVICE / 'shared/source/scripts'))
+    from unixnu.devicetree import Error, sealed_volume_properties
+    try:
+        blob = dict(sealed_volume_properties(metadata_path, item['volume_uuid']))['system-volume-auth-blob']
+    except Error as exc:
+        raise ValueError(f'Invalid sealed volume metadata: {exc}') from exc
+    if metadata['volume_uuid'].upper() != item['volume_uuid'].upper():
+        raise ValueError('Sealed volume metadata names another volume')
+    if metadata['snapshot_name'] != sealed['snapshot_name']:
+        raise ValueError('Sealed volume metadata snapshot differs from its record')
+    if blob[0x10:0x30].hex() != sealed['root_hash']:
+        raise ValueError('Sealed volume metadata root hash differs from its record')
+    info = sealed_volume_summary(path)
+    if not info['ok'] or not info['sealed']:
+        raise ValueError('Sealed system disk failed the root-hash check: ' + '; '.join(info['errors']))
+    if info['volume_uuid'] != item['volume_uuid'].upper():
+        raise ValueError('Sealed system disk volume differs from its source record')
+    if info['root_hash'] != sealed['root_hash'] or not info['root_hash_ok']:
+        raise ValueError('Sealed system disk root hash differs from its metadata')
+    if sealed['snapshot_name'] not in info['snapshot_names']:
+        raise ValueError('Sealed volume metadata snapshot is absent from the sealed volume')
+    source_info = sealed_volume_summary(source)
+    if source_info['volume_uuid'] != item['volume_uuid'].upper() or source_info['sealed']:
+        raise ValueError('Unsealed input is not the matching unsealed volume')
+    return {'name': name, 'source': str(path), 'format': 'zero-extent' if gap else 'raw',
+            'raw_bytes': measured['bytes'] - (gap['length'] if gap else 0),
+            'zero_extent': gap, 'sha256': measured['packed_sha256'],
+            'metadata': str(metadata_path), 'root_hash': sealed['root_hash'],
+            'snapshot_name': sealed['snapshot_name']}
 
 
 def storage_manifest(images, destination):
@@ -217,8 +440,13 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
         profile['root'][name + '_image_sha256'] = image['sha256']
     board['payload']['adt']['root_match_volume_uuid'] = profile['root']['os_volume_uuid']
     images = []
+    sealed = None
     for name, component in [('OS', 'OS'), ('SystemOS', 'Cryptex1,SystemOS')]:
         item = SYSTEM['images'][component]
+        if name == 'OS' and (record := sealed_system_image(root, name, item)):
+            sealed = record
+            images.append(record)
+            continue
         path = root / item['path']
         if digest(path) != item['sha256']:
             raise ValueError('System disk differs from its source record: ' + name)
@@ -229,6 +457,8 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
             raise ValueError(f'Invalid zero extent for {name}')
         images.append({'name': name, 'source': str(path), 'format': 'zero-extent', 'raw_bytes': stored,
                        'zero_extent': gap, 'sha256': gap['packed_sha256']})
+    if sealed:
+        board['payload']['adt']['sealed_volume_metadata'] = sealed['metadata']
     images.append({'name': 'KernelSeed', 'source': str(window), 'format': 'raw', 'raw_bytes': window.stat().st_size,
                    'sha256': digest(window)})
     total = storage_manifest(images, out)
@@ -442,5 +672,11 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
                                    [hardware_source(spec['source']), DEVICE/'dts/marble.dts', roots['soc'] / 'dts/sm7475.dtsi']}, 'runtime_report': str(runtime_dir / 'report.json'),
               'system_product': profile['ipsw']['product'], 'ui_identity': identity_profile,
               'system_build': SYSTEM['build'], 'slpi_bytes': slpi.stat().st_size}
+    if sealed:
+        report.update(sealed_volume_metadata=sealed['metadata'],
+                      sealed_volume_metadata_sha256=digest(Path(sealed['metadata'])),
+                      sealed_root_hash=sealed['root_hash'],
+                      sealed_snapshot_name=sealed['snapshot_name'],
+                      sealed_image_sha256=SYSTEM['images']['OS']['sealed']['sha256'])
     save(destination / 'image.json', report)
     print(boot)
