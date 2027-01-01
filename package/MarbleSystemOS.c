@@ -28,6 +28,9 @@ extern int native_marble_setup_policy(proc_t, user_addr_t);
 extern void native_marble_ls_store_rebuild(proc_t, user_addr_t);
 extern int native_marble_metal_prepare(proc_t, user_addr_t);
 extern volatile int native_bindfs_boot_mount;
+extern vnode_t native_bindfs_boot_lowerrootvp;
+extern thread_t native_bindfs_boot_thread;
+extern void IOLog(const char *, ...);
 /* CoreEntitlements retains its 16 KiB allocation and stack-window ABI. */
 __attribute__((used)) const unsigned int native_ios18_ce_page_shift = 14;
 __attribute__((used)) const unsigned int native_ios27_ce_page_shift = 14;
@@ -152,10 +155,10 @@ void native_marble_ui_exit(proc_t process, const char *name, uint32_t reason_nam
             uint32_t magic = 0;
             if (!copyin(main_image, &magic, sizeof(magic)) && magic == 0xfeedfacf &&
                 pc >= main_image && pc - main_image < 0x1000000)
-                printf("[bluetooth] daemon exit signal=%llu image_offset=%llx\n", reason_code, pc - main_image);
+                IOLog("[bluetooth] daemon exit signal=%llu image_offset=%llx\n", reason_code, pc - main_image);
         }
     }
-    printf("MarbleUI: %s[%u] exit namespace=%u code=%llx pc=%llx\n", record->name,
+    IOLog("MarbleUI: %s[%u] exit namespace=%u code=%llx pc=%llx\n", record->name,
            record->pid, record->reason_namespace, record->reason_code, pc);
 }
 
@@ -177,10 +180,12 @@ static int preparePreboot(proc_t process, user_addr_t scratch)
     if ((error = copyout("bindfs", request.type, 7)) ||
         (error = copyout("/private/preboot", request.path, 17)) ||
         (error = copyout(paths[0], request.data, strlen(paths[0]) + 1))) return error;
-    native_bindfs_boot_mount = 1;
+    __atomic_store_n(&native_bindfs_boot_thread, current_thread(), __ATOMIC_RELEASE);
+    __atomic_store_n(&native_bindfs_boot_mount, 1, __ATOMIC_RELEASE);
     error = mount(process, &request, &result);
-    native_bindfs_boot_mount = 0;
-    printf("MarbleStorage: preboot bind mount returned %d\n", error);
+    __atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_bindfs_boot_thread, THREAD_NULL, __ATOMIC_RELEASE);
+    IOLog("MarbleStorage: preboot bind mount returned %d\n", error);
     return error;
 }
 
@@ -193,16 +198,17 @@ static int bindCryptex(proc_t process, user_addr_t scratch, const char *source, 
     if ((error = copyout("bindfs", request.type, 7)) ||
         (error = copyout(target, request.path, strlen(target) + 1)) ||
         (error = copyout(source, request.data, strlen(source) + 1))) return error;
-    native_bindfs_boot_mount = 1;
+    __atomic_store_n(&native_bindfs_boot_thread, current_thread(), __ATOMIC_RELEASE);
+    __atomic_store_n(&native_bindfs_boot_mount, 1, __ATOMIC_RELEASE);
     error = mount(process, &request, &result);
-    native_bindfs_boot_mount = 0;
-    printf("MarbleStorage: cryptex bind %s returned %d\n", target, error);
+    __atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&native_bindfs_boot_thread, THREAD_NULL, __ATOMIC_RELEASE);
+    IOLog("MarbleStorage: cryptex bind %s returned %d\n", target, error);
     return error;
 }
 
 volatile int marble_app_union_status = -1;
 volatile unsigned marble_app_union_visible;
-vnode_t native_bindfs_boot_lowerrootvp = NULLVP;
 
 static vnode_t captureStagedAppsRoot(void)
 {
@@ -227,11 +233,13 @@ static void publishSystemApps(proc_t process, user_addr_t scratch, vnode_t stage
     if (!error) error = copyout("/private/var/staged_system_apps", request.data, sizeof("/private/var/staged_system_apps"));
     int32_t result = 0;
     if (!error) {
-        native_bindfs_boot_lowerrootvp = staged_root;
-        native_bindfs_boot_mount = 1;
+        __atomic_store_n(&native_bindfs_boot_lowerrootvp, staged_root, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_thread, current_thread(), __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_mount, 1, __ATOMIC_RELEASE);
         error = mount(process, &request, &result);
-        native_bindfs_boot_mount = 0;
-        native_bindfs_boot_lowerrootvp = NULLVP;
+        __atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_thread, THREAD_NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_lowerrootvp, NULLVP, __ATOMIC_RELEASE);
     }
     if (staged_root && vnode_getwithref(staged_root) == 0) {
         vnode_rele(staged_root);
@@ -255,7 +263,7 @@ static void publishSystemApps(proc_t process, user_addr_t scratch, vnode_t stage
             }
         }
     }
-    printf("MarbleApps: sealed Applications union status=%d visible=%x fs=%s\n", error, marble_app_union_visible, app_fs);
+    IOLog("MarbleApps: sealed Applications union status=%d visible=%x fs=%s\n", error, marble_app_union_visible, app_fs);
 }
 
 void native_marble_storage_register_data(mount_t data)
@@ -352,7 +360,7 @@ void native_marble_storage_getattr(mount_t mp, struct vfs_attr *result, vfs_cont
     }
     marble_storage_capacity[6] = data_bsize * actual.f_blocks;
     if (__atomic_fetch_add(&marble_storage_capacity[1], 1, __ATOMIC_RELAXED) == 0)
-        printf("MarbleStorage: capacity system=%llu data=%llu avail=%llu free=%llu bytes\n",
+        IOLog("MarbleStorage: capacity system=%llu data=%llu avail=%llu free=%llu bytes\n",
                (unsigned long long)raw, (unsigned long long)marble_storage_capacity[4],
                (unsigned long long)marble_storage_capacity[5], (unsigned long long)marble_storage_capacity[7]);
 }
@@ -380,7 +388,7 @@ static int prepareData(proc_t process, user_addr_t scratch, vnode_t *staged_root
         (error = copyout(path, spec, strlen(path) + 1)) ||
         (error = copyout(payload, request.data, sizeof(payload)))) return error;
     error = mount(process, &request, &result);
-    printf("MarbleStorage: Data mount %s returned %d\n", path, error);
+    IOLog("MarbleStorage: Data mount %s returned %d\n", path, error);
     if (error) return error;
     vnode_t data_root = NULLVP;
     error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
@@ -409,10 +417,13 @@ int native_marble_prepare_systemos(proc_t process, user_addr_t scratch, user_add
     vnode_t staged_root = NULLVP;
     int error = prepareData(process, scratch, &staged_root);
     if (!error) error = preparePreboot(process, scratch);
-    if (error) return error;
+    if (error) goto out;
     dev_t selected = NODEV;
     char path[64] = {0};
-    if (!native_root_block_volume_device(uuid, &selected, path, sizeof(path))) return ENOENT;
+    if (!native_root_block_volume_device(uuid, &selected, path, sizeof(path))) {
+        error = ENOENT;
+        goto out;
+    }
     user64_addr_t spec = scratch + 0x160;
     uint8_t payload[0x150] = {0};
     uint64_t flags = MNT_RDONLY;
@@ -429,13 +440,13 @@ int native_marble_prepare_systemos(proc_t process, user_addr_t scratch, user_add
     if ((error = copyout("apfs", request.type, 5)) ||
         (error = copyout(mountpoint, request.path, strlen(mountpoint) + 1)) ||
         (error = copyout(path, spec, strlen(path) + 1)) ||
-        (error = copyout(payload, request.data, sizeof(payload)))) return error;
+        (error = copyout(payload, request.data, sizeof(payload)))) goto out;
     error = mount(process, &request, &result);
-    printf("MarbleStorage: SystemOS mount %s returned %d\n", path, error);
-    if (error) return error;
+    IOLog("MarbleStorage: SystemOS mount %s returned %d\n", path, error);
+    if (error) goto out;
     vnode_t mounted_root = NULLVP;
     error = vnode_lookup(mountpoint, 0, &mounted_root, vfs_context_current());
-    if (error) return error;
+    if (error) goto out;
     mount_t mounted = vnode_mount(mounted_root);
     device_vnode = vfs_devvp(mounted);
     dev_t actual = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
@@ -444,18 +455,25 @@ int native_marble_prepare_systemos(proc_t process, user_addr_t scratch, user_add
         !strcmp(vfs_statfs(mounted)->f_fstypename, "apfs") && native_root_block_cache_authorized(actual);
     vnode_put(mounted_root);
     if (!accepted || !native_root_block_authorized(root_device) ||
-        !(vfs_flags(mounted) & MNT_UNION) || vnode_mountedhere(original_root) != mounted) return EAUTH;
+        !(vfs_flags(mounted) & MNT_UNION) || vnode_mountedhere(original_root) != mounted) {
+        error = EAUTH;
+        goto out;
+    }
     error = bindCryptex(process, scratch, "/System", "/private/preboot/Cryptexes/OS/System");
     if (!error) error = bindCryptex(process, scratch, "/usr", "/private/preboot/Cryptexes/OS/usr");
-    if (error) return error;
+    if (error) goto out;
     vnode_t cache = NULLVP;
     error = vnode_lookup("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e", 0,
                          &cache, vfs_context_current());
-    if (error) return error;
+    if (error) goto out;
     int cache_visible = vnode_mount(cache) == mounted;
     vnode_put(cache);
-    if (!cache_visible) return EAUTH;
+    if (!cache_visible) {
+        error = EAUTH;
+        goto out;
+    }
     publishSystemApps(process, scratch, staged_root);
+    staged_root = NULLVP;
     if (!marble_app_union_status) native_marble_ls_store_rebuild(process, scratch);
     error = sheng_boot_watchdog_policy(process, scratch);
     if (error) return error;
@@ -480,6 +498,12 @@ int native_marble_prepare_systemos(proc_t process, user_addr_t scratch, user_add
     if (error) return error;
     dyld_flags |= UINT64_C(8);
     commpage_update_dyld_flags(dyld_flags);
-    printf("MarbleStorage: SystemOS resident policy accepted, dyld flags %llx\n", dyld_flags);
+    IOLog("MarbleStorage: SystemOS resident policy accepted, dyld flags %llx\n", dyld_flags);
     return 0;
+out:
+    if (staged_root && vnode_getwithref(staged_root) == 0) {
+        vnode_rele(staged_root);
+        vnode_put(staged_root);
+    }
+    return error;
 }

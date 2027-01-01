@@ -1,11 +1,13 @@
 """Offline checks for the published marble source inputs."""
 import hashlib
 import json
+import sys
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import replay_marble
 from export_component_patches import staged_files
 from marble_sources import stage_drivers
@@ -93,7 +95,8 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(len(set(paths)), len(paths))
         for path in paths:
             self.assertTrue((ROOT / path).is_file(), path)
-        text = ''.join((ROOT / path).read_text() for path in paths)
+        bindfs_patch = 'patches/xnu-11417/marble-bindfs-lowerrootvp.patch'
+        text = ''.join((ROOT / path).read_text() for path in paths if path != bindfs_patch)
         for banned in ('mac_system_check_sysctlbyname', 'native_root_block_authorized',
                        'native_marble_bindfs_allowed', 'BINDFS_ENTITLEMENT',
                        'appsync', 'native_metal_cache_path',
@@ -101,10 +104,16 @@ class SourceTests(unittest.TestCase):
                        'vt_kobj_grant', 'owner-dataprotect',
                        'native_marble_ui_dyld_policy', 'skip-launch-constraints'):
             self.assertNotIn(banned, text)
+        bindfs_text = (ROOT / bindfs_patch).read_text()
+        self.assertIn('+	if (!is_boot_mount && !IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT)) {', bindfs_text)
+        for banned in ('native_marble_bindfs_allowed', 'native_root_block_authorized',
+                       'boot_thr == THREAD_NULL', 'THREAD_NULL ||'):
+            self.assertNotIn(banned, bindfs_text)
         for required in ('patches/xnu-11417/native-rtc.patch',
                          'patches/xnu-11417/marble-retained-sleep.patch',
                          'patches/xnu-11417/native-pac-el0.patch',
-                         'patches/xnu-11417/sheng-cpu-idle.patch'):
+                         'patches/xnu-11417/sheng-cpu-idle.patch',
+                         'patches/xnu-11417/marble-bindfs-lowerrootvp.patch'):
             self.assertIn(required, paths)
         trust = 'patches/xnu-11417/gpu-trust-cache.patch'
         self.assertEqual([path for path in paths

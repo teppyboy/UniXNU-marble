@@ -1,0 +1,132 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2d00432b..9d2b7219 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8189,6 +8189,7 @@ char native_owner_data_device_path[64];
+  * records its status. The backing directories are owner Data (not an authenticated immutable volume); code in them still has to
+  * pass AMFI through the loaded trust cache. */
+ extern volatile int native_bindfs_boot_mount;
++extern thread_t native_bindfs_boot_thread;
+ volatile int native_gpu_addon_stage = 0;
+ volatile int native_gpu_addon_status = -1;
+ volatile int native_gpu_addon2_stage = 0;
+@@ -8218,9 +8219,11 @@ native_gpu_addon_mount(proc_t p, user_addr_t scratch, user_addr_t offset, const
+ 		*status = error;
+ 		return;
+ 	}
+-	native_bindfs_boot_mount = 1;
++	__atomic_store_n(&native_bindfs_boot_thread, current_thread(), __ATOMIC_RELEASE);
++	__atomic_store_n(&native_bindfs_boot_mount, 1, __ATOMIC_RELEASE);
+ 	error = mount(p, &request, &result);
+-	native_bindfs_boot_mount = 0;
++	__atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&native_bindfs_boot_thread, THREAD_NULL, __ATOMIC_RELEASE);
+ 	if (error) {
+ 		*status = error;
+ 		return;
+@@ -8491,9 +8494,11 @@ native_cryptex_os_bind(proc_t p, user_addr_t scratch, const char *source, const
+ 	    (error = copyout(source, request.data, strlen(source) + 1))) {
+ 		return error;
+ 	}
+-	native_bindfs_boot_mount = 1;
++	__atomic_store_n(&native_bindfs_boot_thread, current_thread(), __ATOMIC_RELEASE);
++	__atomic_store_n(&native_bindfs_boot_mount, 1, __ATOMIC_RELEASE);
+ 	error = mount(p, &request, &result);
+-	native_bindfs_boot_mount = 0;
++	__atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&native_bindfs_boot_thread, THREAD_NULL, __ATOMIC_RELEASE);
+ 	return error;
+ }
+ static void
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 646bd330..0f41be68 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -68,6 +68,7 @@
+ #include <sys/mount_internal.h>
+ #include <sys/namei.h>
+ #include <sys/proc.h>
++#include <kern/thread.h>
+ #include <sys/vnode.h>
+ #include <sys/vnode_internal.h>
+ #include <security/mac_internal.h>
+@@ -79,6 +80,8 @@
+ #include "bindfs.h"
+ 
+ volatile int native_bindfs_boot_mount = 0;
++vnode_t native_bindfs_boot_lowerrootvp = NULLVP;
++thread_t native_bindfs_boot_thread = THREAD_NULL;
+ 
+ static uint64_t
+ bindfs_fnv1a64(const char *prefix, const char *str)
+@@ -191,7 +194,9 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 
+ 	/* check entitlement; the boot-time addon mount (kern_exec.c native_gpu_addon_prepare) runs before any
+ 	 * entitled process exists and sets this flag around its own mount() call only */
+-	if (!native_bindfs_boot_mount && !IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT)) {
++	int is_boot_mount = __atomic_load_n(&native_bindfs_boot_mount, __ATOMIC_ACQUIRE) &&
++	    __atomic_load_n(&native_bindfs_boot_thread, __ATOMIC_ACQUIRE) == current_thread();
++	if (!is_boot_mount && !IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT)) {
+ 		return EPERM;
+ 	}
+ 
+@@ -212,10 +217,23 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 		goto error;
+ 	}
+ 
+-	error = vnode_lookup(data, 0, &lowerrootvp, ctx);
+-	if (error) {
+-		BINDFSERROR("lookup of %s failed error: %d\n", data, error);
+-		goto error;
++	vnode_t boot_vp = is_boot_mount
++	    ? __atomic_load_n(&native_bindfs_boot_lowerrootvp, __ATOMIC_ACQUIRE)
++	    : NULLVP;
++	if (boot_vp != NULLVP) {
++		lowerrootvp = boot_vp;
++		error = vnode_getwithref(lowerrootvp);
++		if (error) {
++			lowerrootvp = NULL;
++			BINDFSERROR("boot lowerrootvp getwithref failed error: %d\n", error);
++			goto error;
++		}
++	} else {
++		error = vnode_lookup(data, 0, &lowerrootvp, ctx);
++		if (error) {
++			BINDFSERROR("lookup of %s failed error: %d\n", data, error);
++			goto error;
++		}
+ 	}
+ 
+ 	/* lowervrootvp has an iocount after vnode_lookup, drop that for a usecount.
+@@ -281,7 +299,7 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	sp->f_flags = flags;
+ 
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
+-	if (native_bindfs_boot_mount) {
++	if (is_boot_mount) {
+ 		xmp->bindm_flags |= BINDM_FORCE_ROOT;
+ 	}
+ 
+@@ -324,7 +342,7 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	sp->f_bsize  = bsize;
+ 	sp->f_iosize = iosize;
+ 	sp->f_blocks = blocks;
+-	if (native_bindfs_boot_mount) {
++	if (is_boot_mount) {
+ 		bindfs_stable_boot_fsid(mp);
+ 	}
+ 	sp->f_bfree  = bfree;
+@@ -345,9 +363,10 @@ error:
+ 		kfree_type(struct bind_mount, xmp);
+ 	}
+ 	if (lowerrootvp) {
+-		vnode_getwithref(lowerrootvp);
+-		vnode_rele(lowerrootvp);
+-		vnode_put(lowerrootvp);
++		if (vnode_getwithref(lowerrootvp) == 0) {
++			vnode_rele(lowerrootvp);
++			vnode_put(lowerrootvp);
++		}
+ 	}
+ 	if (vp) {
+ 		/* we made the root vnode but the mount is failed, so clean it up */

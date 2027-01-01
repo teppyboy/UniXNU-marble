@@ -9,6 +9,7 @@
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <kern/kalloc.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 volatile int marble_bb_overlay[4];
 #include <pexpert/device_tree.h>
@@ -47,6 +48,7 @@ boolean_t native_marble_haptics_vnode(vfs_context_t context, vnode_t vnode, stru
 }
 #include "display/AddonPaths.h"
 extern volatile int native_bindfs_boot_mount;
+extern thread_t native_bindfs_boot_thread;
 volatile int native_gpu_addon_stage = 0;
 volatile int native_gpu_addon_status = -1;
 volatile int native_gpu_addon2_stage = 0;
@@ -80,9 +82,11 @@ native_gpu_addon_mount_flags(int flags, proc_t p, user_addr_t scratch, user_addr
 		*status = error;
 		return;
 	}
-	native_bindfs_boot_mount = 1;
+	__atomic_store_n(&native_bindfs_boot_thread, current_thread(), __ATOMIC_RELEASE);
+	__atomic_store_n(&native_bindfs_boot_mount, 1, __ATOMIC_RELEASE);
 	error = mount(p, &request, &result);
-	native_bindfs_boot_mount = 0;
+	__atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&native_bindfs_boot_thread, THREAD_NULL, __ATOMIC_RELEASE);
 	if (error) {
 		*status = error;
 		return;
