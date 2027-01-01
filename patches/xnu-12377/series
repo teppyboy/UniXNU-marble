@@ -20,3 +20,5 @@ marble-swapin-io-bootarg.patch
 marble-security-init-void.patch
 # fix(xnu): enable CONFIG_UNION_MOUNTS in RELEASE for SystemOS and overlay mounts
 marble-union-mounts.patch
+# feat(xnu): expose security.mac.lockdown_mode_state_public for 24C101 libsystem_darwin
+marble-lockdown-mode-public.patch
