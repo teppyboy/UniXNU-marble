@@ -174,6 +174,11 @@ class GptPatchTests(unittest.TestCase):
         struct.pack_into('<QQ', entries, 32, 3107328, 30640122)
         return blocks, bytes(primary), bytes(backup), entries
 
+    def test_identity_accepts_a_slice_of_the_mutable_entry_table(self):
+        guid = bytes(range(16))
+        self.assertEqual(prepare_storage.device_identity(guid, 4096, 4096, 6, bytearray(guid)),
+                         prepare_storage.device_identity(guid, 4096, 4096, 6, guid))
+
     def test_gpt_region_size_follows_the_sector_size(self):
         self.assertEqual(prepare_storage.gpt_blocks(4096, 64 * 128), 4)
         self.assertEqual(prepare_storage.gpt_blocks(512, 64 * 128), 32)

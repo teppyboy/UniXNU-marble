@@ -19,7 +19,7 @@ LINUX_DATA = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le
 def device_identity(disk_guid, total_bytes, sector, userdata_first, userdata_guid):
     """Stable hash of the disk's own GPT identity; never printed in the clear."""
     text = (f'{uuid.UUID(bytes_le=disk_guid)} {total_bytes} {sector} '
-            f'{userdata_first} {uuid.UUID(bytes_le=userdata_guid)}')
+            f'{userdata_first} {uuid.UUID(bytes_le=bytes(userdata_guid))}')
     return hashlib.sha256(text.encode()).hexdigest()
 
 
