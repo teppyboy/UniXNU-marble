@@ -125,11 +125,15 @@ fastboot -s "$serial" reboot
 
 ### 首次安装系统卷
 
-以下命令创建并写入未加密 Data 卷和系统卷。首次安装写入会覆盖整个 `unixnu` 分区；中断后可按提示重试写入。
+以下命令构建并写入单容器双卷 APFS（密封 OS 卷 `role=0x1` 与未加密可写 Data 卷 `role=0x40` 共用 `disk1`）及 2 窗口 `SHNGROOT`（`SystemOS`、`KernelSeed`）。首次安装写入会覆盖整个 `unixnu` 分区；从旧 3 窗口布局迁移时显式传入 `--replace-layout`；中断后可按提示重试写入。
 
 ```sh
-python3 scripts/make_data_apfs.py --os-image outputs/UniXNU_marble/inputs/system/ipsw/141-82131-106.dmg --gib 64 --out data.img --json data.json
-python3 scripts/install_system.py --serial "$serial" --new-data data.img data.json
+python3 scripts/make_combined_apfs.py \
+  --os-image outputs/UniXNU_marble/inputs/system/ipsw/141-82131-106.sealed.dmg \
+  --template-os-image outputs/UniXNU_marble/inputs/system/ipsw/141-82131-106.dmg \
+  --gib 73 --uuid 1638291E-1779-42CC-BB9D-6C19D814759A \
+  --out combined.img --json combined.json
+python3 scripts/install_system.py --serial "$serial" --new-data combined.img combined.json --write
 ```
 
 ### 进入 OrangeFox
