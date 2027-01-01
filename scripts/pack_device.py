@@ -374,11 +374,17 @@ def read_report(path, **fields):
 
 
 def allow_unencrypted_data(tree):
-    """Allow the stock APFS check to mount unencrypted Data on this SEP-less port via /filesystems/DoNotUseSEP."""
+    """Allow the stock APFS check to mount unencrypted Data on this SEP-less port via /filesystems/DoNotUseSEP.
+
+    Also advertise /filesystems/e-apfs = 1 matching the reference D83AP ADT so keybagd's
+    MKBDeviceSupportsEnhancedAPFS() matches the target APFS container role model.
+    """
     _, nodes = tree
     if any(props['name'] == b'filesystems\0' for props, _ in nodes):
         raise ValueError('ADT already has a filesystems node')
-    nodes.append(({'name': b'filesystems\0', 'DoNotUseSEP': (1).to_bytes(4, 'little')}, []))
+    nodes.append(({'name': b'filesystems\0',
+                   'DoNotUseSEP': (1).to_bytes(4, 'little'),
+                   'e-apfs': (1).to_bytes(4, 'little')}, []))
 
 
 def pack(kernel, runtime_dir, destination, *, bluetooth=False):

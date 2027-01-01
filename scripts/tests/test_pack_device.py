@@ -18,6 +18,7 @@ class UnencryptedDataFlag(unittest.TestCase):
         self.assertEqual(end, len(raw))
         node = next(props for props, _ in parsed[1] if props['name'] == b'filesystems\0')
         self.assertEqual(node['DoNotUseSEP'], (1).to_bytes(4, 'little'))
+        self.assertEqual(node['e-apfs'], (1).to_bytes(4, 'little'))
         with self.assertRaises(ValueError):
             pack_device.allow_unencrypted_data(tree)
 
