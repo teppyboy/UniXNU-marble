@@ -19,7 +19,7 @@ def compile_driver(hal, ios, mac):
         for name in ('AudioServerPlugIn.h', 'AudioHardware.h', 'AudioHardwareBase.h'):
             (headers / name).symlink_to(mac / 'System/Library/Frameworks/CoreAudio.framework/Headers' / name)
         subprocess.run(['xcrun', 'clang', '-target', IOS_TARGET, '-isysroot', ios,
-            '-DMARBLE_CELLULAR=1',
+            '-DMARBLE_CELLULAR=1', '-DMARBLE_VIRTUAL_ACTUATOR=1',
             '-I', temporary, '-I', str(DEVICE / 'package'), '-O2', '-g0', '-Wall', '-Wextra', '-Werror',
             '-bundle', '-fvisibility=hidden',
             '-framework', 'CoreFoundation',
