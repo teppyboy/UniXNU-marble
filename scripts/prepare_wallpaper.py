@@ -30,8 +30,9 @@ def wallpaper_resources(ios_root, identity, cache):
         if path.suffix.upper() == '.HEIC':
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             titanium = 'Titanium-D83-D84.wallpaperCollection' in path.parts
-            # Fit the native Titanium layers to marble's 2x compositor. Use
-            # JPEG only for opaque backgrounds, preserving alpha in PNGs.
+            # Keep the native Titanium layers capped at 1704px on marble's 3x
+            # compositor (see commit 75720d00). Use JPEG only for opaque
+            # backgrounds, preserving alpha in PNGs.
             opaque = titanium and path.stem in ('AOD', 'HOME', 'LOCK', 'AOD_to_LOCK_One', 'AOD_to_LOCK_Two')
             suffix = '.jpg' if opaque else '.png'
             limit = min(round(layout['logical_height'] * display['scale']), 1704) if titanium else 0
