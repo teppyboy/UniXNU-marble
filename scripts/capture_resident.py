@@ -534,6 +534,17 @@ def capture(channel, kernel, output, data_snapshot=False):
         for name in ('_native_adsp_stats', '_native_battery_stats', '_native_charger_stats', '_native_qrtr_stats'):
             if name in symbols:
                 result[name[1:]] = list(struct.unpack('<16i', memory.read(symbols[name], 64)))
+        # Sleep/wake and thermal counters (sizes match the kernel declarations).
+        for name, count, kind in (('_marble_cpu_thermal_diag', 24, 'I'),
+                                  ('_marble_cpu_thermal_safety_diag', 8, 'I'),
+                                  ('_marble_thermal_now', 5, 'i'),
+                                  ('_marble_system_sleep', 32, 'Q'),
+                                  ('_marble_system_sleep_wait', 8, 'Q'),
+                                  ('_marble_wifi_retained_batch', 3, 'Q'),
+                                  ('_marble_wake_deadline', 1, 'Q')):
+            if name in symbols:
+                result[name[1:]] = list(struct.unpack('<' + kind * count,
+                    memory.read(symbols[name], count * struct.calcsize(kind))))
         if '_native_marble_wifi_stats' in symbols:
             result['wifi'] = dict(zip(
                 ('stage', 'error', 'rail_mask', 'tcs_status', 'gdsc', 'halted_clocks',
