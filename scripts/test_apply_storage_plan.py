@@ -35,10 +35,10 @@ def entry(name, start, end, guid):
     return bytes(data)
 
 
-def header(lba, other, entry_lba, table_crc):
+def header(lba, other, entry_lba, table_crc, disk_guid=DISK_GUID):
     data = bytearray(SECTOR)
     struct.pack_into('<8sIIIIQQQQ16sQIII', data, 0, b'EFI PART', 0x10000, 92, 0, 0,
-                     lba, other, FIRST_USABLE, LAST_USABLE, DISK_GUID.bytes_le,
+                     lba, other, FIRST_USABLE, LAST_USABLE, disk_guid.bytes_le,
                      entry_lba, COUNT, WIDTH, table_crc)
     struct.pack_into('<I', data, 16, zlib.crc32(data[:92]))
     return bytes(data)
@@ -54,25 +54,34 @@ def base_table():
     return table + bytes(COUNT * WIDTH - len(table))
 
 
-def gpt_bytes(table):
+def gpt_bytes(table, disk_guid=DISK_GUID):
     padded = table + bytes(BLOCKS * SECTOR - len(table))
     mbr = bytearray(SECTOR)
     mbr[446 + 4] = 0xee
     mbr[510:512] = b'\x55\xaa'
-    primary = (bytes(mbr) + header(1, TOTAL_SECTORS - 1, 2, zlib.crc32(table)) + padded)
-    backup = padded + header(TOTAL_SECTORS - 1, 1, TOTAL_SECTORS - 1 - BLOCKS, zlib.crc32(table))
+    primary = (bytes(mbr) + header(1, TOTAL_SECTORS - 1, 2, zlib.crc32(table), disk_guid) + padded)
+    backup = (padded + header(TOTAL_SECTORS - 1, 1, TOTAL_SECTORS - 1 - BLOCKS,
+                              zlib.crc32(table), disk_guid))
     return primary, backup
 
 
 class Synthetic:
     """A sparse disk image with the measured marble GPT geometry and a plan for it."""
 
-    def __init__(self, root, disk_guid=DISK_GUID, size_gib=80, mode='dual'):
+    def __init__(self, root, disk_guid=DISK_GUID, size_gib=80, mode='dual', start='android'):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.image = self.root / 'disk.img'
         table = base_table()
-        primary, backup = gpt_bytes(table)
+        primary, backup = gpt_bytes(table, disk_guid)
+        if start == 'dual':
+            dual = prepare_storage.plan_allocation(
+                USERDATA_FIRST, USERDATA_LAST, USERDATA_LAST, size_gib, OLD_BLOCKS, 512, MINIMUM)
+            entries = bytearray(table)
+            primary, backup = prepare_storage.patch_gpt(
+                primary, backup, SECTOR, entries, 32, 33,
+                dual['userdata_new_last'], dual['unixnu_first'], dual['unixnu_last'], True)
+            table = bytes(entries)
         with self.image.open('wb') as stream:
             stream.truncate(TOTAL_BYTES)
             stream.seek(0)
@@ -89,10 +98,12 @@ class Synthetic:
                 plan['userdata_new_last'], plan['unixnu_first'], plan['unixnu_last'], True)
             plan.update(f2fs_old_blocks=OLD_BLOCKS, f2fs_new_blocks=plan['f2fs_new_blocks'])
         else:
+            userdata_end = struct.unpack_from('<Q', table, 32 * 128 + 40)[0]
             plan = prepare_storage.plan_ios_only(
-                USERDATA_FIRST, USERDATA_LAST, USERDATA_LAST, MINIMUM)
+                USERDATA_FIRST, userdata_end, USERDATA_LAST, MINIMUM)
             new_primary, new_backup = prepare_storage.patch_gpt_ios_only(
-                primary, backup, SECTOR, entries, 32, None, USERDATA_FIRST, USERDATA_LAST)
+                primary, backup, SECTOR, entries, 32, 33 if start == 'dual' else None,
+                USERDATA_FIRST, USERDATA_LAST)
         plan.update(
             sector=SECTOR, total_bytes=TOTAL_BYTES, gpt_blocks=BLOCKS,
             gpt_backup_lba=TOTAL_SECTORS - 1 - BLOCKS, minimum_bytes=MINIMUM,
@@ -172,11 +183,19 @@ class ApplierTests(unittest.TestCase):
                                      synthetic.backup_path, confirm)
         return out.getvalue()
 
-    def run_restore(self, disk, synthetic=None, confirm=True):
+    def run_restore(self, disk, synthetic=None, confirm=True, force=False):
         synthetic = synthetic or self.synthetic
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            apply_storage_plan.restore(disk, synthetic.backup_path, SECTOR, TOTAL_BYTES, confirm)
+            apply_storage_plan.restore(disk, synthetic.backup_path, SECTOR, TOTAL_BYTES,
+                                       confirm, force)
         return out.getvalue()
+
+    def tear(self, synthetic, copy):
+        """Blank one GPT header, as a torn write would."""
+        offset = SECTOR if copy == 'primary' else TOTAL_BYTES - SECTOR
+        with synthetic.image.open('r+b') as stream:
+            stream.seek(offset)
+            stream.write(bytes(SECTOR))
 
     def test_dry_run_lists_every_write_and_changes_nothing(self):
         out = self.run_apply(self.open_disk(), confirm=False)
@@ -337,6 +356,96 @@ class ApplierTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unixnu size differs from the plan'):
             apply_storage_plan.apply(self.open_disk(ios), plan, files, SECTOR, TOTAL_BYTES,
                                      ios.backup_path, True)
+
+    def test_restore_refuses_a_backup_from_another_disk(self):
+        first = Synthetic(self.tmp.name + '/diskA')
+        second = Synthetic(self.tmp.name + '/diskB', disk_guid=uuid.UUID(int=9))
+        self.run_apply(self.open_disk(first), first)
+        before = second.read(0, len(second.primary))
+        with self.assertRaisesRegex(ValueError, 'belongs to another disk'):
+            apply_storage_plan.restore(self.open_disk(second), first.backup_path,
+                                       SECTOR, TOTAL_BYTES, True)
+        self.assertEqual(second.read(0, len(second.primary)), before)
+
+    def test_restore_refuses_a_foreign_backup_when_one_copy_is_torn(self):
+        first = Synthetic(self.tmp.name + '/diskA')
+        self.run_apply(self.open_disk(first), first)
+        for copy in ('primary', 'backup'):
+            with self.subTest(copy=copy):
+                target = Synthetic(self.tmp.name + '/diskB-' + copy, disk_guid=uuid.UUID(int=9))
+                self.tear(target, copy)
+                before = target.read(0, len(target.primary))
+                with self.assertRaisesRegex(ValueError, 'belongs to another disk'):
+                    apply_storage_plan.restore(self.open_disk(target), first.backup_path,
+                                               SECTOR, TOTAL_BYTES, True)
+                self.assertEqual(target.read(0, len(target.primary)), before)
+
+    def test_restore_repairs_one_torn_copy_with_the_right_backup(self):
+        self.run_apply(self.open_disk())
+        for copy in ('primary', 'backup'):
+            with self.subTest(copy=copy):
+                self.tear(self.synthetic, copy)
+                self.run_restore(self.open_disk())
+                self.assertEqual(self.synthetic.read(0, len(self.synthetic.primary)),
+                                 self.synthetic.primary)
+                self.assertEqual(self.synthetic.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR,
+                                                     len(self.synthetic.backup)),
+                                 self.synthetic.backup)
+
+    def test_restore_refuses_both_copies_torn_without_force(self):
+        self.run_apply(self.open_disk())
+        self.tear(self.synthetic, 'primary')
+        self.tear(self.synthetic, 'backup')
+        torn = self.synthetic.read(0, len(self.synthetic.primary))
+        with self.assertRaisesRegex(ValueError, 'neither live GPT copy is valid'):
+            self.run_restore(self.open_disk())
+        self.assertEqual(self.synthetic.read(0, len(self.synthetic.primary)), torn)
+        self.run_restore(self.open_disk(), force=True)
+        self.assertEqual(self.synthetic.read(0, len(self.synthetic.primary)),
+                         self.synthetic.primary)
+
+    def test_force_restore_requires_restore(self):
+        with self.assertRaisesRegex(ValueError, '--force-restore requires --restore'):
+            apply_storage_plan.parse_args(['--cache', 'x', '--image', 'y', '--force-restore'])
+
+    def test_rollback_from_dual_restores_the_android_layout(self):
+        self.run_apply(self.open_disk())
+        self.run_restore(self.open_disk())
+        primary = self.synthetic.read(0, len(self.synthetic.primary))
+        backup = self.synthetic.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR,
+                                     len(self.synthetic.backup))
+        self.assertEqual(primary, self.synthetic.primary)
+        self.assertEqual(backup, self.synthetic.backup)
+        gpt = apply_storage_plan.GPT(primary, backup, SECTOR, TOTAL_SECTORS)
+        self.assertEqual([e['name'] for e in gpt.entries].count('unixnu'), 0)
+        user = next(e for e in gpt.entries if e['name'] == 'userdata')
+        self.assertEqual((user['start'], user['end']), (USERDATA_FIRST, USERDATA_LAST))
+
+    def test_rollback_from_ios_only_restores_the_android_layout(self):
+        ios = Synthetic(self.synthetic.root / 'ios-rb', mode='ios-only')
+        self.run_apply(self.open_disk(ios), ios)
+        self.run_restore(self.open_disk(ios), ios)
+        self.assertEqual(ios.read(0, len(ios.primary)), ios.primary)
+        self.assertEqual(ios.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR, len(ios.backup)),
+                         ios.backup)
+
+    def test_rollback_to_android_after_dual_then_ios_only(self):
+        ios = Synthetic(self.synthetic.root / 'dual-then-ios', mode='ios-only', start='dual')
+        self.run_apply(self.open_disk(ios), ios)
+        primary = ios.read(0, len(ios.new_primary))
+        gpt = apply_storage_plan.GPT(primary, ios.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR,
+                                                       len(ios.new_backup)), SECTOR, TOTAL_SECTORS)
+        names = [e['name'] for e in gpt.entries]
+        self.assertEqual(names.count('unixnu'), 1)
+        self.assertEqual(names.count('userdata'), 0)
+        self.assertEqual(names.count('super'), 1)
+        self.run_restore(self.open_disk(ios), ios)
+        restored = ios.read(0, len(ios.primary))
+        self.assertEqual(restored, ios.primary)
+        self.assertEqual(
+            apply_storage_plan.GPT(restored, ios.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR,
+                                                      len(ios.backup)), SECTOR, TOTAL_SECTORS).entries,
+            apply_storage_plan.GPT(ios.primary, ios.backup, SECTOR, TOTAL_SECTORS).entries)
 
     def test_main_is_a_dry_run_by_default(self):
         out = io.StringIO()

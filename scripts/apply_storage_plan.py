@@ -13,7 +13,8 @@ from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(DEVICE / 'shared/source/scripts'))
-from dual_sys.gpt import GPT, header as gpt_header, require  # noqa: E402
+from dual_sys.gpt import GPT, require  # noqa: E402
+from dual_sys.gpt import header as gpt_header  # noqa: E402
 from prepare_storage import device_identity  # noqa: E402
 
 PLAN_FILES = ('sda_gpt_primary.bin', 'sda_gpt_backup.bin',
@@ -328,11 +329,50 @@ def apply(disk, plan, files, sector, total_bytes, backup_path, confirm):
     print('Verified: backup GPT, primary GPT and the disk identity match the plan.')
 
 
-def restore(disk, backup_path, sector, total_bytes, confirm):
+def check_restore_target(disk, original, sector, total_bytes, force=False):
+    """The backup must come from this disk, not from another unit of the same size.
+
+    Each live copy is checked on its own: one torn write must not hide a foreign disk.
+    """
+    total_sectors = total_bytes // sector
+    blocks = original.h['blocks']
+    primary_offset, primary_len, backup_offset, backup_len = gpt_regions(blocks, sector, total_sectors)
+    live_primary = disk.read(primary_offset, primary_len)
+    live_backup = disk.read(backup_offset, backup_len)
+    valid = 0
+    for name, raw, lba in (('primary', live_primary[sector:2 * sector], 1),
+                           ('backup', live_backup[-sector:], total_sectors - 1)):
+        try:
+            h = gpt_header(raw, sector, lba, total_sectors)
+        except ValueError:
+            continue
+        valid += 1
+        for key in ('guid', 'first', 'last', 'count', 'blocks'):
+            require(h[key] == original.h[key],
+                    f'live {name} GPT belongs to another disk or geometry; backup refused')
+    if valid == 0:
+        require(force, 'neither live GPT copy is valid; restore with --force-restore to overwrite it')
+        return
+    try:
+        live = GPT(live_primary, live_backup, sector, total_sectors)
+    except ValueError:
+        return  # copies disagree; the headers matched, so restoring the backup is the repair
+    saved = next((e for e in original.entries if e['name'] == 'userdata'), None)
+    if saved is None:
+        raise ValueError('backup has no userdata partition')
+    live_user = next((e for e in live.entries if e['name'] == 'userdata'), None)
+    if live_user is not None:
+        require(live_user['start'] == saved['start'] and live_user['guid'] == saved['guid'],
+                'userdata identity differs from the backup')
+
+
+def restore(disk, backup_path, sector, total_bytes, confirm, force=False):
     primary, backup = read_backup(backup_path, total_bytes, sector)
     blocks = gpt_header(primary[sector:2 * sector], sector, 1, total_bytes // sector)['blocks']
     primary_offset, primary_len, backup_offset, backup_len = gpt_regions(
         blocks, sector, total_bytes // sector)
+    original = GPT(primary, backup, sector, total_bytes // sector)
+    check_restore_target(disk, original, sector, total_bytes, force)
     writes = [(backup_offset, backup, 'backup GPT'), (primary_offset, primary, 'primary GPT')]
     describe(writes)
     if not confirm:
@@ -353,10 +393,13 @@ def parse_args(argv=None):
     parser.add_argument('--mapped', type=Path, help='decrypted userdata block device to check F2FS')
     parser.add_argument('--confirm', action='store_true', help='really write; without it this is a dry run')
     parser.add_argument('--restore', action='store_true', help='write the backup regions back')
+    parser.add_argument('--force-restore', action='store_true',
+                        help='restore even when neither live GPT copy is readable (the disk cannot be identified)')
     args = parser.parse_args(argv)
     require(args.image is not None or args.serial is not None, 'choose --image or --serial')
     require(args.image is None or args.serial is None, 'choose only one of --image and --serial')
     require(not args.restore or args.backup is not None, '--restore requires --backup PATH')
+    require(not args.force_restore or args.restore, '--force-restore requires --restore')
     return args
 
 
@@ -376,7 +419,7 @@ def main(argv=None):
         try:
             require(disk.total_bytes == total_bytes, 'disk size differs from the plan')
             if args.restore:
-                restore(disk, args.backup, sector, total_bytes, args.confirm)
+                restore(disk, args.backup, sector, total_bytes, args.confirm, args.force_restore)
             else:
                 if args.mapped is not None and plan.get('mode', 'dual') == 'dual':
                     check_f2fs(ImageDisk(args.mapped, total_bytes, sector) if args.image is not None
