@@ -53,7 +53,7 @@ def stage_xigua(qcom, out):
 def prepare_bridge(qcom, out):
     # The board still consumes xigua audio/IMS and SM7475 IPA headers.
     stage_xigua(qcom, out)
-    source = Path(os.environ.get('MARBLE_SDX70', ROOT.parents[1] / 'work/upstream/QcomSdx70Baseband'))
+    source = Path(os.environ.get('MARBLE_SDX70', WORKSPACE / 'work/upstream/QcomSdx70Baseband'))
     # Export the exact fuxi integration revision, independent of checkout state.
     # Keep the upstream relative includes and isolate them from board headers.
     tree = out / 'marble-sdx'
