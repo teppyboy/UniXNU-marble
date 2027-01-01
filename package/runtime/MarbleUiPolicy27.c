@@ -78,14 +78,19 @@ const char *native_marble_cellular_text_fixup(unsigned index)
         "dyld_shared_cache_arm64e.34,6ac542c,ea02621e0803621e,ea02629e0803629e",
         "dyld_shared_cache_arm64e.34,6b0ddbc,0900621e,0900629e",
 #endif
-        /* LCSCaptureApplicationMonitor metadata changes: its own bundle ID is
+#ifndef MARBLE_CACHE_24C101
+        /* 24B119 LCSCaptureApplicationMonitor metadata changes: its own bundle ID is
          * already inserted. The else-branch retains the optional container
          * dictionary's allKeys and hands it to _updateTCCMonitorForBundle-
          * Identifiers:. When the container is absent the getter yields nil;
          * skip the matched retain/update/release window, borrowing the +0
          * value and landing on the same continuation as the tbnz skip. */
         "dyld_shared_cache_arm64e.59,76ae0e4,c7be1894f80300aae00316aae20318aac75b1894f6be1894,c00000b4f80300aae00316aae20318aac75b18941f2003d5",
+#endif
     };
+    unsigned count = sizeof(entries) / sizeof(entries[0]);
+    if (index < count) return entries[index];
+#ifndef MARBLE_CACHE_24C101
     // These seven offline responses suppress the system call list, refresh
     // and SpringBoard state. A live modem uses the original 24B119 code.
     static const char *const offline[] = {
@@ -100,8 +105,6 @@ const char *native_marble_cellular_text_fixup(unsigned index)
         "dyld_shared_cache_arm64e.36,6da0468,7f2303d5f657bda9f44f01a9,7f2303d5000080d2ff0f5fd6",
         "dyld_shared_cache_arm64e.36,6d9c590,7f2303d5f657bda9f44f01a9,7f2303d5000080d2ff0f5fd6",
     };
-    unsigned count = sizeof(entries) / sizeof(entries[0]);
-    if (index < count) return entries[index];
     unsigned modem = 0;
     PE_parse_boot_argn("marble-modem", &modem, sizeof(modem));
     if (modem != 1) {
@@ -109,6 +112,7 @@ const char *native_marble_cellular_text_fixup(unsigned index)
         if (index - count < extra) return offline[index - count];
         count += extra;
     }
+#endif
     unsigned audio = 0, haptics = 0;
     PE_parse_boot_argn("marble-audio", &audio, sizeof(audio));
     PE_parse_boot_argn("marble-haptics", &haptics, sizeof(haptics));
@@ -143,8 +147,13 @@ const char *native_marble_cellular_text_fixup(unsigned index)
             "dyld_shared_cache_arm64e.36,67d3fe8,0000000060e37641,00000000804f7241",
 #endif
         };
+#ifdef MARBLE_CACHE_24C101
+        _Static_assert((sizeof(entries)+sizeof(clock_entries))/sizeof(char *)<=32,
+                       "Marble policy exceeds CS_TEXT_FIXUP_MAX");
+#else
         _Static_assert((sizeof(entries)+sizeof(offline)+sizeof(clock_entries))/sizeof(char *)<=32,
                        "Marble policy exceeds CS_TEXT_FIXUP_MAX");
+#endif
         unsigned slot = index - count;
         if (slot < sizeof(clock_entries) / sizeof(clock_entries[0])) return clock_entries[slot];
     }
