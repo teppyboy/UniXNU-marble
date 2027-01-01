@@ -19,14 +19,20 @@ CASES = {
                    'NativeAdrenoTimer'],
 }
 CASES['obs3_manifest'] = CASES['userclient']
+TESTS = ROOT / 'shared/sources/Adreno740/tests'
+# Every other test links the driver sources it needs from one archive, so a new test always runs.
+LIBRARY_CASES = sorted({path.stem.removeprefix('test_') for path in TESTS.glob('test_*.cpp')} - CASES.keys())
+# These sources need the kernel SDK and have no host fixture.
+KERNEL_ONLY = {'NativeAdrenoAccelerator', 'NativeAdrenoCpu', 'NativeAdrenoGmuService', 'NativeAdrenoKernelTime',
+               'NativeAdrenoPublish', 'NativeAdrenoService', 'NativeAdrenoSmmuService'}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('tests', nargs='*', help='Case names; defaults to all cases')
     args = parser.parse_args()
-    selected = args.tests or list(CASES)
-    unknown = set(selected) - CASES.keys()
+    selected = args.tests or [*CASES, *LIBRARY_CASES]
+    unknown = set(selected) - CASES.keys() - set(LIBRARY_CASES)
     if unknown:
         parser.error('Unknown cases: ' + ', '.join(sorted(unknown)))
     OUT.mkdir(parents=True, exist_ok=True)
@@ -56,17 +62,29 @@ def main():
 
     objects = []
     if any(name != 'memory' for name in selected):
-        for stem in ['ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive', 'ArmSmmu4KStreams']:
+        for stem in sorted(path.stem for path in smmu.glob('ArmSmmu4K*.c')):
             obj = OUT / (stem + '.o')
             subprocess.run(['clang', '-std=c11', *FLAGS, '-c',
                             smmu / (stem + '.c'), '-o', obj], check=True, timeout=90)
             objects.append(obj)
     pm4 = OUT / 'AdrenoPM4.o'
-    if any(name in selected for name in ('submit', 'userclient', 'obs3_manifest')):
+    from_library = [name for name in selected if name in LIBRARY_CASES]
+    if from_library or any(name in selected for name in ('submit', 'userclient', 'obs3_manifest')):
         subprocess.run(['clang', '-std=c11', *FLAGS, '-c',
                         ROOT / 'shared/sources/AdrenoPM4/AdrenoPM4.c', '-o', pm4], check=True, timeout=90)
-    includes = [value for path in [include, driver / 'tests', driver, smmu, ROOT / 'shared/sources/AdrenoPM4']
+    includes = [value for path in [include, driver / 'tests', driver, smmu, ROOT / 'shared/sources/AdrenoPM4',
+                                 ROOT / 'shared/sources/AdrenoFirmware', ROOT / 'package']
                 for value in ['-I', str(path)]]
+    compiler = ['clang++', '-std=c++23', *FLAGS, '-Wno-missing-field-initializers', '-Wno-deprecated-volatile', *includes]
+    library = OUT / 'libAdreno.a'
+    if from_library:
+        members = [*objects, pm4]
+        for source in sorted(driver.glob('*.cpp')):
+            if source.stem not in KERNEL_ONLY:
+                members.append(OUT / (source.stem + '.o'))
+                subprocess.run([*compiler, '-c', host_source(source.stem), '-o', members[-1]], check=True, timeout=90)
+        library.unlink(missing_ok=True)
+        subprocess.run(['ar', '-rcs', library, *members], check=True, timeout=90)
     for name in selected:
         binary = OUT / ('test_' + name)
         linked = objects if name != 'memory' else []
@@ -85,10 +103,10 @@ def main():
     while (!fixture.live.empty()) fixture.live.back()->release();
     while (!fixture.metadata.empty()) fixtureMetadataFree(fixture.metadata.back());
     std::printf("PASS:'''))
-        command = ['clang++', '-std=c++23', *FLAGS, '-Wno-missing-field-initializers',
-                   '-Wno-deprecated-volatile', *includes,
-                   driver / 'tests/HostKernelHooks.cpp',
-                   *[host_source(stem) for stem in CASES[name]],
+        if name in LIBRARY_CASES:
+            linked = [library]
+        command = [*compiler, driver / 'tests/HostKernelHooks.cpp',
+                   *[host_source(stem) for stem in CASES.get(name, [])],
                    test, *linked, '-o', binary]
         result = subprocess.run(command, capture_output=True, text=True, timeout=90)
         (OUT / (name + '_build.log')).write_text(result.stdout + result.stderr)
