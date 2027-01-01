@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Build and stage AppleAuthStore compat dylib + unixnu-anisetted (pinned upstream)."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+PIN = '5dcd67fc9cec7cc8d71fd520f40c898de4a4c53d'
+UPSTREAM_URL = 'https://github.com/UniXNU/AppleAuthStore.git'
+LOCAL_CLONE = Path('outputs/UniXNU_marble/build/first-boot/orch-appleauth-research/slice1/scratch/AppleAuthStore')
+ROOT = Path(__file__).resolve().parents[1]
+SLOT_DIR = ROOT / 'outputs/UniXNU_marble/build/swarm-boot'
+COMPILE_SLOT = SLOT_DIR / 'compile-slot'
+
+APPLE_AUTH_REPO = 'https://github.com/apple-auth/apple-auth.git'
+APPLE_AUTH_TAG = 'v0.1.6'
+APPLE_AUTH_COMMIT = 'e8d4002c6eb51944d5aa05b0f45d035205939e0b'
+MBEDTLS_URL = 'https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.2/mbedtls-3.6.2.tar.bz2'
+MBEDTLS_SHA256 = '8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca'
+
+APPLE_AUTH_CORE_SOURCES = [
+    'src/adi/core.cpp',
+    'src/adi/key_derivation.cpp',
+    'src/adi/file_key/mutation.cpp',
+    'src/adi/state.cpp',
+    'src/adi/otp.cpp',
+    'src/adi/mac.cpp',
+    'src/adi/android.cpp',
+    'src/adi/ios.cpp',
+    'src/adi/parameters.cpp',
+    'src/adi/provisioning.cpp',
+    'src/adi/provisioning/mixer.cpp',
+    'src/adi/provisioning/seed.cpp',
+    'src/crypto/crypto.cpp',
+    'src/store/core.cpp',
+]
+
+STATIC_EXPORT_H = """#ifndef APPLE_AUTH_EXPORT_H
+#define APPLE_AUTH_EXPORT_H
+#define APPLE_AUTH_EXPORT
+#define APPLE_AUTH_NO_EXPORT
+#define APPLE_AUTH_DEPRECATED
+#define APPLE_AUTH_DEPRECATED_EXPORT
+#define APPLE_AUTH_DEPRECATED_NO_EXPORT
+#endif
+"""
+
+
+def target_triple():
+    profile = ROOT / 'profiles/os/kernel/profile.toml'
+    version = '27.2'
+    if profile.is_file():
+        for line in profile.read_text().splitlines():
+            m = re.match(r'\s*version\s*=\s*"([^"]+)"', line)
+            if m:
+                version = m.group(1)
+                break
+    return f'arm64e-apple-ios{version}'
+
+
+def inside_slot():
+    """True if an inherited fd is one of compile-slot's lock files."""
+    for fd in range(3, 64):
+        try:
+            path = fcntl.fcntl(fd, 50, b'\0' * 1024).split(b'\0', 1)[0].decode(errors='replace')
+        except OSError:
+            continue
+        if '.compile-slot-' in path:
+            return True
+    return False
+
+
+def run(cmd, cwd=None, env=None, slot=True):
+    cmd = [str(c) for c in cmd]
+    if slot and COMPILE_SLOT.is_file() and not inside_slot():
+        cmd = [str(COMPILE_SLOT), *cmd]
+    print('+', ' '.join(cmd), flush=True)
+    subprocess.run(cmd, cwd=cwd, env=env, check=True)
+
+
+def sha256_of(path: Path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def codesign_detail(path: Path):
+    return subprocess.run(
+        ['codesign', '--display', '--verbose=4', str(path)],
+        check=True, capture_output=True, text=True,
+    ).stderr
+
+
+def sign(path: Path, identifier: str, entitlements: Path | None = None, pagesize: int = 16384):
+    cmd = ['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize),
+           '--digest-algorithm', 'sha256', '--identifier', identifier]
+    if entitlements is not None:
+        cmd += ['--entitlements', str(entitlements)]
+    cmd.append(str(path))
+    run(cmd, slot=False)
+    run(['codesign', '--verify', '--strict', str(path)], slot=False)
+    detail = codesign_detail(path)
+    if not re.search(rf'^Page size={pagesize}$', detail, re.MULTILINE):
+        raise RuntimeError(f'{path}: signature page size is not {pagesize}')
+    m = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.MULTILINE)
+    if not m:
+        raise RuntimeError(f'{path}: missing CDHash')
+    return m.group(1)
+
+
+def acquire_source(work: Path) -> Path:
+    local = ROOT / LOCAL_CLONE
+    if (local / '.git').exists():
+        head = subprocess.check_output(['git', '-C', str(local), 'rev-parse', 'HEAD'], text=True).strip()
+        if head == PIN:
+            print(f'Using local clone {local} @ {head}', flush=True)
+            return local
+        print(f'Local clone at {head} != {PIN}; cloning pinned upstream', flush=True)
+    dest = work / 'AppleAuthStore'
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    run(['git', 'clone', '--no-checkout', UPSTREAM_URL, str(dest)], slot=False)
+    run(['git', '-C', str(dest), 'checkout', '--detach', PIN], slot=False)
+    head = subprocess.check_output(['git', '-C', str(dest), 'rev-parse', 'HEAD'], text=True).strip()
+    if head != PIN:
+        raise SystemExit(f'AppleAuthStore HEAD {head} != pinned {PIN}')
+    return dest
+
+
+def download(url: str, dest: Path, expected_sha256: str):
+    if dest.is_file() and sha256_of(dest) == expected_sha256:
+        return
+    if not url.startswith(('https://', 'http://')):
+        raise SystemExit(f'Refusing non-HTTP URL: {url}')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={'User-Agent': 'UniXNU-marble/1.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, dest.open('wb') as out:
+            shutil.copyfileobj(resp, out)
+    except (OSError, urllib.error.URLError):
+        dest.unlink(missing_ok=True)
+        subprocess.run(['curl', '-fsSL', '--retry', '3', '-o', str(dest), url], check=True)
+    actual = sha256_of(dest)
+    if actual != expected_sha256:
+        raise SystemExit(f'SHA-256 mismatch for {url}: got {actual}, expected {expected_sha256}')
+
+
+def build_compat(src_root: Path, sdk: str, target: str, out: Path) -> Path:
+    src = src_root / 'compat/AppleAuthStoreCompat.mm'
+    dylib = out / 'libunixnu_apple_auth_store.dylib'
+    run([
+        'xcrun', 'clang++',
+        '-target', target,
+        '-isysroot', sdk,
+        '-std=c++17', '-dynamiclib', '-O2', '-g0',
+        '-Wall', '-Wextra', '-Wno-unused-function', '-Wno-unused-variable',
+        '-Wno-unused-parameter', '-Wno-deprecated-declarations',
+        '-fobjc-arc',
+        '-Wl,-not_for_dyld_shared_cache',
+        '-install_name', '/usr/lib/libunixnu_apple_auth_store.dylib',
+        f'-I{src_root / "anisetted"}',
+        str(src),
+        '-lMobileGestalt',
+        '-framework', 'Foundation',
+        '-framework', 'Security',
+        '-o', str(dylib),
+    ])
+    dylib.chmod(0o755)
+    return dylib
+
+
+def build_mbedcrypto(work: Path, sdk: str, target: str, out_lib: Path, out_inc: Path):
+    tarball = work / 'mbedtls-3.6.2.tar.bz2'
+    download(MBEDTLS_URL, tarball, MBEDTLS_SHA256)
+    src_root = work / 'mbedtls-src'
+    if not src_root.exists() or not any(src_root.iterdir()):
+        src_root.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tarball, 'r:bz2') as tf:
+            tf.extractall(src_root, filter='data')
+    subdirs = [p for p in src_root.iterdir() if p.is_dir()]
+    if len(subdirs) != 1:
+        raise SystemExit(f'Unexpected mbedtls tarball layout in {src_root}')
+    mbed_dir = subdirs[0]
+    clang = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'clang'], text=True).strip()
+    ar = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'ar'], text=True).strip()
+    ranlib = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'ranlib'], text=True).strip()
+    build_dir = work / 'mbedtls-build'
+    gen = ['-G', 'Ninja'] if shutil.which('ninja') else []
+    c_flags = f'-target {target} -isysroot {sdk} -Os -fstack-protector-strong'
+    run([
+        'cmake', '-S', str(mbed_dir), '-B', str(build_dir), *gen,
+        '-DCMAKE_BUILD_TYPE=Release',
+        '-DCMAKE_SYSTEM_NAME=Darwin',
+        '-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY',
+        f'-DCMAKE_C_COMPILER={clang}',
+        f'-DCMAKE_AR={ar}',
+        f'-DCMAKE_RANLIB={ranlib}',
+        f'-DCMAKE_OSX_SYSROOT={sdk}',
+        '-DCMAKE_OSX_ARCHITECTURES=arm64e',
+        '-DCMAKE_OSX_DEPLOYMENT_TARGET=',
+        f'-DCMAKE_C_FLAGS={c_flags}',
+        '-DENABLE_TESTING=OFF',
+        '-DENABLE_PROGRAMS=OFF',
+        '-DUSE_SHARED_MBEDTLS_LIBRARY=OFF',
+        '-DUSE_STATIC_MBEDTLS_LIBRARY=ON',
+        '-DMBEDTLS_FATAL_WARNINGS=OFF',
+    ])
+    env = dict(os.environ, CMAKE_BUILD_PARALLEL_LEVEL='1')
+    run(['cmake', '--build', str(build_dir), '--target', 'mbedcrypto', '--parallel', '1'], env=env)
+    built_lib = build_dir / 'library/libmbedcrypto.a'
+    if not built_lib.is_file():
+        raise SystemExit(f'Missing built libmbedcrypto.a at {built_lib}')
+    shutil.copy2(built_lib, out_lib)
+    if out_inc.exists():
+        shutil.rmtree(out_inc, ignore_errors=True)
+    shutil.copytree(mbed_dir / 'include', out_inc)
+
+
+def build_apple_auth(src_root: Path, work: Path, sdk: str, target: str, mbed_inc: Path,
+                     out_lib: Path, out_inc: Path):
+    src_dir = work / 'apple-auth-src'
+    if not (src_dir / '.git').exists():
+        if src_dir.exists():
+            shutil.rmtree(src_dir, ignore_errors=True)
+        run(['git', 'clone', '--depth', '1', '--branch', APPLE_AUTH_TAG,
+             APPLE_AUTH_REPO, str(src_dir)], slot=False)
+    head = subprocess.check_output(['git', '-C', str(src_dir), 'rev-parse', 'HEAD'], text=True).strip()
+    if head != APPLE_AUTH_COMMIT:
+        raise SystemExit(f'apple-auth {APPLE_AUTH_TAG} commit mismatch: got {head}, expected {APPLE_AUTH_COMMIT}')
+    patch = src_root / 'anisetted/apple-auth-store-v1-md.patch'
+    check = subprocess.run(['git', '-C', str(src_dir), 'apply', '--reverse', '--check', str(patch)],
+                           check=False, capture_output=True)
+    if check.returncode != 0:
+        run(['git', '-C', str(src_dir), 'apply', str(patch)], slot=False)
+    gen_inc = work / 'apple-auth-gen-inc'
+    (gen_inc / 'apple_auth').mkdir(parents=True, exist_ok=True)
+    (gen_inc / 'apple_auth/export.h').write_text(STATIC_EXPORT_H, encoding='utf-8')
+    obj_dir = work / 'apple-auth-obj'
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    objs = []
+    for rel in APPLE_AUTH_CORE_SOURCES:
+        src = src_dir / rel
+        if not src.is_file():
+            raise SystemExit(f'Missing apple-auth source: {src}')
+        obj = obj_dir / (rel.replace('/', '_') + '.o')
+        run([
+            'xcrun', 'clang++',
+            '-target', target,
+            '-isysroot', sdk,
+            '-std=c++20', '-O2', '-g0',
+            '-DAPPLE_AUTH_STATIC_DEFINE',
+            f'-I{src_dir / "include"}',
+            f'-I{gen_inc}',
+            f'-I{src_dir / "src"}',
+            f'-I{mbed_inc}',
+            '-c', str(src),
+            '-o', str(obj),
+        ])
+        objs.append(obj)
+    tmp_lib = obj_dir / 'libapple_auth_adi.a'
+    run(['xcrun', 'libtool', '-static', '-o', str(tmp_lib), *[str(o) for o in objs]])
+    shutil.copy2(tmp_lib, out_lib)
+    if out_inc.exists():
+        shutil.rmtree(out_inc, ignore_errors=True)
+    shutil.copytree(src_dir / 'include/apple_auth', out_inc / 'apple_auth')
+    shutil.copy2(gen_inc / 'apple_auth/export.h', out_inc / 'apple_auth/export.h')
+
+
+def build_anisetted(src_root: Path, work: Path, sdk: str, target: str, out: Path):
+    ani_dir = src_root / 'anisetted'
+    mbed_lib = work / 'libmbedcrypto.a'
+    aa_lib = work / 'libapple_auth_adi.a'
+    mbed_inc = work / 'mbed-include'
+    aa_inc = work / 'aa-include'
+    if not (mbed_lib.is_file() and aa_lib.is_file()
+            and (mbed_inc / 'mbedtls/md.h').is_file()
+            and (aa_inc / 'apple_auth/core.hpp').is_file()):
+        build_mbedcrypto(work, sdk, target, mbed_lib, mbed_inc)
+        build_apple_auth(src_root, work, sdk, target, mbed_inc, aa_lib, aa_inc)
+    fpdec_obj = work / 'fpdec.o'
+    enroll_obj = work / 'redwood_fp_enroll.o'
+    exe = out / 'unixnu-anisetted'
+    run([
+        'xcrun', 'clang',
+        '-target', target,
+        '-isysroot', sdk,
+        '-std=c11', '-O2', '-g0',
+        '-Wall', '-Wextra', '-Wno-unused-function',
+        '-DUNIXNU_FPDEC_LIBRARY_ONLY',
+        f'-I{ani_dir}',
+        '-c', str(ani_dir / 'fpdec.c'),
+        '-o', str(fpdec_obj),
+    ])
+    run([
+        'xcrun', 'clang++',
+        '-target', target,
+        '-isysroot', sdk,
+        '-std=c++20', '-O2', '-g0',
+        '-Wall', '-Wextra', '-Wno-unused-function',
+        f'-I{ani_dir}',
+        f'-I{mbed_inc}',
+        '-c', str(ani_dir / 'redwood_fp_enroll.cpp'),
+        '-o', str(enroll_obj),
+    ])
+    run([
+        'xcrun', 'clang++',
+        '-target', target,
+        '-isysroot', sdk,
+        '-std=c++20', '-O2', '-g0', '-fobjc-arc',
+        '-Wall', '-Wextra', '-Wno-unused-function', '-Wno-deprecated-declarations',
+        '-DAPPLE_AUTH_STATIC_DEFINE',
+        f'-I{ani_dir}',
+        f'-I{aa_inc}',
+        f'-I{mbed_inc}',
+        str(ani_dir / 'unixnu_anisetted.mm'), str(fpdec_obj), str(enroll_obj),
+        str(aa_lib), str(mbed_lib),
+        '-framework', 'Foundation',
+        '-framework', 'Security',
+        '-o', str(exe),
+    ])
+    exe.chmod(0o755)
+    return exe
+
+
+def verify_macho(path: Path, expected_arch: str = 'arm64e'):
+    info = subprocess.check_output(['lipo', '-archs', str(path)], text=True).strip()
+    if info != expected_arch:
+        raise SystemExit(f'{path}: lipo archs = {info!r}, expected {expected_arch!r}')
+    return info
+
+
+def build(out: Path) -> dict:
+    out = Path(out).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    work = out / '.cache'
+    work.mkdir(parents=True, exist_ok=True)
+
+    src_root = acquire_source(work)
+    head = subprocess.check_output(['git', '-C', str(src_root), 'rev-parse', 'HEAD'], text=True).strip()
+    if head != PIN:
+        raise SystemExit(f'AppleAuthStore HEAD {head} != pinned {PIN}')
+
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    target = target_triple()
+    print(f'Target {target}, SDK {sdk}', flush=True)
+
+    timings = {}
+    t0 = time.time()
+    dylib = build_compat(src_root, sdk, target, out)
+    timings['compat_s'] = round(time.time() - t0, 1)
+    dylib_cdhash = sign(dylib, 'org.unixnu.apple-auth-store')
+    verify_macho(dylib)
+
+    t0 = time.time()
+    exe = build_anisetted(src_root, work, sdk, target, out)
+    timings['anisetted_s'] = round(time.time() - t0, 1)
+    exe_cdhash = sign(exe, 'org.unixnu.anisetted', src_root / 'anisetted/entitlements.plist')
+    verify_macho(exe)
+
+    plist = out / 'org.unixnu.anisetted.plist'
+    shutil.copy2(src_root / 'anisetted/org.unixnu.anisetted.plist', plist)
+
+    manifest = {
+        'pin': PIN,
+        'target': target,
+        'pagesize': 16384,
+        'timings': timings,
+        'downloads': [
+            {'url': MBEDTLS_URL, 'sha256': MBEDTLS_SHA256},
+            {'url': APPLE_AUTH_REPO, 'tag': APPLE_AUTH_TAG, 'commit': APPLE_AUTH_COMMIT},
+        ],
+        'components': {
+            'libunixnu_apple_auth_store.dylib': {
+                'path': str(dylib),
+                'size': dylib.stat().st_size,
+                'cdhash': dylib_cdhash,
+                'sha256': sha256_of(dylib),
+                'identifier': 'org.unixnu.apple-auth-store',
+            },
+            'unixnu-anisetted': {
+                'path': str(exe),
+                'size': exe.stat().st_size,
+                'cdhash': exe_cdhash,
+                'sha256': sha256_of(exe),
+                'identifier': 'org.unixnu.anisetted',
+            },
+            'org.unixnu.anisetted.plist': {
+                'path': str(plist),
+                'size': plist.stat().st_size,
+                'sha256': sha256_of(plist),
+            },
+        },
+    }
+    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    return manifest
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--out', type=Path, required=True)
+    args = ap.parse_args()
+    manifest = build(args.out)
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == '__main__':
+    main()
