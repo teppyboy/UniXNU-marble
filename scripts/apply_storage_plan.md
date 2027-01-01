@@ -69,9 +69,7 @@ mode) into `DIR`. Nothing is written to the phone. The plan records `mode`, `sec
 SHA-256 of the disk GUID, disk size, sector size, userdata start and userdata partition
 GUID).
 
-Dual planning also compiles `scripts/f2fs_resize.c` with `clang` into `DIR/f2fs_resize`
-(`--target=aarch64-linux-gnu`, freestanding, `firmware/bin/ld.lld`) and pulls
-`boot_a.img` and `boot_b.img` from the phone into `DIR` (`prepare_storage.py:188-232`).
+Dual planning also pulls `boot_a.img` and `boot_b.img` from the phone into `DIR`.
 
 ## 3. Shrink F2FS (dual only)
 

@@ -188,10 +188,6 @@ def main():
     backup=read(f'dd if=/dev/block/sda bs={sector} skip={backup_lba} count={1+blocks} 2>/dev/null')
     saved=[('sda_gpt_primary.bin',primary),('sda_gpt_backup.bin',backup)]
     if args.mode == 'dual':
-        linker=Path(__file__).resolve().parents[1]/'firmware/bin/ld.lld'
-        subprocess.run(['clang','--target=aarch64-linux-gnu','-O2','-ffreestanding','-fno-stack-protector',
-                        '-nostdlib','-static','-fuse-ld='+str(linker),str(Path(__file__).with_name('f2fs_resize.c')),
-                        '-o',str(cache/'f2fs_resize')],check=True)
         superblock=read('dd if=/dev/block/mapper/userdata bs=4096 count=1 2>/dev/null')
         if struct.unpack_from('<I',superblock,1024)[0]!=0xf2f52010:
             raise RuntimeError('Android userdata requires F2FS')
