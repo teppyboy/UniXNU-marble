@@ -18,6 +18,7 @@
 #include "MarbleMicrosecondDelay.h"
 #include "MarbleHapticsAbi.h"
 #include "audio/MarbleSpeakerAbi.h"
+#include "audio/MarbleAudioRetry.h"
 #if MARBLE_VOICE_INPUTS
 #include "audio/MarbleVoiceGraph.h"
 #include "audio/MarbleInputDma.h"
@@ -159,13 +160,17 @@ bool command(const uint8_t *packet, unsigned bytes, uint32_t opcode, unsigned ti
                             : opcode == AR_OP_PRM_RELEASE ? AR_OP_PRM_RELEASE_DONE
                             : GPR_OP_BASIC_RESULT;
     GprCommand pending = {};
+    marble_audio_stats[32] = 0;
     if (!bytes || gpr_command_init(&pending, packet, bytes, expected) != GprOk ||
-        pending.opcode != opcode || marble_adsp_send(channel, packet, bytes)) return false;
+        pending.opcode != opcode || marble_adsp_send(channel, packet, bytes)) {
+        marble_audio_stats[32] = marble_audio_retry::commandFailureStatus(false);
+        return false;
+    }
     ++marble_audio_stats[30];
     uint64_t deadline; clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
     IOLockLock(lock);
     for (;;) {
-        if (stopping || !up) { IOLockUnlock(lock); return false; }
+        if (stopping || !up) { IOLockUnlock(lock); marble_audio_stats[32] = uint32_t(ECANCELED); return false; }
         if (count) {
             Message message = inbox[head]; head = (head + 1) % 16; --count;
             IOLockUnlock(lock);
@@ -220,7 +225,9 @@ bool command(const uint8_t *packet, unsigned bytes, uint32_t opcode, unsigned ti
             continue;
         }
         if (IOLockSleepDeadline(lock, &count, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
-            ++marble_audio_stats[34]; IOLockUnlock(lock); return false;
+            ++marble_audio_stats[34]; IOLockUnlock(lock);
+            marble_audio_stats[32] = marble_audio_retry::commandFailureStatus(true);
+            return false;
         }
     }
 }
@@ -629,8 +636,17 @@ void startOutput() {
         unsigned relBytes = ar_prm_clock(rel, sizeof(rel), 0x3001, ++token, 0x204, 0);
         command(rel, relBytes, AR_OP_PRM_RELEASE);
     };
-    if (!graphControl(AR_OP_GRAPH_PREPARE) || !graphControl(AR_OP_GRAPH_START)) {
-        fail(14, int(marble_audio_stats[32])); muteAmps(); releaseClock(); return;
+    {
+        // A transient PREPARE/START timeout is retried once before giving up.
+        bool started = false;
+        for (unsigned attempt = 0; attempt < marble_audio_retry::kGraphStartAttempts; ++attempt) {
+            if (graphControl(AR_OP_GRAPH_PREPARE) && graphControl(AR_OP_GRAPH_START)) { started = true; break; }
+            if (!marble_audio_retry::retryGraphStart(attempt, false)) break;
+            IOSleep(5);
+        }
+        if (!started) {
+            fail(14, int(marble_audio_stats[32])); muteAmps(); releaseClock(); return;
+        }
     }
     // Feed silence before unmuting: the endpoint clocks need to lock first.
     bzero(reinterpret_cast<void *>(marble_audio_dma_virtual), 65536);
@@ -776,7 +792,7 @@ void submitPeriods() {
         ++inFlight; ++marble_audio_stats[50];
     }
 }
-#if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
+#if MARBLE_VOICE_INPUTS
 #include "audio/MarbleVoiceMedia.inc"
 #include "audio/MarbleAudioInput.inc"
 #endif
@@ -933,7 +949,7 @@ void worker(void *, wait_result_t) {
 #endif
                 speakerRing = reinterpret_cast<int32_t *>(marble_audio_dma_virtual + 65536);
                 bzero(speakerRing, kRingFrames * 8);
-#if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
+#if MARBLE_VOICE_INPUTS
                 input::publish();
 #else
                 marble_speaker_publish();
@@ -956,6 +972,8 @@ void worker(void *, wait_result_t) {
             handsetBusy=false;
             continue;
         }
+#endif
+#if MARBLE_VOICE_INPUTS
         if (input::pending()) {input::serve();continue;}
 #endif
         // CoreAudio can keep the same IOProc across a DSP channel interruption.
@@ -1034,7 +1052,7 @@ void worker(void *, wait_result_t) {
         if (count || channelInterrupted || (graphsReady && up && ((wanted && (!playing || requestGeneration != playbackGeneration)) ||
                                       (!wanted && playing && (!up || (warmStopDeadline && mach_absolute_time() >= warmStopDeadline))))))
             continue;
-#if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
+#if MARBLE_VOICE_INPUTS
         if (vgPending() || input::pending()) continue;
 #endif
         if (probe.state == SpfWaiting) {
@@ -1053,7 +1071,7 @@ void worker(void *, wait_result_t) {
     running = false;
 }
 }
-#if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
+#if MARBLE_VOICE_INPUTS
 static inline bool speakerInputBusy() { return input::busy; }
 #else
 static inline bool speakerInputBusy() { return false; }
@@ -1112,7 +1130,7 @@ extern "C" void marble_speaker_feed(const int16_t *src,unsigned start,unsigned m
     IOLockWakeup(lock,&count,false);
     IOLockUnlock(lock);
 }
-#if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
+#if MARBLE_VOICE_INPUTS
 // The modem owner reports occupancy independently of voice media demand.
 // Ringing, hold and calls which did not originate here also preempt input.
 extern "C" void marble_voice_occupied(bool occupied) {

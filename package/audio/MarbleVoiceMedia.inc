@@ -5,13 +5,14 @@
 extern "C" bool marble_voice_native_active(uint64_t) __attribute__((weak_import));
 extern "C" bool marble_voice_early_active(uint64_t) __attribute__((weak_import));
 static uint64_t vgDemand;
+static unsigned vgClockMode=1;
+#if MARBLE_VOICE_ALTERNATES
 static uint32_t vgEarlyLast[2];
 static bool vgEarly(XiguaVoiceCall c) {
     return c.state==5 && c.direction==1 && c.sub<2 && marble_voice_early_active &&
         marble_voice_early_active(xigua_voice_pack(c));
 }
 static uint32_t vgLast[2];
-static unsigned vgClockMode=1;
 static void vgEnableMedia() {
     unsigned stage=0;
     if (PE_parse_boot_argn("marble-ipa-stage",&stage,sizeof stage) &&
@@ -35,6 +36,10 @@ static bool vgPending() {
            (!call.sub || (call.state==3 && marble_voice_native_active && marble_voice_native_active(xigua_voice_pack(call)))) &&
            graphsReady && up && !stopping && memoryHandle;
 }
+#else
+static void vgEnableMedia() {}
+static bool vgPending() { return false; }
+#endif
 static uint32_t vgMs() {
     uint64_t ns=0;
     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
@@ -183,6 +188,7 @@ static void vgTdmPins() {
     for (auto g:pins) pin(g,(1u<<2)|(3u<<6),-1);
     pin(124,(1u<<2)|(3u<<6)|1u,-1);
 }
+#if MARBLE_VOICE_ALTERNATES
 static void vgCheckTdm() {
     using namespace marble_voice;
     unsigned stage=0;
@@ -421,3 +427,4 @@ static void vgHandset(XiguaVoiceCall call,bool early,bool retry=false) {
         vgHandset(call,true,true);
     }
 }
+#endif

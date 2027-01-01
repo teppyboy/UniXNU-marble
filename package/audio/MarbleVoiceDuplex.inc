@@ -98,6 +98,7 @@ static bool vgWithMics(Owner &owner,volatile uint32_t *p,volatile uint32_t *f,Gr
     if (d[17]) d[2]=10;
     return d[28];
 }
+#if MARBLE_VOICE_ALTERNATES
 static bool vgDuplex(HandsetContext &owner,marble_voice::Media &media,
                      volatile uint64_t *region,uint32_t *audit) {
     auto *d=owner.stats;
@@ -109,3 +110,4 @@ static bool vgDuplex(HandsetContext &owner,marble_voice::Media &media,
     d[35]=d[35] && native_xigua_session[3];
     return safe;
 }
+#endif

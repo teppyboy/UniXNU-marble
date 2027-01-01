@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included by MarbleAudio.cpp. All graph transitions run on the existing
 // audio worker. No audio from the modem graph is mapped into this stream.
+#include "audio/MarbleAudioGate.h"
 namespace input {
 constexpr unsigned offset=65536+kRingFrames*8;
 static_assert(!(offset&4095) && offset+marble_input::kMap<=vgOffset, "overlapping input DMA");
@@ -62,10 +63,11 @@ static bool canPublishSpeaker() {
 }
 static bool canPublishMic() {
     unsigned stage=0;
-    if (!PE_parse_boot_argn("marble-ipa-stage",&stage,sizeof stage) || stage<64 ||
-        stage>kLastIpaStage || !native_xigua_duplex[0] || !up || stopping ||
-        (stage>=86 && !native_xigua_memo_probe[20])) return false;
-    return true;
+    if (!PE_parse_boot_argn("marble-ipa-stage",&stage,sizeof stage)) return false;
+    // Publish whenever the board stage permits capture; the per-session
+    // vgWithMics route check still refuses capture if hardware is absent.
+    const marble_audio_gate::MicGate gate{stage,up!=0,stopping!=0,vgDemand!=0||occupied};
+    return marble_audio_gate::canPublishMic(gate);
 }
 static void publish() {
     if (canPublishSpeaker()) marble_speaker_publish();
