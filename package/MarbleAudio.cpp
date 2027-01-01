@@ -136,7 +136,7 @@ uint64_t ringRead, ringWritten;
 int32_t previousLeft, previousRight;
 unsigned previousGain;
 bool wanted, playing, graphsReady, handsetBusy;
-bool channelInterrupted;
+bool channelInterrupted, needsReinit;
 bool fadeInPending, releasePending;
 int32_t lastLeft, lastRight;
 uint64_t warmStopDeadline;
@@ -466,8 +466,11 @@ static bool fadeSpeakers(bool upRamp) {
     for (unsigned i = 0; i <= 15; ++i) {
         const unsigned step = upRamp ? 15 - i : i;
         for (unsigned amp = 0; amp < 2; ++amp) {
-            const uint16_t word = step == 15 ? uint16_t(0xf000 | (target[amp] & 0x2f))
-                                             : uint16_t(target[amp] + (step << 12));
+            const unsigned baseStep = unsigned(target[amp] >> 12);
+            const unsigned rem = unsigned(target[amp] & 0x0fffu);
+            const unsigned rampStep = step > baseStep ? step : baseStep;
+            const uint16_t word = rampStep == 15 ? uint16_t(0xf000 | (target[amp] & 0x2f))
+                                                 : uint16_t((rampStep << 12) | rem);
             if (writeAmp(0x34 + amp, 5, word)) return false;
         }
         if (i < 15) marbleMicrosecondDelay(upRamp ? 100 : 500);
@@ -780,6 +783,9 @@ void state(void *, int value) {
     IOLockLock(lock); up = value != 0; marble_audio_stats[20] = up;
     if (!up) {
         channelInterrupted = true;
+        graphsReady = false;
+        memoryHandle = 0;
+        needsReinit = true;
         ++requestGeneration;
         ringRead = ringWritten = 0;
     }
@@ -901,7 +907,7 @@ void worker(void *, wait_result_t) {
             if (!wasReady && probe.state == SpfReady) { marble_audio_stats[0] = 4; IOLog("MarbleAudio: DSP audio framework ready\n"); }
             IOLockLock(lock);
         }
-        if (up && !graphsAttempted && (probe.state == SpfReady || probe.state == SpfGaveUp)) {
+        if (up && !needsReinit && !graphsAttempted && (probe.state == SpfReady || probe.state == SpfGaveUp)) {
             graphsAttempted = true;
             IOLockUnlock(lock);
 #if MARBLE_VOICE_INPUTS
@@ -956,6 +962,13 @@ void worker(void *, wait_result_t) {
                 IOLockLock(lock);
                 continue;
             }
+        }
+        if (up && needsReinit) {
+            needsReinit = false;
+            graphsAttempted = false;
+            gpr_spf_init(&probe, 3, 60);
+            retryAt = 0;
+            deadline = 0;
         }
         if (graphsReady && up) {
             if (wanted) {
