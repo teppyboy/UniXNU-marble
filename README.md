@@ -177,7 +177,7 @@ python3 scripts/install_system.py --serial "$serial" --new-data data.img data.js
 
 视频解码固件 `vpu20_4v.mbn` 属本机原厂固件，不入库。按 `firmware/video/manifest.json` 将其放入 `inputs/firmware/video/`，也可使用基础包内的 `firmware/qcom/sm7475/marble/`。缺失或 SHA-256 不符时构建停止。
 
-开发记录采用 Git 主线。本版配套 [NativeMetal fdc726f](https://github.com/FoXLinne/NativeMetal/commit/fdc726f)，镜像中的 `gpu-build.json` 记录驱动版本。
+开发记录采用 Git 主线。本版配套 [NativeMetal 0aaf41e](https://github.com/FoXLinne/NativeMetal/commit/0aaf41e)，镜像中的 `gpu-build.json` 记录驱动版本。
 
 ```sh
 git -C work/UniXNU-marble log --first-parent --oneline
