@@ -3,9 +3,9 @@
 Measured POCO F5 geometry (`B/swarm-boot/packaging/slice3/evidence-device.log:29-45,61-67`,
 partition names from `B/swarm-boot/trust/marble-partitions.txt`, read from the phone with
 `/proc/partitions`-style columns name, block device, start, size in 512-byte sectors):
-4096-byte sectors, 31,229,952 sectors = 127,917,883,392 B; GPT count 64, width 128,
+4096-byte sectors, 30,640,128 sectors = 125,501,964,288 B; GPT count 64, width 128,
 entry LBA 2, 16 KiB entry area = 4 sectors; `userdata` 3,107,328..30,640,122 (105.000 GiB);
-backup GPT region at LBA 31,229,947..31,229,951 = offset 127,917,862,912.
+backup GPT region at LBA 30,640,123..30,640,127 = offset 125,501,943,808.
 
 ## Layouts
 
@@ -121,7 +121,7 @@ Without `--confirm` it prints the writes and touches nothing. With it:
 4. in dual mode with `--mapped`, checks the mapped F2FS block count equals `f2fs_new_blocks`;
 5. saves the overwritten regions to `FILE` (a sparse image of the disk holding only the
    two GPT regions) and reads them back;
-6. writes the **backup GPT** region first — 20,480 B at offset 127,917,862,912 — and reads
+6. writes the **backup GPT** region first — 20,480 B at offset 125,501,943,808 — and reads
    it back; then the **primary GPT** region — 24,576 B at offset 0 — and reads it back;
 7. re-reads both regions, re-parses the GPT and re-checks the disk identity.
 
@@ -201,7 +201,7 @@ python scripts/apply_storage_plan.py --cache DIR --serial S --backup FILE --rest
 ```
 
 `FILE` is the backup saved at the first apply (the original Android GPT). Restore writes
-the backup region (20,480 B at 127,917,862,912) then the primary region (24,576 B at 0),
+the backup region (20,480 B at 125,501,943,808) then the primary region (24,576 B at 0),
 verifying each readback, after checking that the backup belongs to this disk. Each live
 copy is checked on its own: every copy whose header CRC validates must have the backup's
 disk GUID, usable range, entry count and table width. One torn copy therefore cannot

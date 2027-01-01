@@ -15,7 +15,7 @@ import prepare_storage
 
 # Measured POCO F5 (marble) geometry: evidence-device.log:57-67, 2026-12-31.
 SECTOR = 4096
-TOTAL_SECTORS = 31229952          # 127,917,883,392 bytes / 4096
+TOTAL_SECTORS = 30640128          # sda alone: 125,501,964,288 bytes / 4096
 TOTAL_BYTES = TOTAL_SECTORS * SECTOR
 COUNT, WIDTH = 64, 128
 BLOCKS = 4                        # max(16384, 64*128) / 4096
@@ -199,7 +199,7 @@ class ApplierTests(unittest.TestCase):
 
     def test_dry_run_lists_every_write_and_changes_nothing(self):
         out = self.run_apply(self.open_disk(), confirm=False)
-        self.assertIn('backup GPT: offset 127917862912 bytes', out)
+        self.assertIn('backup GPT: offset 125501943808 bytes', out)
         self.assertIn('primary GPT: offset 0 bytes, size 24576 bytes', out)
         self.assertFalse(self.synthetic.backup_path.exists())
         self.assertEqual(self.synthetic.read(0, len(self.synthetic.primary)),
@@ -214,8 +214,9 @@ class ApplierTests(unittest.TestCase):
         self.assertEqual(self.synthetic.read((TOTAL_SECTORS - 1 - BLOCKS) * SECTOR,
                                              len(self.synthetic.new_backup)),
                          self.synthetic.new_backup)
-        self.assertEqual(self.synthetic.read((USERDATA_LAST + 1) * SECTOR, SECTOR),
-                         bytes(SECTOR))
+        # userdata ends right before the backup GPT; its last sector must stay untouched.
+        self.assertEqual(USERDATA_LAST + 1, TOTAL_SECTORS - 1 - BLOCKS)
+        self.assertEqual(self.synthetic.read(USERDATA_LAST * SECTOR, SECTOR), bytes(SECTOR))
         written = self.synthetic.backup_path
         self.assertEqual(written.read_bytes()[:len(self.synthetic.primary)],
                          self.synthetic.primary)
