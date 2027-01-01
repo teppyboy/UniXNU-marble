@@ -70,26 +70,28 @@ def profile_minimum():
                          read_json(profiles / 'system.json'))
 
 
-def check_device_fit(first, last, minimum):
+def check_device_fit(first, last, minimum, sector=4096):
     """The profile floor must fit after Android userdata, whatever --size-gib says."""
-    available = (last + 1 - first) * 4096
+    available = (last + 1 - first) * sector
     if minimum > available:
         raise RuntimeError(f'storage profile lower bound ({minimum} bytes) exceeds the space '
                            f'after Android userdata ({available} bytes)')
     return available
 
 
-def plan_allocation(first, last, old_userdata_last, size_gib, old_blocks, section, minimum):
-    boundary = (last + 1 - size_gib * 1024**3 // 4096) // 256 * 256
+def plan_allocation(first, last, old_userdata_last, size_gib, old_blocks, section, minimum, sector=4096):
+    align = MIB // sector
+    boundary = (last + 1 - size_gib * 1024**3 // sector) // align * align
     if boundary <= first:
         raise RuntimeError('Requested allocation exceeds the space after Android userdata')
-    limit = boundary - first
+    # old_blocks and section are F2FS 4 KiB blocks; limit is in disk sectors.
+    limit = (boundary - first) * sector // 4096
     request = (limit - old_blocks % section) // section * section
     actual = request + old_blocks % section
     if not 0 < actual < old_blocks:
         raise RuntimeError('Requested allocation must shrink the current Android filesystem')
-    new_first = (first + actual + 255) // 256 * 256
-    unixnu_bytes = (last - new_first + 1) * 4096
+    new_first = (first + actual * 4096 // sector + align - 1) // align * align
+    unixnu_bytes = (last - new_first + 1) * sector
     if unixnu_bytes < minimum:
         raise RuntimeError(f'UnixNU allocation ({unixnu_bytes} bytes) is below the profile lower bound '
                            f'({minimum} bytes)')
@@ -151,7 +153,7 @@ def main():
     if any(struct.unpack_from('<Q',entries,i*128+40)[0]>last
            for i,name in enumerate(names) if name):
         raise RuntimeError('UniXNU allocation must end at the last occupied partition')
-    check_device_fit(first, last, minimum)
+    check_device_fit(first, last, minimum, sector)
     backup_lba=total-1-blocks
     backup=read(f'dd if=/dev/block/sda bs={sector} skip={backup_lba} count={1+blocks} 2>/dev/null')
     superblock=read('dd if=/dev/block/mapper/userdata bs=4096 count=1 2>/dev/null')
@@ -160,7 +162,8 @@ def main():
     old_blocks=struct.unpack_from('<Q',superblock,1060)[0]
     log_seg,segs_per_sec=struct.unpack_from('<II',superblock,1044)
     section=(1<<log_seg)*segs_per_sec
-    plan = plan_allocation(first, last, userdata_old_last, args.size_gib, old_blocks, section, minimum)
+    plan = plan_allocation(first, last, userdata_old_last, args.size_gib, old_blocks, section,
+                           minimum, sector)
     new_first = plan['unixnu_first']
     for name,data in [('sda_gpt_primary.bin',primary),('sda_gpt_backup.bin',backup),('f2fs_superblock.bin',superblock)]:
         path=cache/name

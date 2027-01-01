@@ -106,6 +106,25 @@ class StoragePlanTests(unittest.TestCase):
             'unixnu_first': 9666560, 'unixnu_last': self.LAST, 'unixnu_bytes': 85907714048})
         self.assertEqual((plan['userdata_new_last'] + 1 - self.FIRST) * 4096, 26866614272)
 
+    def test_512_byte_sector_plan_uses_the_device_block_size(self):
+        # The same 512-byte-sector disk: 8x as many blocks for the same bytes.
+        first, last = self.FIRST * 8, (self.LAST + 1) * 8 - 1
+        # old_blocks and section stay F2FS 4 KiB blocks, as read from the superblock.
+        self.assertEqual(prepare_storage.check_device_fit(
+            first, last, 64*GIB, 512), 112774328320)
+        plan = prepare_storage.plan_allocation(
+            first, last, last, 80, self.OLD_BLOCKS, 512, 16188*MIB + 64*GIB, 512)
+        self.assertEqual(plan['unixnu_bytes'], (plan['unixnu_last'] - plan['unixnu_first'] + 1) * 512)
+        self.assertEqual(plan['unixnu_bytes'] // GIB, 80)
+        self.assertEqual(plan['unixnu_first'] % (MIB // 512), 0)
+        self.assertEqual((plan['userdata_new_last'] + 1) % (MIB // 512), 0)
+        # Same bytes as the 4096-byte plan for the same disk.
+        base = prepare_storage.plan_allocation(
+            self.FIRST, self.LAST, self.LAST, 80, self.OLD_BLOCKS, 512, 16188*MIB + 64*GIB, 4096)
+        self.assertEqual(plan['unixnu_bytes'], base['unixnu_bytes'])
+        self.assertEqual(plan['f2fs_new_blocks'], base['f2fs_new_blocks'])
+        self.assertEqual(plan['unixnu_first'], base['unixnu_first'] * 8)
+
     def test_plan_rejects_unallocatable_or_undersized_partitions(self):
         with self.assertRaisesRegex(RuntimeError, 'exceeds the space'):
             prepare_storage.plan_allocation(self.FIRST, self.LAST, self.LAST, 120,
