@@ -17,7 +17,7 @@ STATIC EFI_MEMORY_RANGE     HoleRange[5];
 EFI_STATUS
 GetUsableMemoryRanges (
   OUT EFI_MEMORY_RANGE **Range,
-  OUT UINT8             *RangeCount)
+  OUT UINT32            *RangeCount)
 {
   // Set Inital Values
   EFI_PHYSICAL_ADDRESS  CurrentMemoryStart = MemoryStart;

@@ -15,7 +15,7 @@ STATIC UINT32                     RamPartitionCount;
 EFI_STATUS
 GetUsableMemoryRanges (
   OUT EFI_MEMORY_RANGE **Range,
-  OUT UINT8             *RangeCount)
+  OUT UINT32            *RangeCount)
 {
   EFI_STATUS        Status     = EFI_SUCCESS;
   EFI_MEMORY_RANGE *LocalRange = NULL;
@@ -24,8 +24,7 @@ GetUsableMemoryRanges (
   LocalRange = AllocateZeroPool (sizeof (EFI_MEMORY_RANGE) * RamPartitionCount);
   if (LocalRange == NULL) {
     DEBUG ((EFI_D_ERROR, "Failed to Allocate Memory for usable Memory Ranges!\n"));
-    Status = EFI_OUT_OF_RESOURCES;
-    goto cleanup;
+    return EFI_OUT_OF_RESOURCES;
   }
 
   // Populate Memory Ranges
@@ -37,10 +36,6 @@ GetUsableMemoryRanges (
   // Pass Memory Range Details
   *Range      = LocalRange;
   *RangeCount = RamPartitionCount;
-
-cleanup:
-  // Free Buffer
-  FreePool (RamPartition);
 
   return Status;
 }

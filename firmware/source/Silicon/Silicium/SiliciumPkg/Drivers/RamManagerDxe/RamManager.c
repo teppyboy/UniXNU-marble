@@ -192,7 +192,7 @@ ManageRam (
 {
   EFI_STATUS        Status;
   EFI_MEMORY_RANGE *MemoryRange      = NULL;
-  UINT8             MemoryRangeCount = 0;
+  UINT32            MemoryRangeCount = 0;
 
   // Get EFI Memory Map
   Status = GetEfiMemoryMap ();
@@ -211,7 +211,7 @@ ManageRam (
   PerformQuickSort (MemoryRange,  MemoryRangeCount,                                               sizeof (EFI_MEMORY_RANGE), CompareMemoryRanges);
 
   // Go thru each Memory Range
-  for (UINT8 i = 0; i < MemoryRangeCount; i++) {
+  for (UINT32 i = 0; i < MemoryRangeCount; i++) {
     // Parse Memory Range
     ParseMemoryRange (MemoryRange[i].Address, (EFI_PHYSICAL_ADDRESS)(MemoryRange[i].Address + MemoryRange[i].Length));
   }
