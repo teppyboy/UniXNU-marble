@@ -96,7 +96,7 @@ class SourceTests(unittest.TestCase):
         text = ''.join((ROOT / path).read_text() for path in paths)
         for banned in ('mac_system_check_sysctlbyname', 'native_root_block_authorized',
                        'native_marble_bindfs_allowed', 'BINDFS_ENTITLEMENT',
-                       'allow_engineering_caches', 'appsync', 'native_metal_cache_path',
+                       'appsync', 'native_metal_cache_path',
                        'native_marble_cellular_text_fixup', 'cs_text_fixup',
                        'vt_kobj_grant', 'owner-dataprotect',
                        'native_marble_ui_dyld_policy', 'skip-launch-constraints'):
@@ -106,6 +106,12 @@ class SourceTests(unittest.TestCase):
                          'patches/xnu-11417/native-pac-el0.patch',
                          'patches/xnu-11417/sheng-cpu-idle.patch'):
             self.assertIn(required, paths)
+        trust = 'patches/xnu-11417/gpu-trust-cache.patch'
+        self.assertEqual([path for path in paths
+                          if 'allow_engineering_caches' in (ROOT / path).read_text()], [trust])
+        self.assertEqual([line for line in (ROOT / trust).read_text().splitlines()
+                          if line.startswith('+#')],
+                         ['+#if TRUST_CACHE_INCLUDE_INTERNAL_CODE || defined(ARM64_BOARD_CONFIG_BCM2837)'])
 
     def test_feeds(self):
         for source in tomllib.loads((ROOT / 'feeds.toml').read_text())['source']:

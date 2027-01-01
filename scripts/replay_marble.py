@@ -41,6 +41,7 @@ def board_patches():
         'patches/xnu-11417/early-video-console.patch',
         'patches/xnu-11417/native-pac-el0.patch',
         'patches/xnu-11417/vm-shared-region-trace-none.patch',
+        'patches/xnu-11417/gpu-trust-cache.patch',
     ]
 
 
