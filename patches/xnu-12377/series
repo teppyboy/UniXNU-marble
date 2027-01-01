@@ -16,3 +16,5 @@ marble-boot-args.patch
 marble-systemos-mount.patch
 # fix(xnu): honor marble-ufs for demand swap-in I/O priority
 marble-swapin-io-bootarg.patch
+# fix(xnu): accept early security initializers that return nothing
+marble-security-init-void.patch

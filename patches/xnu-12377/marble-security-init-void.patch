@@ -1,0 +1,21 @@
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index d19ca74..029d564 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -8564,7 +8564,15 @@ OSKext::start(bool startDependenciesFlag)
+ 		    : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+ 		    "x17", "x30", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20",
+ 		    "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "cc", "memory");
+-		result = (int)x0;
++		/*
++		 * The collection marks a routine that returns nothing. x0 then holds a leftover value, and reading
++		 * it as an error leaves a registered policy's kext unstarted. Such a routine panics on failure.
++		 */
++		if (getPropertyForHostArch("_NativePrelinkEarlySecurityInitVoid") == kOSBooleanTrue) {
++			result = KERN_SUCCESS;
++		} else {
++			result = (int)x0;
++		}
+ 		if (result != KERN_SUCCESS) {
+ 			OSKextLog(this, kOSKextLogErrorLevel | kOSKextLogLoadFlag,
+ 			    "Kext %s early security initializer failed: %d", getIdentifierCString(), result);
