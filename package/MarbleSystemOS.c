@@ -60,31 +60,27 @@ void native_marble_ui_exit(proc_t, const char *, uint32_t, uint64_t, const char 
 static void captureAbortReason(char *out, size_t capacity, user_addr_t image_info,
     uint64_t image_info_size, uint64_t cache_slide)
 {
-    /* 22H384 shared cache: Foundation, CoreFoundation, Swift, libc++abi and libc __crash_info v5.
-     * swift/Runtime/Debug.h defines message and message2. Read the recorded
-     * strings at exit instead of faulting process memory through a heap scan. */
-    static const uint8_t expected_uuid[16] = {0x52, 0xfd, 0xdb, 0xe8, 0x0e, 0x6e, 0x3d, 0x06, 0xb7, 0xc9, 0xc3, 0x62, 0x95, 0x52, 0x92, 0xe7};
+    /* 24C101 shared cache: libobjc, CoreFoundation, Foundation, libswiftCore,
+     * libc++abi and libsystem_c __crash_info (v7 for C/ObjC libs, v5 for Swift).
+     * All six write the primary message pointer at offset +0x08 (fields[1]). */
+    static const uint8_t expected_uuid[16] = {
+        0xa2, 0x7a, 0xb9, 0xe5, 0xb7, 0x5e, 0x30, 0x79,
+        0x97, 0x94, 0x7d, 0xaa, 0x50, 0x46, 0xe2, 0x53
+    };
     static const uint64_t annotations[] = {
-        0x1eb08fe80, 0x1ee9bd838, 0x1eb070c88, 0x26a0e2c10, 0x1eb2e0840
+        0x1eaf500c0, 0x1eaf6a188, 0x1eaf790b0, 0x1eafeeae8, 0x2e3b5a898, 0x1eb27d060
     };
     uint8_t uuid[16];
     if (!capacity || !image_info || image_info_size < 176 ||
         copyin(image_info + 160, uuid, sizeof(uuid)) || memcmp(uuid, expected_uuid, sizeof(uuid))) return;
     char message[1024];
-    /* libobjc publishes its legacy crash string through this separate slot. */
-    uint64_t objc_message = 0;
-    if (!copyin(0x1eb068488 + cache_slide, &objc_message, sizeof(objc_message)) && objc_message) {
-        size_t length = 0;
-        int result = copyinstr(objc_message & ((UINT64_C(1) << 39) - 1),
-            message, sizeof(message), &length);
-        message[sizeof(message) - 1] = 0;
-        if (!result || result == ENAMETOOLONG) strlcat(out, message, capacity);
-    }
     for (unsigned i = 0; i < sizeof(annotations) / sizeof(annotations[0]); ++i) {
         uint64_t fields[8];
-        if (copyin(annotations[i] + cache_slide, fields, sizeof(fields)) || fields[0] != 5) continue;
+        if (copyin(annotations[i] + cache_slide, fields, sizeof(fields)) ||
+            (fields[0] != 5 && fields[0] != 7)) continue;
+        unsigned count = fields[0] == 5 ? 2 : 1;
         const unsigned messages[] = {1, 4};
-        for (unsigned j = 0; j < 2; ++j) {
+        for (unsigned j = 0; j < count; ++j) {
             user_addr_t pointer = fields[messages[j]] & ((UINT64_C(1) << 39) - 1);
             size_t length = 0;
             if (!pointer) continue;
