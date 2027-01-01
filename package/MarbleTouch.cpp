@@ -112,6 +112,7 @@ volatile uint32_t touchInterrupts;
 uint64_t touchPendingIrq;
 volatile uint32_t *touchPin;
 bool touchInterruptDriven;
+bool touchStarted = false;
 constexpr uint32_t touchInterruptId = 32 + 208;
 bool touchPending(volatile uint32_t *pin) {
     return pin && (pin[3] & 1u);
@@ -524,6 +525,7 @@ void worker(void *, wait_result_t) {
     touchStage = 4;
     IOLog("MarbleTouch: stopped status=%d\n", result);
     delete touch;
+    __atomic_store_n(&touchStarted, false, __ATOMIC_RELEASE);
 }
 }
 // Called with secondary CPUs parked, before the IRQ handler clears TLMM.
@@ -531,8 +533,7 @@ extern "C" bool native_marble_touch_wake(uint32_t irq) {
     return irq == touchInterruptId && touchPending(touchPin);
 }
 extern "C" void native_marble_touch_start(void) {
-    static bool started;
-    if (__atomic_exchange_n(&started, true, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&touchStarted, true, __ATOMIC_ACQUIRE)) return;
     if (!touchStage) native_marble_input_profile_init();
     touchResult = 0;
     touchStage = 1;
@@ -545,7 +546,7 @@ extern "C" void native_marble_touch_start(void) {
         touchResult = result;
         touchStage = 4;
         IOLog("MarbleTouch: thread start=%d\n", result);
-        __atomic_store_n(&started, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&touchStarted, false, __ATOMIC_RELEASE);
     }
 }
 extern "C" void native_marble_touch_report(char *out, unsigned size) {

@@ -18,16 +18,29 @@ program = r'''
 #include <stdio.h>
 #define IOLog(...) ((void)0)
 constexpr int GENI_ERR_PROTO = -1;
+constexpr int GENI_ERR_IO = -2;
 using thread_t = int;
 using kern_return_t = int;
-unsigned touchStage, launches, releases, allocations, marble_input_profile_enabled;
+using wait_result_t = int;
+unsigned touchStage, launches, releases, allocations, cancels, deletes, marble_input_profile_enabled;
 uint64_t marble_input_timebase[2];
-int touchResult, inputProfileLock;
+int touchResult, inputProfileLock, nextRunResult;
+volatile uint32_t *touchPin;
+bool touchInterruptDriven, touchStartedDuringDelete;
 int IOLockAlloc() { return ++allocations; }
 void PE_parse_boot_argn(const char *, unsigned *v, size_t) { *v = 1; }
 void absolutetime_to_nanoseconds(uint64_t n, uint64_t *out) { *out = n; }
-void worker() {}
-int kernel_thread_start(void (*)(), void *, int *t) { *t = 1; return ++launches <= 3 ? 5 : 0; }
+void native_touch_cancel() { ++cancels; }
+''' + section('bool touchStarted = false;', 'constexpr uint32_t touchInterruptId') + '''
+struct Touch {
+    int run() { return nextRunResult; }
+    ~Touch() {
+        touchStartedDuringDelete = __atomic_load_n(&touchStarted, __ATOMIC_ACQUIRE);
+        ++deletes;
+    }
+};
+''' + section('void worker(void *, wait_result_t) {', '\n}\n}') + '\n}\n' + '''
+int kernel_thread_start(void (*)(void *, wait_result_t), void *, int *t) { *t = 1; return ++launches <= 3 ? 5 : 0; }
 void thread_deallocate(int) { ++releases; }
 ''' + section('uint16_t little16(', '// RPMh') + '''
 int parse(const uint8_t *info, size_t bytes) {
@@ -51,6 +64,20 @@ int main() {
     native_marble_touch_start();
     CHECK(launches == 4 && releases == 1 && allocations == 1);
     CHECK(touchStage == 1 && touchResult == 0);
+    // Simulate worker exiting after touch->run() fails, then verify retry and active suppression.
+    uint32_t pinRegs[4] = {0, 0, 1, 1};
+    touchPin = pinRegs;
+    touchInterruptDriven = true;
+    nextRunResult = GENI_ERR_IO;
+    worker(nullptr, 0);
+    CHECK(cancels == 1 && deletes == 1 && touchStartedDuringDelete);
+    CHECK(!touchPin && !touchInterruptDriven && pinRegs[2] == 0 && pinRegs[3] == 0);
+    CHECK(touchStage == 4 && touchResult == GENI_ERR_IO && !touchStarted);
+    native_marble_touch_start();
+    CHECK(launches == 5 && releases == 2 && allocations == 1);
+    CHECK(touchStage == 1 && touchResult == 0 && touchStarted);
+    native_marble_touch_start();
+    CHECK(launches == 5 && releases == 2);
     return failures;
 }
 '''
