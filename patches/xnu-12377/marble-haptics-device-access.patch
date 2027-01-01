@@ -33,3 +33,4 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	if (native_marble_haptics_vnode && native_marble_haptics_vnode(ctx, vp, NULL)) return 0;
  	MAC_CHECK(vnode_check_write, cred, file_cred, vp, mac_vnode_label(vp));
  	VFS_KERNEL_DEBUG_END1(71, vp);
+ 
