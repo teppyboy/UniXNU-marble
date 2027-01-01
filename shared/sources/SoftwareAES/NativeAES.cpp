@@ -28,7 +28,7 @@ volatile uint32_t native_aes_nonce_key_uses = 0;
 // NativeAESSoftwareKeysOnly property states. Every other hardware selector (the GID keys that decrypt firmware, the raw UID key) stays
 // unsupported: a made-up key there would hand back wrong plaintext instead of an error.
 enum : uint32_t { kNonceEntangleSelector = 0x8a4 };
-static bool nonceEntangleKey(IOAESKeyData *out)
+static bool readUniqueChipId(uint64_t *out)
 {
   uint64_t chip = 0;
   if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
@@ -37,6 +37,14 @@ static bool nonceEntangleKey(IOAESKeyData *out)
     chosen->release();
   }
   if (!chip) return false;
+  if (out) *out = chip;
+  return true;
+}
+
+static bool nonceEntangleKey(IOAESKeyData *out)
+{
+  uint64_t chip = 0;
+  if (!readUniqueChipId(&chip)) return false;
   static const char label[] = "UniXNU software AES key 0x8a4";
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256_CTX context;
@@ -60,7 +68,9 @@ public:
     return IOService::callPlatformFunction(name, wait, a, b, c, d);
   }
   const char *getAlgorithmName() override { return "AES-CBC"; }
-  bool isKeySupported(unsigned selector) override { return selector == 0 || selector == kNonceEntangleSelector; }
+  bool isKeySupported(unsigned selector) override {
+    return selector == 0 || (selector == kNonceEntangleSelector && readUniqueChipId(nullptr));
+  }
   unsigned getSupportedOptions() override { return 1; }
   IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                      IOAESOperation, IOAESKeyData *, IOAESCompletion, void *) override;

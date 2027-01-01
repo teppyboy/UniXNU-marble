@@ -1,5 +1,5 @@
 diff --git a/NativeAES.cpp b/NativeAES.cpp
-index febdc0953873a590a9dd4666ead52628e3b67e7f..b8f7a2b9e63812966870d95ba38c3db58e7a3d59 100644
+index febdc0953873a590a9dd4666ead52628e3b67e7f..e378f73cadddec003701d289e4e7de2e25893508 100644
 --- a/NativeAES.cpp
 +++ b/NativeAES.cpp
 @@ -9,6 +9,8 @@
@@ -11,7 +11,7 @@ index febdc0953873a590a9dd4666ead52628e3b67e7f..b8f7a2b9e63812966870d95ba38c3db5
  
  extern "C" {
  volatile uint32_t native_aes_kat_status = 0;
-@@ -16,6 +18,37 @@ volatile uint32_t native_aes_registered = 0;
+@@ -16,6 +18,45 @@ volatile uint32_t native_aes_registered = 0;
  volatile uint32_t native_aes_interface_status = 0;
  volatile uint32_t native_aes_completed = 0;
  volatile uint32_t native_aes_unsupported_key = 0;
@@ -25,7 +25,7 @@ index febdc0953873a590a9dd4666ead52628e3b67e7f..b8f7a2b9e63812966870d95ba38c3db5
 +// NativeAESSoftwareKeysOnly property states. Every other hardware selector (the GID keys that decrypt firmware, the raw UID key) stays
 +// unsupported: a made-up key there would hand back wrong plaintext instead of an error.
 +enum : uint32_t { kNonceEntangleSelector = 0x8a4 };
-+static bool nonceEntangleKey(IOAESKeyData *out)
++static bool readUniqueChipId(uint64_t *out)
 +{
 +  uint64_t chip = 0;
 +  if (IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane)) {
@@ -34,6 +34,14 @@ index febdc0953873a590a9dd4666ead52628e3b67e7f..b8f7a2b9e63812966870d95ba38c3db5
 +    chosen->release();
 +  }
 +  if (!chip) return false;
++  if (out) *out = chip;
++  return true;
++}
++
++static bool nonceEntangleKey(IOAESKeyData *out)
++{
++  uint64_t chip = 0;
++  if (!readUniqueChipId(&chip)) return false;
 +  static const char label[] = "UniXNU software AES key 0x8a4";
 +  unsigned char digest[SHA256_DIGEST_LENGTH];
 +  SHA256_CTX context;
@@ -49,16 +57,18 @@ index febdc0953873a590a9dd4666ead52628e3b67e7f..b8f7a2b9e63812966870d95ba38c3db5
  }
  
  class NativeAES : public IOAESAccelerator {
-@@ -27,7 +60,7 @@ public:
+@@ -27,7 +68,9 @@ public:
      return IOService::callPlatformFunction(name, wait, a, b, c, d);
    }
    const char *getAlgorithmName() override { return "AES-CBC"; }
 -  bool isKeySupported(unsigned selector) override { return selector == 0; }
-+  bool isKeySupported(unsigned selector) override { return selector == 0 || selector == kNonceEntangleSelector; }
++  bool isKeySupported(unsigned selector) override {
++    return selector == 0 || (selector == kNonceEntangleSelector && readUniqueChipId(nullptr));
++  }
    unsigned getSupportedOptions() override { return 1; }
    IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                       IOAESOperation, IOAESKeyData *, IOAESCompletion, void *) override;
-@@ -152,6 +185,11 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
+@@ -152,6 +195,11 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
  {
    if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
        (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
@@ -70,7 +80,7 @@ index febdc0953873a590a9dd4666ead52628e3b67e7f..b8f7a2b9e63812966870d95ba38c3db5
    if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
      __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
      return kIOReturnUnsupported;
-@@ -190,6 +228,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
+@@ -190,6 +238,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
    cc_clear(4096, buffer);
    IOFree(buffer, 4096);
    cc_clear(sizeof(chaining), chaining);

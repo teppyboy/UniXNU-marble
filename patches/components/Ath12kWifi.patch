@@ -267,7 +267,7 @@ index 6b2628ba8b7748452838f29d8ebf970c45000756..0208209c5220558effe96634a6ad9588
  #define htons(x) cpu_to_be16(x)
  #endif
 diff --git a/shim/src/lx_rt.c b/shim/src/lx_rt.c
-index b50e0ac864e8ff0177dbe5970109b6f7ce8bc803..a1afa2b4a06a82c074b68ff7a1fff9cbe10255f7 100644
+index b50e0ac864e8ff0177dbe5970109b6f7ce8bc803..43cd2835cdcd7537908cf817ffc0389c4e9c2678 100644
 --- a/shim/src/lx_rt.c
 +++ b/shim/src/lx_rt.c
 @@ -81,7 +81,7 @@ static int is_running(const void *p) { for (int i = 0; i < g_nrunning; i++) if (
@@ -293,20 +293,33 @@ index b50e0ac864e8ff0177dbe5970109b6f7ce8bc803..a1afa2b4a06a82c074b68ff7a1fff9cb
      bool allowed = false;
      for (unsigned i = 0; i < flushing_depth; i++) {
        if (flushing[i].queue != work->queue || work->ticket > flushing[i].ticket) continue;
-@@ -343,6 +348,12 @@ volatile uint64_t nw_wifi_where[4];
+@@ -340,9 +345,24 @@ unsigned lx_next_wait_ms(unsigned maximum) {
+ 
+ void lx_irq_raise_all(void);
+ volatile uint64_t nw_wifi_where[4];
++static uintptr_t code_address(const void *fn) {
++#if defined(__has_feature) && __has_feature(ptrauth_calls)
++  return (uintptr_t)__builtin_ptrauth_strip((void *)fn, 0);
++#else
++  return (uintptr_t)fn;
++#endif
++}
  static void where(int kind, const void *fn) {
-   nw_wifi_where[0] = kind; nw_wifi_where[1] = fn ? (uint64_t)((uintptr_t)fn - (uintptr_t)lx_now_ms) : 0;
+-  nw_wifi_where[0] = kind; nw_wifi_where[1] = fn ? (uint64_t)((uintptr_t)fn - (uintptr_t)lx_now_ms) : 0;
++  nw_wifi_where[0] = kind;
++  nw_wifi_where[1] = fn ? (uint64_t)(code_address(fn) - code_address((const void *)lx_now_ms)) : 0;
    nw_wifi_where[2] = g_depth; nw_wifi_where[3] = lx_now_ms(); }
 +static void report_slow_callback(unsigned kind, const void *function, u64 began) {
 +  u64 elapsed = lx_now_ms() - began;
 +  if (elapsed >= 100)
 +    lx_log(4, "wifi: slow callback kind=%u offset=%lld ms=%llu", kind,
-+      (long long)((intptr_t)function - (intptr_t)lx_now_ms), (unsigned long long)elapsed);
++      (long long)((intptr_t)code_address(function) - (intptr_t)code_address((const void *)lx_now_ms)),
++      (unsigned long long)elapsed);
 +}
  /* The dispatcher: interrupts first, then due timers, then one round of queued work. */
  int lx_pump(void) {
    int ran = 0;
-@@ -358,8 +369,10 @@ int lx_pump(void) {
+@@ -358,8 +378,10 @@ int lx_pump(void) {
      where(1, (const void *)g_irq[i].h);
      g_running_queue[g_nrunning] = NULL; g_running_ticket[g_nrunning] = 0;
      g_running[g_nrunning++] = &g_irq[i];
@@ -317,7 +330,7 @@ index b50e0ac864e8ff0177dbe5970109b6f7ce8bc803..a1afa2b4a06a82c074b68ff7a1fff9cb
      g_nrunning--;
    }
    LIST_HEAD(ready_timers);
-@@ -395,7 +408,9 @@ int lx_pump(void) {
+@@ -395,7 +417,9 @@ int lx_pump(void) {
      due->armed = false; list_del_init(&due->entry); ran = 1; where(2, (const void *)due->function);
      g_running_queue[g_nrunning] = NULL; g_running_ticket[g_nrunning] = 0;
      g_running[g_nrunning++] = due;
@@ -327,7 +340,7 @@ index b50e0ac864e8ff0177dbe5970109b6f7ce8bc803..a1afa2b4a06a82c074b68ff7a1fff9cb
      /* NORESTART callbacks may have freed their timer. */
      if (restart == HRTIMER_RESTART && !due->armed) { due->armed = true; list_add_tail(&due->entry, &g_hrtimers); }
    }
-@@ -415,7 +430,12 @@ int lx_pump(void) {
+@@ -415,7 +439,12 @@ int lx_pump(void) {
      list_del_init(&w->entry); w->queued = 0; ran = 1;
      where(3, (const void *)w->func);
      g_running_queue[g_nrunning] = w->queue; g_running_ticket[g_nrunning] = w->ticket;

@@ -68,8 +68,8 @@
     "base": "52fcbe46279857111af7d2a6470a47ffcab7a97d",
     "source": "shared/sources/Ath12kWifi",
     "files": 264,
-    "index_sha256": "c480373a7cafc4420fcd4057a3f8b7218e3d77d7933390f4252311ad204fb3f9",
-    "sha256": "555e060df074c7e00a68070fe3d6f134f5faf001274cdd1a56a420d7e6aad4bf"
+    "index_sha256": "cf8cfb44043725843b60ef56c070e6767f13f0cc4a08b63b3686b3103b9d7deb",
+    "sha256": "025d536b1604f95ae12a9965257aae3d6954cdaf2dec78ffa41ec9850b9bec47"
   },
   "DarwinBoot": {
     "url": "https://github.com/UniXNU/DarwinBoot.git",
@@ -124,8 +124,8 @@
     "base": "4a45326da5c2cd6fe6813d79ee43db20805628af",
     "source": "shared/sources/SoftwareAES",
     "files": 2,
-    "index_sha256": "523f410ddf616a1f301c6c12615d7b436a69c7624d8d5c3b745a89fc89d76cdc",
-    "sha256": "a01186c4d85278fe3e94041434fd8e2e920c310a30e75d27909e8611c82af0f0"
+    "index_sha256": "f152de4ab67842f9a6b4d59a97b52156c4cfedbd7acba40bdf6ffdbc507ba14f",
+    "sha256": "509c1f0f7519ef7cd66c8d264e06cf777fcbd07bf86198181a4452fbb00d4a0a"
   },
   "XnuPrelink": {
     "url": "https://github.com/UniXNU/XnuPrelink.git",

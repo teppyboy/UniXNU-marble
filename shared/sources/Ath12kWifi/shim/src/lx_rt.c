@@ -345,14 +345,23 @@ unsigned lx_next_wait_ms(unsigned maximum) {
 
 void lx_irq_raise_all(void);
 volatile uint64_t nw_wifi_where[4];
+static uintptr_t code_address(const void *fn) {
+#if defined(__has_feature) && __has_feature(ptrauth_calls)
+  return (uintptr_t)__builtin_ptrauth_strip((void *)fn, 0);
+#else
+  return (uintptr_t)fn;
+#endif
+}
 static void where(int kind, const void *fn) {
-  nw_wifi_where[0] = kind; nw_wifi_where[1] = fn ? (uint64_t)((uintptr_t)fn - (uintptr_t)lx_now_ms) : 0;
+  nw_wifi_where[0] = kind;
+  nw_wifi_where[1] = fn ? (uint64_t)(code_address(fn) - code_address((const void *)lx_now_ms)) : 0;
   nw_wifi_where[2] = g_depth; nw_wifi_where[3] = lx_now_ms(); }
 static void report_slow_callback(unsigned kind, const void *function, u64 began) {
   u64 elapsed = lx_now_ms() - began;
   if (elapsed >= 100)
     lx_log(4, "wifi: slow callback kind=%u offset=%lld ms=%llu", kind,
-      (long long)((intptr_t)function - (intptr_t)lx_now_ms), (unsigned long long)elapsed);
+      (long long)((intptr_t)code_address(function) - (intptr_t)code_address((const void *)lx_now_ms)),
+      (unsigned long long)elapsed);
 }
 /* The dispatcher: interrupts first, then due timers, then one round of queued work. */
 int lx_pump(void) {
