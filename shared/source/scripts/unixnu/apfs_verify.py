@@ -801,23 +801,16 @@ def verify_volume(img, f, vr, errors, im4p, use_lzbitmap, verbose):
                 errors.append(f'compressed stream {objid:#x} decode failed: {ex}')
                 continue
         elif ctype == 9:
-            # type 9 stored as a dstream: fpmc header (17 bytes) then the
-            # uncompressed payload; usize comes from the fpmc header.
-            # Rule source: APFS kext 24B119 hashes decompressed content for
-            # compressed inodes (apfs_verify_uncompressed_data 0xa6d8000,
-            # chunk = hashed_len * block_size, zero-padded tail), and for a
-            # type-14 xattr dstream Apple's cryptex keys FILE_INFO by the
-            # xattr stream objid. Type 9 xattr dstreams are never validated by
-            # the kext (0xa6d7d44 rejects a non-embedded decmpfs xattr).
+            # type 9 stored as a dstream: apfs.kext looks up FILE_INFO keyed
+            # by the xattr stream objid (observed in ios-14 kernel-final.log).
+            # Match apfs_seal.py by hashing the raw stream bytes [0:csize].
             try:
                 if len(stream) < 17 or stream[:4] != b'fpmc':
                     raise ValueError('bad decmpfs dstream header')
                 if struct.unpack_from('<I', stream, 4)[0] != 9:
                     raise ValueError('decmpfs dstream type != 9')
-                usize = struct.unpack_from('<Q', stream, 8)[0]
-                content = stream[17:17 + usize]
-                if len(content) != usize:
-                    raise ValueError(f'payload {len(content)} bytes, want {usize}')
+                usize = len(stream)
+                content = stream
             except Exception as ex:
                 fr['decode_errors'].append(dict(objid=hex(objid), inode=hex(ino), error=str(ex)))
                 errors.append(f'compressed stream {objid:#x} decode failed: {ex}')

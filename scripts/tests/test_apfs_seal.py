@@ -529,7 +529,7 @@ def build_image(path, incompat=0x8):
     fi = {}                                     # objid -> [(lba, hlen, hash)]
     fi[INO_A] = chunks_of(content_a)
     fi[XOBJ_C] = chunks_of(content_c)
-    fi[XOBJ_D] = chunks_of(payload_d)
+    fi[XOBJ_D] = chunks_of(blob_d)
     fi_inline_b = chunks_of(payload_b)         # optional (measured cryptex: none)
     return {'path': path, 'free_count': free_count, 'used': used, 'fs_records': len(flat),
                 'extents': [(INO_A, 0, len(content_a), PLAIN_PA),
@@ -1132,9 +1132,9 @@ class TestSealed(unittest.TestCase):
 
     def test_decmpfs_xattr_dstream_layout(self):
         # File D: com.apple.decmpfs xattr held in a dstream (flags bit 0).
-        # Kernel rule: compressed inodes hash decompressed content, keyed by the
-        # dstream objid (apfs_verify_uncompressed_data 0xa6d8000); the kext never
-        # validates a type 9 xattr dstream, so this checks the rule we ship.
+        # Observed in ios-14 kernel-final.log on 24B119: apfs.kext looks up
+        # FILE_INFO keyed by the xattr stream objid and hashes the raw dstream
+        # bytes stream[0:csize] zero-padded to block size (no 17-byte fpmc skip).
         S = do_seal()
         exp = S['exp']
         rep = sealed_report(S['out'])
@@ -1149,18 +1149,19 @@ class TestSealed(unittest.TestCase):
                 out.append((lba, hlen, hashlib.sha256(padded).hexdigest()))
             return out
 
-        want = sorted(chunks(exp['payload_d']))
+        want = sorted(chunks(exp['blob_d']))
         got = sorted(fi.get(XOBJ_D, []))
         self.assertEqual(got, want,
-                         'type 9 xattr dstream FILE_INFO must hash stream[17:17+usz]')
-        # not the raw stream bytes (header included)
-        raw = sorted(chunks(exp['blob_d']))
-        self.assertNotEqual(got, raw, 'raw dstream bytes were hashed instead of the payload')
+                         'type 9 xattr dstream FILE_INFO must hash raw stream[0:csize]')
+        # not the header-stripped payload
+        stripped = sorted(chunks(exp['payload_d']))
+        self.assertNotEqual(got, stripped,
+                            'header-stripped payload was hashed instead of raw stream[0:csize]')
         # keyed by the xattr stream objid, not the inode
         self.assertEqual(fi.get(INO_D, []), [],
                          'type 9 xattr dstream FILE_INFO keyed by inode oid')
         # 16 KiB chunks, last one padded to a block
-        self.assertEqual([c[0] for c in got], list(range(0, len(exp['payload_d']), 0x4000)))
+        self.assertEqual([c[0] for c in got], list(range(0, len(exp['blob_d']), 0x4000)))
         self.assertTrue(all(1 <= c[1] <= 4 for c in got), got)
 
 

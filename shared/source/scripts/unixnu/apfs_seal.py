@@ -107,11 +107,10 @@ CHUNK = 16384
 MAX_KEY = 0x0fffffffffffffff
 
 UNPROVEN = [
-    "decmpfs type 9 stored in a decmpfs xattr dstream: the FILE_INFO record is "
-    "keyed by the xattr stream object id and hashes stream[17:17+usz]; the kext "
-    "never validates these (decmpfs xattr must be embedded, apfs_vnop_verify "
-    "returns EINVAL 22 at 0xa6d7d44), so the key choice has no kernel evidence. "
-    "Same shape as the cryptex's type-14 xattr dstreams (keyed by stream objid).",
+    "decmpfs type 9 stored in a decmpfs xattr dstream: apfs.kext DOES look up "
+    "FILE_INFO keyed by the xattr stream object id (observed 194 mismatches / "
+    "87 unique hashes / 109 t9s records in ios-14). Hashing raw stream[0:csize] "
+    "needs one re-seal + boot verification cycle (see slice2 report.md).",
     "decmpfs type 4: chunk table entry offsets are relative to 0x104 and a "
     "slot whose first byte is 0xff is stored uncompressed (container format only; "
     "the hashed bytes are the decompressed content, confirmed in the kext).",
@@ -538,7 +537,7 @@ def hash_dstream(mv, extents, kind, size, blob_size, emit, objid):
         pos = 0
         while pos < size:
             n = min(CHUNK, size - pos)
-            ch.feed(read_logical(mv, extents, 17 + pos, n))
+            ch.feed(read_logical(mv, extents, pos, n))
             pos += n
     elif kind == 't4':
         blob = read_logical(mv, extents, 0, blob_size)
@@ -617,7 +616,7 @@ def analyse(mv, leaf_paddrs):
     for dsid in dec9:
         hdr = read_logical(mv, extents[dsid], 0, 17)
         assert hdr[:4] == b'fpmc', ('bad decmpfs magic', hex(dsid), hdr[:4])
-        t9s[dsid] = struct.unpack_from('<Q', hdr, 8)[0]
+        t9s[dsid] = dec9[dsid]
     t4 = {dsid: usz for dsid, (_blob, usz) in rf.items()}
     blob = {dsid: b for dsid, (b, _usz) in rf.items()}
     for dsid in extents:
@@ -1319,7 +1318,7 @@ def chunk_hash(mv, extents, kind, size, blob_size, lba):
     if kind == 'plain':
         data = read_logical(mv, extents, lba, n)
     elif kind == 't9s':
-        data = read_logical(mv, extents, 17 + lba, n)
+        data = read_logical(mv, extents, lba, n)
     else:
         blob = read_logical(mv, extents, 0, blob_size)
         out = bytearray()
@@ -1612,7 +1611,7 @@ def verify(path, summary, XID):
         for dsid in dec9:
             hdr = read_logical(mv, extents[dsid], 0, 17)
             need(hdr[:4] == b'fpmc', 'decmpfs stream magic')
-            t9s[dsid] = struct.unpack_from('<Q', hdr, 8)[0]
+            t9s[dsid] = dec9[dsid]
         plain = dict(inode_dsize)
         t4 = {dsid: usz for dsid, (_blob, usz) in rf.items()}
         blob = {dsid: b for dsid, (b, _usz) in rf.items()}
