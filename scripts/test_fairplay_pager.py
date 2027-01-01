@@ -14,15 +14,15 @@ class FairPlayPagerPatchTests(unittest.TestCase):
         cls.text = cls.raw.decode()
 
     def test_new_source_files(self):
-        self.assertIn('diff --git a/osfmk/vm/FairPlayPager.c b/osfmk/vm/FairPlayPager.c', self.text)
+        self.assertIn('diff --git a/bsd/kern/FairPlayPager.c b/bsd/kern/FairPlayPager.c', self.text)
         self.assertIn('new file mode 100644', self.text)
-        self.assertIn('--- /dev/null\n+++ b/osfmk/vm/FairPlayPager.c', self.text)
-        self.assertIn('--- /dev/null\n+++ b/osfmk/vm/FairPlayPagerCore.h', self.text)
+        self.assertIn('--- /dev/null\n+++ b/bsd/kern/FairPlayPager.c', self.text)
+        self.assertIn('--- /dev/null\n+++ b/bsd/kern/FairPlayPagerCore.h', self.text)
         added = [l for l in self.text.splitlines() if l.startswith('+')]
         self.assertTrue(any('unixnu_fairplay_pager_init(void)' in l for l in added))
 
     def test_build_and_init_wiring(self):
-        self.assertIn('+osfmk/vm/FairPlayPager.c\t standard\n', self.text)
+        self.assertIn('+bsd/kern/FairPlayPager.c\t\tstandard\n', self.text)
         self.assertIn('+\t\tunixnu_fairplay_pager_init();', self.text)
         self.assertIn('@@ -1168,6 +1168,11 @@ bsd_init(void)', self.text)
 

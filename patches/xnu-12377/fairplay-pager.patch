@@ -14,23 +14,18 @@ index c519161..3e6edd3 100644
  #if CONFIG_BASESYSTEMROOT
  #if CONFIG_IMAGEBOOT
  	if (bsdmgroot_bootable()) {
-diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
-index 0db4600..198e599 100644
---- a/osfmk/conf/files.arm64
-+++ b/osfmk/conf/files.arm64
-@@ -4,6 +4,7 @@ OPTIONS/fb			optional fb
- OPTIONS/debug			optional debug
- 
- osfmk/vm/vm_apple_protect.c	 standard
-+osfmk/vm/FairPlayPager.c	 standard
- 
- osfmk/arm64/hi_res_clock_map.c 	optional hi_res_clock
- 
-diff --git a/osfmk/vm/FairPlayPager.c b/osfmk/vm/FairPlayPager.c
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -386,2 +386,3 @@
+ bsd/kern/bsd_init.c			standard
++bsd/kern/FairPlayPager.c		standard
+ ./init_sysent.c				standard
+diff --git a/bsd/kern/FairPlayPager.c b/bsd/kern/FairPlayPager.c
 new file mode 100644
 index 0000000..0fac91b
 --- /dev/null
-+++ b/osfmk/vm/FairPlayPager.c
++++ b/bsd/kern/FairPlayPager.c
 @@ -0,0 +1,463 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
@@ -68,7 +63,7 @@ index 0000000..0fac91b
 +#include <kern/locks.h>
 +#include <kern/page_decrypt.h>
 +#include <kern/startup.h>
-+#include <libkern/libkern.h>
++#include <string.h>
 +#include <mach/kern_return.h>
 +#include <mach/mach_types.h>
 +#include <miscfs/devfs/devfs.h>
@@ -495,11 +490,11 @@ index 0000000..0fac91b
 +	printf("unixnu-fp: /dev/unixnu_fp ready + text_crypter_create hook installed (max=%u, budget=%u MiB)\n",
 +	    UNIXNU_FP_MAX_ENTRIES, UNIXNU_FP_MAX_TOTAL_REC_MEM / (1024u * 1024u));
 +}
-diff --git a/osfmk/vm/FairPlayPagerCore.h b/osfmk/vm/FairPlayPagerCore.h
+diff --git a/bsd/kern/FairPlayPagerCore.h b/bsd/kern/FairPlayPagerCore.h
 new file mode 100644
 index 0000000..37e4b9f
 --- /dev/null
-+++ b/osfmk/vm/FairPlayPagerCore.h
++++ b/bsd/kern/FairPlayPagerCore.h
 @@ -0,0 +1,2538 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
