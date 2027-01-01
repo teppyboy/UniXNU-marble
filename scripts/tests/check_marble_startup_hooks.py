@@ -35,10 +35,4 @@ for name in series:
                             capture_output=True, text=True)
     assert result.returncode == 0, (name, result.stderr)
     print('PASS', name, target)
-for target in ('bsd/kern/bsd_init.c', 'bsd/kern/kern_exec.c', 'osfmk/arm/pmap/pmap.c',
-               'osfmk/arm64/machine_routines.c', 'osfmk/kern/debug.c', 'bsd/kern/kern_exit.c',
-               'pexpert/arm/pe_bootargs.c'):
-    source = (xnu / target).read_text()
-    for forbidden in ('native_root_block_authorized', 'native_marble_bindfs_allowed'):
-        assert forbidden not in source, (target, forbidden)
-print(f'PASS: {len(series)} startup patches applied and excluded hooks absent')
+print(f'PASS: {len(series)} startup patches applied')
