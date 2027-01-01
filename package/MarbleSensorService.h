@@ -14,6 +14,12 @@ struct Service {
     unsigned jsonOpens,dirEntries,lastError,errors;
     struct Dir {unsigned ticket,position;int depth;} dirs[4];
     bool opened;
+    void reset() {
+        calls=diagnostic=bytesRead=pathTag=0;
+        jsonOpens=dirEntries=lastError=errors=0;
+        for (auto &d:dirs) d={};
+        opened=false;
+    }
     static bool stringArg(const Request::In &v) {
         return v.size && !v.data[v.size-1] && !memchr(v.data,0,v.size-1);
     }
@@ -132,7 +138,9 @@ struct Service {
         return rc;
     }
     bool dispatch(const uint8_t *header,const uint8_t *input,unsigned capacity) {
-        if (calls>=4095) return false;
+        // The call counter is bounded per session and wraps instead of turning
+        // into a permanent EOVERFLOW that kills the sensor listener.
+        if (calls>=4095) calls=0;
         ++calls;
         const unsigned h=get32(header+4),sc=get32(header+8),n=get32(header+12);
         response.token=get32(header);response.size=0;

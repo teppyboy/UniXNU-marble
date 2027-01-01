@@ -77,6 +77,9 @@ static void srRpcStop() {
 static int srRpcPrepare() {
     using namespace MarbleSensorRpc;
     auto *s=dmaStats;
+    // A protocol failure can reuse the already-routed, fault-free arena.
+    if (srMapping && srOwner && srMm.va && !__atomic_load_n(&dmaStats[6],__ATOMIC_ACQUIRE) &&
+        srOwnRoute()) { bzero(srMapping,2*Page); s[0]=7; return 0; }
     if (srOwner || srMm.va || !armcpu_spi_attach || !armcpu_spi_mask) return -EINVAL;
     s[0]=1;
     if (!srMm.open(MARBLE_APPS_SMMU_BASE,MARBLE_APPS_SMMU_SIZE)) return -EIO;

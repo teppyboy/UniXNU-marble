@@ -114,7 +114,7 @@ struct State {
                     send(Register);
                 } else {
                     if (!service.dispatch(out,stage+slot.layout.offset[3],slot.layout.length[3])) {
-                        fail(-EOVERFLOW);return;
+                        fail(-EIO);return;
                     }
                     send(Next);
                     if (!failed && registered) phase=Listening;
@@ -141,6 +141,19 @@ struct State {
 };
 static State *state;
 }
+extern "C" void marble_slpi_rpc_reset(void) {
+    using namespace SensorSession;
+    if (!state) return;
+    VoiceRpcMessage dropped={};
+    while (xigua_fastrpc_pop(inbox,dropped)) {}
+    for (auto &slot: state->slots) { slot.layout={}; slot.pending=Waiting; }
+    state->service.reset();
+    state->registered=false; state->phase=Waiting; state->deadline=0;
+    state->seq=state->trial=state->retryMask=state->capWritten=state->capNonzero=state->capCode=0;
+    state->legacy=false; state->failed=false; state->result=0; state->handle=0;
+    __atomic_store_n(&disconnected,0u,__ATOMIC_RELEASE);
+}
+
 extern "C" void marble_slpi_rpc_step(unsigned int *status, bool *listening) {
     using namespace SensorSession;
     const uint32_t pd=marble_slpi_pd_status();

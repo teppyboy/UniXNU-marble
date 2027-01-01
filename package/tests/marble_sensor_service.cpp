@@ -103,5 +103,14 @@ int main(int argc,char **argv) {
     assert(prepare(Next,1,seq,false,0,stage,l,msg,0,&s.response) && l.mapped_bytes<=ListenerSize);
     s.response.size++;
     assert(!prepare(Next,1,seq,false,0,stage,l,msg,0,&s.response));
-    puts("PASS reverse RPC -> read-only archive -> next2, directory, SoC ID, scratch RAM, prohibited paths and bounds");
+    // The RPC call cap is bounded per session and wraps; reset clears it.
+    s.calls = 4094;
+    uint8_t badHeader[16] = {};
+    put32(badHeader, 1); put32(badHeader + 4, 16); put32(badHeader + 8, scalars(0, 0, 0)); put32(badHeader + 12, 0);
+    assert(s.dispatch(badHeader, buf, 0)); assert(s.calls == 4095);
+    assert(s.dispatch(badHeader, buf, 0)); assert(s.calls == 1);
+    assert(s.dispatch(badHeader, buf, 0)); assert(s.calls == 2);
+    s.reset();
+    assert(s.calls == 0 && s.errors == 0 && !s.opened && s.bytesRead == 0);
+    puts("PASS reverse RPC -> read-only archive -> next2, directory, SoC ID, scratch RAM, prohibited paths, bounds, cap wrap and reset");
 }

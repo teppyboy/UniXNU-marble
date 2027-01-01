@@ -105,6 +105,7 @@ extern "C" int marble_ssc_diagnostics(uint32_t *);
 extern "C" int marble_ssc_capture_active(void);
 extern "C" void marble_slpi_rpc_step(unsigned *, bool *);
 extern "C" void marble_slpi_rpc_detail(unsigned *);
+extern "C" void marble_slpi_rpc_reset(void);
 extern "C" volatile int32_t native_slpi_stats[16];
 namespace {
 struct SensorHealth {
@@ -189,9 +190,6 @@ class MarbleSensorInput : public IOHIDDevice {
     int32_t alsHist[3]={};
     int32_t alsSmooth=-1;
     uint8_t alsHistCount=0,alsHistIdx=0;
-#if MARBLE_ALS_BRIDGE
-    bool alsBridgeActive=false;
-#endif
     bool matched=false;
     uint32_t sent=0;
 public:
@@ -237,7 +235,7 @@ public:
 #if MARBLE_ALS_BRIDGE
         if (index==2) {
             if (!screenOn) {
-                alsHistCount=0;alsHistIdx=0;alsSmooth=-1;alsBridgeActive=false;
+                alsHistCount=0;alsHistIdx=0;alsSmooth=-1;
             } else {
                 uint32_t crgb[8]={};
                 if (marble_als_snapshot(crgb) && crgb[0] && crgb[0]!=lastAlsSeq) {
@@ -259,13 +257,15 @@ public:
                     xyz[0]=alsSmooth;
                     stamp=mach_absolute_time();
                     lastAlsSeq=crgb[0];
-                    alsBridgeActive=true;
                     haveSample=true;
-                } else if (alsBridgeActive) {
+                } else {
                     return;
                 }
             }
         }
+        // Never fall through to the raw standard ambient_light sample while
+        // the calibrated bridge is pending or active.
+        if (index==2 && !alsBridgeAllowsSample(true,screenOn,haveSample)) return;
 #endif
         if (!haveSample && !decode(index,snapshot,last,stamp,xyz)) return;
         // Gate Accel/Gyro/ALS HID delivery during screen-off so backboardd is not
@@ -292,15 +292,24 @@ static void marbleSensorWorker(void *arg,wait_result_t) {
     auto *parent=static_cast<IOService *>(arg);
     auto *h=motionHealth;
     thread_set_thread_name(current_thread(),"marble-sensors");
-    MarbleSensorInput *dev[4]={};
-    unsigned created=0,attempted=0,iteration=0;
+    MarbleSensorInput *dev[5]={};
+    unsigned created=0,attempted=0,iteration=0,failures=0;
     h->put(0,2);
     for (;;) {
         unsigned rpc[2]={};
         bool listening=false;
         marble_slpi_rpc_step(rpc, &listening);
         h->put(2,rpc[0]);h->put(3,rpc[1]);
-        if (rpc[0]>>31 || native_slpi_stats[0]<0) {h->put(0,0xffff0001);break;}
+        if (rpc[0]>>31 || native_slpi_stats[0]<0) {
+            // A FastRPC listener failure must not stop SSC/QRTR sensor HID or
+            // motion delivery. Reset the session and retry with backoff.
+            if (++failures>15) failures=15;
+            h->put(0,0xfff00000u|failures);
+            if (failures==1 || !(failures%8)) marble_slpi_rpc_reset();
+            listening=false;
+        } else if (failures) {
+            failures=0;h->put(0,2);
+        }
         const bool scan=!(iteration++%25);
         if (scan) {
             unsigned detail[8]={};marble_slpi_rpc_detail(detail);
@@ -310,7 +319,7 @@ static void marbleSensorWorker(void *arg,wait_result_t) {
         const bool valid=native_slpi_stats[0]==13 && marble_ssc_diagnostics(s);
         if (valid || native_slpi_stats[0]!=13) motionUpdate(valid?s:nullptr);
         if (valid) {
-            for (unsigned i=0;i<4;++i) {
+            for (unsigned i=0;i<5;++i) {
                 const unsigned bit=1u<<i;
                 if (!(attempted&bit) && (s[28]&s[108]&bit) && s[80+7*i+3]) {
                     attempted|=bit;
@@ -331,7 +340,7 @@ static void marbleSensorWorker(void *arg,wait_result_t) {
         }
         // An optional HID may never report. Once the RPC listener is armed,
         // use its inbox and SSC notifications even with a partial HID set.
-        if (listening || created==15) {
+        if (listening || created==31) {
             const bool screenOn=__atomic_load_n(&marble_backlight_stats[7],__ATOMIC_ACQUIRE)!=0;
             // The hub can be silent for minutes. Keep receiver proximity
             // debounce responsive even without periodic acceleration batches.
