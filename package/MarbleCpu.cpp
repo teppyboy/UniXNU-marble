@@ -798,6 +798,7 @@ static void governorThread(void *, wait_result_t)
     marble_mem_state memSt = {};
     marble_thermal_safety_state thermSt = {};
     bool memInitAttempted = false;
+    bool epssPostBootSnapshotLogged = false;
     bool tsensInitAttempted = false;
     bool active = true;
     bool lastDisplayOn = true;
@@ -1134,6 +1135,30 @@ static void governorThread(void *, wait_result_t)
         marble_cpu_dvfs_diag[12] = l3CurrentState;
         __atomic_store_n(&voteLock, 0u, __ATOMIC_RELEASE);
         ml_set_interrupts_enabled(interrupts);
+
+        if (!epssPostBootSnapshotLogged && frequencyRegisters) {
+            uint64_t nowNs = 0;
+            absolutetime_to_nanoseconds(now, &nowNs);
+            if (nowNs >= bootNs + 3000000000ull) {
+                epssPostBootSnapshotLogged = true;
+                const MarbleEpssSample s0 = marble_epss_read_sample(frequencyRegisters, 0);
+                const MarbleEpssSample s1 = marble_epss_read_sample(frequencyRegisters, 1);
+                const MarbleEpssSample s2 = marble_epss_read_sample(frequencyRegisters, 2);
+                IOLog("MarbleCPU: postboot en=%u/%u/%u dcvs=%x/%x/%x hw=%u/%u/%u voteRb=%u/%u/%u rb=%u/%u/%u smp=%u/%u psci=%d/%d/%d/%d/%d/%d/%d/%d\n",
+                      s0.en, s1.en, s2.en,
+                      marble_epss_domain_regs(frequencyRegisters, 0)[kEpssDcvsCtrlOff / 4u],
+                      marble_epss_domain_regs(frequencyRegisters, 1)[kEpssDcvsCtrlOff / 4u],
+                      marble_epss_domain_regs(frequencyRegisters, 2)[kEpssDcvsCtrlOff / 4u],
+                      s0.hw_khz, s1.hw_khz, s2.hw_khz,
+                      s0.vote_rb, s1.vote_rb, s2.vote_rb,
+                      s0.hw_ratio, s1.hw_ratio, s2.hw_ratio,
+                      armcpu_smp_running, armcpu_smp_requested,
+                      armcpu_smp_psci_rc[0], armcpu_smp_psci_rc[1],
+                      armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3],
+                      armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5],
+                      armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
+            }
+        }
 
         if (memBcmEnabled) {
             if (!memInitAttempted) {
