@@ -9487,11 +9487,15 @@ index d2754370df6f56f8a8b383cd7455154a55a4c112..f68b1c02e808dab659c3002a11a9f689
  
  namespace {
 diff --git a/tests/test_client.cpp b/tests/test_client.cpp
-index 255cf0fefa8be994e6121ee82b9c12f06e5f523d..e26f6a6c04c7343fcde2153fa1a97bdb53f13821 100644
+index 255cf0fefa8be994e6121ee82b9c12f06e5f523d..59d7d9c2b048e17f56dd92e74580ec7616b6cbaa 100644
 --- a/tests/test_client.cpp
 +++ b/tests/test_client.cpp
-@@ -9,7 +9,8 @@
+@@ -7,9 +7,12 @@
+ #include <cstring>
+ #include <vector>
  #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
++extern "C" void native_adreno_submit_rejected(uint32_t,uint32_t,uint32_t,
++    uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {}
  #define SMMU_BYTES 0x40000
  #define CB 0x22000
 -IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
@@ -9501,10 +9505,10 @@ index 255cf0fefa8be994e6121ee82b9c12f06e5f523d..e26f6a6c04c7343fcde2153fa1a97bdb
  IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
  {
 diff --git a/tests/test_gmuconfig.cpp b/tests/test_gmuconfig.cpp
-index f64ddb4356cc6e35888771b9bb1a0cc1c9e632b3..87e4e4d6aaa20f63cb7f8ebb7801480281db182e 100644
+index f64ddb4356cc6e35888771b9bb1a0cc1c9e632b3..743f151723cdf1f8c072421b98a2019a33659d14 100644
 --- a/tests/test_gmuconfig.cpp
 +++ b/tests/test_gmuconfig.cpp
-@@ -5,7 +5,8 @@
+@@ -5,14 +5,15 @@
  #include <cstdio>
  #include <cstring>
  #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
@@ -9514,6 +9518,23 @@ index f64ddb4356cc6e35888771b9bb1a0cc1c9e632b3..87e4e4d6aaa20f63cb7f8ebb78014802
  {CHECK(state);*state={};return kIOReturnSuccess;}
  IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
  {CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}
+ int main()
+ {
+     NativeAdrenoGmuAllocator allocator;
+-    CHECK(allocator.allocate(NativeAdrenoGmuDefaultSizes(0x10000))==kIOReturnSuccess);
++    CHECK(allocator.allocate(NativeAdrenoGmuDefaultSizes())==kIOReturnSuccess);
+     uint8_t image[16]={1,2,3};
+     NativeAdrenoFirmwareView firmware{image,sizeof(image),{}};
+     ShengGmuConfig config{};
+@@ -39,7 +40,7 @@ int main()
+     CHECK(empty.chip_id==0 && empty.firmware==nullptr);
+     /* A profile with non-startup payload sizes is refused, not assembled. */
+     NativeAdrenoGmuAllocator small;
+-    CHECK(small.allocate({0x4000,0x1000,0x2000,0x1000,0x1000,0x10000})==kIOReturnSuccess);
++    CHECK(small.allocate({0x4000,0x1000,0x2000,0x1000,0x1000})==kIOReturnSuccess);
+     CHECK(NativeAdrenoAssembleGmuConfig(&firmware,&small,1,100,&empty)==kIOReturnBadArgument);
+     CHECK(empty.firmware==nullptr);
+     CHECK(small.release()==kIOReturnSuccess && allocator.release()==kIOReturnSuccess);
 diff --git a/tests/test_gmuctx.cpp b/tests/test_gmuctx.cpp
 index 46fd9809779045c037a06cc6d967a56500ae8acb..508cc735d413cc7b0a7a689989c24e7adbee283b 100644
 --- a/tests/test_gmuctx.cpp
@@ -9558,7 +9579,7 @@ index 02397447422a6c3d79bd21e518a691d54c748dc5..b63b5a060927eaef4291b1225a6aa4f4
  {
 diff --git a/tests/test_gpuctx.cpp b/tests/test_gpuctx.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..5d3fa9b563b5720a7a97c7238039f89157382f56
+index 0000000000000000000000000000000000000000..83df2b5d94dcddf20e4a3c8af8e24d8ee8219b08
 --- /dev/null
 +++ b/tests/test_gpuctx.cpp
 @@ -0,0 +1,105 @@
@@ -9609,12 +9630,12 @@ index 0000000000000000000000000000000000000000..5d3fa9b563b5720a7a97c7238039f891
 +int main()
 +{
 +    const ArmSmmu4KIo io{mmio,SMMU_BYTES,read32,read64,write32,write64,barrier};
-+    const unsigned slots[2]={0,1};const uint16_t sids[2]={0,1};
++    const ArmSmmu4KStream streams[2]={{0,0},{1,1}};
 +    native_adreno_maint_all=0;
 +    reset();
 +    static NativeAdrenoGpuContext context;
 +    NativeAdrenoGmuContextReport report;
-+    CHECK(context.bringUp(&io,0,2,slots,sids,nullptr,&report)==kIOReturnSuccess && context.ready());
++    CHECK(context.bringUp(&io,0,2,streams,2,nullptr,&report)==kIOReturnSuccess && context.ready());
 +    size_t kib=0;
 +    for(unsigned i=0;i<GpuBufferCount;++i) {CHECK(context.buffer(i).synchronized());kib+=context.buffer(i).bytes()>>10;}
 +    CHECK(kib==8548);   /* what every submission used to clean and invalidate in each process table */
@@ -12927,7 +12948,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..b582b0c7dba9d725997507acd0b6849f
  }
  /* Physical-page maintenance (imported BOs): record it; no host page is touched. */
 diff --git a/tests/test_system_memory.cpp b/tests/test_system_memory.cpp
-index 7bb0df22d68d822eb009d97d33fd8131bfb99812..1dafe3005410f1848a1fa5992abbe83983768414 100644
+index 7bb0df22d68d822eb009d97d33fd8131bfb99812..e5b0026007d4088e4be971fdbd3328832d9a2f28 100644
 --- a/tests/test_system_memory.cpp
 +++ b/tests/test_system_memory.cpp
 @@ -5,9 +5,14 @@
@@ -12946,15 +12967,50 @@ index 7bb0df22d68d822eb009d97d33fd8131bfb99812..1dafe3005410f1848a1fa5992abbe839
  IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation)
  {CHECK(mapping && bytes && !(((uintptr_t)mapping|bytes)&4095));++fixture.cache_calls;return kIOReturnSuccess;}
  IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool)
-@@ -19,6 +24,7 @@ void NativeAdrenoNotePhase(unsigned,size_t) {}
+@@ -19,19 +24,22 @@ void NativeAdrenoNotePhase(unsigned,size_t) {}
  extern "C" unsigned int native_pmap_user_mappings(ppnum_t,void **,uint64_t *,char *) {return 0;}
  int main()
  {
 +    native_adreno_diag=1;
      fixture.mode=ScatterUnlessContiguous;
-     /* Write-combined: the entry carries the mode, the VM sets the pages' attribute; nothing here touches a page or its attribute. */
+-    /* Write-combined: the entry carries the mode, the VM sets the pages' attribute; nothing here touches a page or its attribute. */
++    /* Write-combined: the entry carries the mode, the VM sets the pages' attribute. The cached aliases of the zero
++     * fill are cleaned and invalidated once through the physical pages, no kernel mapping. */
      NativeAdrenoMemory a,b,c,d;
-@@ -66,6 +72,31 @@ int main()
+     CHECK(!a.allocateSystem(96u<<20,40,96u<<20,true) && a.system() && a.writeCombined() && !a.mapping() && a.descriptor());
+     CHECK(a.spanCount()==(96u<<20)/4096 && fixture.pageable==1 && fixture.write_combined_entries==1 && fixture.prepared==1);
+-    CHECK(attribute_calls==0 && fixture.cache_calls==0 && physical_calls==0 && !NativeAdrenoMemory::memoryPressure());
++    const unsigned filled=(96u<<20)/4096;
++    CHECK(attribute_calls==0 && fixture.cache_calls==0 && physical_calls==filled && !NativeAdrenoMemory::memoryPressure());
+     CHECK(native_adreno_bo_memory[0]==1 && native_adreno_bo_memory[4]==96 && native_adreno_bo_memory[5]==96);
+     CHECK(a.makeWriteCombined()==kIOReturnNotReady);   /* the entry carries the mode */
+     uint32_t reset=0;CHECK(!a.reassertWriteCombined(&reset) && !reset);
+     /* Default attribute: the zero fill is written back through the physical pages, no kernel mapping. */
+-    CHECK(!b.allocateSystem(64u<<10,40,64u<<10,false) && !b.writeCombined() && physical_calls==16 && fixture.write_combined_entries==1);
+-    CHECK(!b.publishForDevice(0,64u<<10,true) && physical_calls==32);
+-    CHECK(!b.acquireDeviceWrites(0,64u<<10) && physical_calls==48);
++    CHECK(!b.allocateSystem(64u<<10,40,64u<<10,false) && !b.writeCombined() && physical_calls==filled+16 && fixture.write_combined_entries==1);
++    CHECK(!b.publishForDevice(0,64u<<10,true) && physical_calls==filled+32);
++    CHECK(!b.acquireDeviceWrites(0,64u<<10) && physical_calls==filled+48);
+     /* The owned-page map: a's and b's pages, nothing else. */
+     CHECK(NativeAdrenoMemory::ownsAnyPage(a.spans(),1) && NativeAdrenoMemory::ownsAnyPage(b.spans()+3,1));
+     const NativeAdrenoPhysicalSpan foreign{0,b.spans()[0].physical+4096,4096};   /* the fixture scatters every other page */
+@@ -51,7 +59,7 @@ int main()
+     CHECK(!e.allocate(64u<<10,40,true,64u<<10) && e.mapping() && !e.system() && e.spanCount()==1);
+     CHECK(!e.makeWriteCombined() && attribute_calls==1 && NativeAdrenoMemory::ownsAnyPage(e.spans(),1));
+     CHECK(!e.release() && attribute_calls==2 && fixture.live.empty());
+-    /* Pages prepared before the driver's lock: a default-attribute BO's zero fill is written back there, allocateSystem adopts the
++    /* Pages prepared before the driver's lock: the zero fill is written back there, allocateSystem adopts the
+      * descriptor without making or cleaning another, and pages it did not take go back whole. */
+     NativeAdrenoSystemPages pages{};
+     const unsigned prepared=fixture.prepared,cleans=physical_calls;
+@@ -61,11 +69,36 @@ int main()
+     NativeAdrenoMemory f;
+     CHECK(!f.allocateSystem(64u<<10,40,64u<<10,false,&pages) && !pages.descriptor && f.system() && f.spanCount()==16);
+     CHECK(physical_calls==afterPrepare && fixture.prepared==prepared+1);
+-    CHECK(!NativeAdrenoMemory::prepareSystem(64u<<10,true,&pages) && pages.descriptor && !pages.cleaned);
++    CHECK(!NativeAdrenoMemory::prepareSystem(64u<<10,true,&pages) && pages.descriptor && pages.cleaned);
+     NativeAdrenoMemory g;   /* a request of another size makes its own */
      CHECK(!g.allocateSystem(128u<<10,40,128u<<10,true,&pages) && pages.descriptor && fixture.prepared==prepared+3);
      NativeAdrenoMemory::discardSystem(&pages);
      CHECK(!pages.descriptor && !f.release() && !g.release() && fixture.live.empty());

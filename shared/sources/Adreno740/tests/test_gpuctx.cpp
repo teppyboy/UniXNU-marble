@@ -45,12 +45,12 @@ static unsigned onBuffers(const NativeAdrenoGpuContext &context,size_t first,uns
 int main()
 {
     const ArmSmmu4KIo io{mmio,SMMU_BYTES,read32,read64,write32,write64,barrier};
-    const unsigned slots[2]={0,1};const uint16_t sids[2]={0,1};
+    const ArmSmmu4KStream streams[2]={{0,0},{1,1}};
     native_adreno_maint_all=0;
     reset();
     static NativeAdrenoGpuContext context;
     NativeAdrenoGmuContextReport report;
-    CHECK(context.bringUp(&io,0,2,slots,sids,nullptr,&report)==kIOReturnSuccess && context.ready());
+    CHECK(context.bringUp(&io,0,2,streams,2,nullptr,&report)==kIOReturnSuccess && context.ready());
     size_t kib=0;
     for(unsigned i=0;i<GpuBufferCount;++i) {CHECK(context.buffer(i).synchronized());kib+=context.buffer(i).bytes()>>10;}
     CHECK(kib==8548);   /* what every submission used to clean and invalidate in each process table */

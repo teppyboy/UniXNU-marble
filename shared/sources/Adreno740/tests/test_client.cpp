@@ -7,6 +7,8 @@
 #include <cstring>
 #include <vector>
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
+extern "C" void native_adreno_submit_rejected(uint32_t,uint32_t,uint32_t,
+    uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {}
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
 size_t NativeAdrenoCpuPageBytes() { return 4096; }

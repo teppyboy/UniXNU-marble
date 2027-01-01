@@ -26,18 +26,20 @@ int main()
 {
     native_adreno_diag=1;
     fixture.mode=ScatterUnlessContiguous;
-    /* Write-combined: the entry carries the mode, the VM sets the pages' attribute; nothing here touches a page or its attribute. */
+    /* Write-combined: the entry carries the mode, the VM sets the pages' attribute. The cached aliases of the zero
+     * fill are cleaned and invalidated once through the physical pages, no kernel mapping. */
     NativeAdrenoMemory a,b,c,d;
     CHECK(!a.allocateSystem(96u<<20,40,96u<<20,true) && a.system() && a.writeCombined() && !a.mapping() && a.descriptor());
     CHECK(a.spanCount()==(96u<<20)/4096 && fixture.pageable==1 && fixture.write_combined_entries==1 && fixture.prepared==1);
-    CHECK(attribute_calls==0 && fixture.cache_calls==0 && physical_calls==0 && !NativeAdrenoMemory::memoryPressure());
+    const unsigned filled=(96u<<20)/4096;
+    CHECK(attribute_calls==0 && fixture.cache_calls==0 && physical_calls==filled && !NativeAdrenoMemory::memoryPressure());
     CHECK(native_adreno_bo_memory[0]==1 && native_adreno_bo_memory[4]==96 && native_adreno_bo_memory[5]==96);
     CHECK(a.makeWriteCombined()==kIOReturnNotReady);   /* the entry carries the mode */
     uint32_t reset=0;CHECK(!a.reassertWriteCombined(&reset) && !reset);
     /* Default attribute: the zero fill is written back through the physical pages, no kernel mapping. */
-    CHECK(!b.allocateSystem(64u<<10,40,64u<<10,false) && !b.writeCombined() && physical_calls==16 && fixture.write_combined_entries==1);
-    CHECK(!b.publishForDevice(0,64u<<10,true) && physical_calls==32);
-    CHECK(!b.acquireDeviceWrites(0,64u<<10) && physical_calls==48);
+    CHECK(!b.allocateSystem(64u<<10,40,64u<<10,false) && !b.writeCombined() && physical_calls==filled+16 && fixture.write_combined_entries==1);
+    CHECK(!b.publishForDevice(0,64u<<10,true) && physical_calls==filled+32);
+    CHECK(!b.acquireDeviceWrites(0,64u<<10) && physical_calls==filled+48);
     /* The owned-page map: a's and b's pages, nothing else. */
     CHECK(NativeAdrenoMemory::ownsAnyPage(a.spans(),1) && NativeAdrenoMemory::ownsAnyPage(b.spans()+3,1));
     const NativeAdrenoPhysicalSpan foreign{0,b.spans()[0].physical+4096,4096};   /* the fixture scatters every other page */
@@ -57,7 +59,7 @@ int main()
     CHECK(!e.allocate(64u<<10,40,true,64u<<10) && e.mapping() && !e.system() && e.spanCount()==1);
     CHECK(!e.makeWriteCombined() && attribute_calls==1 && NativeAdrenoMemory::ownsAnyPage(e.spans(),1));
     CHECK(!e.release() && attribute_calls==2 && fixture.live.empty());
-    /* Pages prepared before the driver's lock: a default-attribute BO's zero fill is written back there, allocateSystem adopts the
+    /* Pages prepared before the driver's lock: the zero fill is written back there, allocateSystem adopts the
      * descriptor without making or cleaning another, and pages it did not take go back whole. */
     NativeAdrenoSystemPages pages{};
     const unsigned prepared=fixture.prepared,cleans=physical_calls;
@@ -67,7 +69,7 @@ int main()
     NativeAdrenoMemory f;
     CHECK(!f.allocateSystem(64u<<10,40,64u<<10,false,&pages) && !pages.descriptor && f.system() && f.spanCount()==16);
     CHECK(physical_calls==afterPrepare && fixture.prepared==prepared+1);
-    CHECK(!NativeAdrenoMemory::prepareSystem(64u<<10,true,&pages) && pages.descriptor && !pages.cleaned);
+    CHECK(!NativeAdrenoMemory::prepareSystem(64u<<10,true,&pages) && pages.descriptor && pages.cleaned);
     NativeAdrenoMemory g;   /* a request of another size makes its own */
     CHECK(!g.allocateSystem(128u<<10,40,128u<<10,true,&pages) && pages.descriptor && fixture.prepared==prepared+3);
     NativeAdrenoMemory::discardSystem(&pages);
