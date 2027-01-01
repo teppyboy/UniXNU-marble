@@ -204,7 +204,7 @@ unsigned scanCursorNext(int pid, unsigned count, bool beacon) {
   return idx;
 }
 bool gUserJoin;   // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
-uint32_t gLogged[256 / 32];
+uint32_t gLogged[640 / 32];
 
 void log(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void log(int level, const char *fmt, ...) {
@@ -893,8 +893,8 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     const uint32_t len = rq->req_len; const int32_t val = rq->req_val;
     int e = apple80211(cmd == SIOCSA80211, *rq);
     // every request with its answer, for the first few hundred; then a type's first one only
-    static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 256 && !(gLogged[type / 32] & (1u << (type % 32)));
-    if (type >= 0 && type < 256) gLogged[type / 32] |= 1u << (type % 32);
+    static unsigned shown; const int type = rq->req_type; const bool first = type >= 0 && type < 640 && !(gLogged[type / 32] & (1u << (type % 32)));
+    if (type >= 0 && type < 640) gLogged[type / 32] |= 1u << (type % 32);
     const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
     if (joinState) {
       nw_wifi_status current; visible_status(current);
