@@ -180,10 +180,16 @@ int native_marble_setup_policy(proc_t process, user_addr_t scratch)
     static const struct { const char *name, *body; } preferences[] = {
         {"com.apple.purplebuddy", "<key>SetupDone</key><true/><key>SetupFinishedAllSteps</key><true/>"
             "<key>SetupVersion</key><integer>11</integer><key>daemonizeNeedsToRun</key><false/>"},
-        {"com.apple.purplebuddy.notbackedup", "<key>ShouldRunDiagnosticsMiniBuddy</key><false/>"
+        {"com.apple.purplebuddy.notbackedup", "<key>ShouldRunCombinedDiagnosticsMismatchMiniBuddy</key><false/>"
+            "<key>ShouldRunDiagnosticsMiniBuddy</key><false/>"
             "<key>ShouldRunHSA2MiniBuddy</key><false/><key>ShouldRunKeychainSyncMiniBuddy</key><false/>"
+            "<key>ShouldRunMDMMigrationAfterSoftwareUpdateMiniBuddy</key><false/>"
             "<key>ShouldRunMesaMiniBuddy</key><false/><key>ShouldRunPaymentMiniBuddy</key><false/>"
-            "<key>ShouldRunStandardMiniBuddy</key><false/><key>SilentICDPUpgrade</key><false/>"},
+            "<key>ShouldRunRestoreSIMSetupMiniBuddy</key><false/>"
+            "<key>ShouldRunStandardMiniBuddy</key><false/>"
+            "<key>ShouldRunStolenDeviceProtectionMiniBuddy</key><false/>"
+            "<key>ShouldRunStoreDemoDeviceMiniBuddy</key><false/>"
+            "<key>SilentICDPUpgrade</key><false/>"},
         {"com.apple.managedconfiguration.notbackedup",
             "<key>LockdownActivationIndicatesCloudConfigurationAvailable</key><false/>"}
     };
