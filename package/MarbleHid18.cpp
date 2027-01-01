@@ -53,6 +53,12 @@ extern "C" void native_marble_hid_start(void)
         "<key>IOProviderClass</key><string>IOHIDInterface</string>"
         "<key>CFBundleIdentifier</key><string>com.apple.iokit.IOHIDFamily</string>"
         "<key>HIDDefaultBehavior</key><string></string>"
+        // The stock IOHIDEventDriver personalities for keyboard/consumer defer
+        // matching (IOMatchDefer) to the userspace HID dext. A positive score
+        // above the stock default (0) makes this non-deferring personality claim
+        // our own interfaces immediately; stay below the fast-path (2000) and
+        // topology (3000) personalities.
+        "<key>IOProbeScore</key><integer>100</integer>"
         "<key>DeviceUsagePairs</key><array><dict>"
 #if defined(MARBLE_IOS27)
         "<key>DeviceUsagePage</key><integer>65280</integer><key>DeviceUsage</key><integer>3</integer></dict><dict>"
