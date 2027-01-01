@@ -69,6 +69,7 @@ volatile uint32_t native_xigua_live_ports[24],native_xigua_live_front[10];
 volatile uint32_t native_xigua_input[40],native_xigua_input_mics[48];
 volatile uint32_t native_xigua_input_ports[24],native_xigua_input_front[10];
 bool marble_input_publish(void);
+bool marble_mic_publish(void);
 int marble_input_read(void *,int16_t *,unsigned,unsigned *);
 void marble_input_close(void *);
 volatile int32_t native_xigua_endpoints[16];
@@ -86,6 +87,7 @@ volatile uint32_t marble_aw_rx[12];
 volatile uint32_t marble_aw_vi[16];
 volatile uint32_t marble_aw_sense[2][8];
 extern volatile uint32_t marble_speaker_ioa2[20];
+bool marble_speaker_publish(void);
 volatile uint32_t marble_audio_amp_registers[2][128];
 volatile uint32_t marble_audio_messages[16][16];
 volatile uint32_t marble_audio_gpio[256];
@@ -928,11 +930,15 @@ void worker(void *, wait_result_t) {
             if (graphsReady) {
 #if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
                 vgEnableMedia();
+#endif
                 speakerRing = reinterpret_cast<int32_t *>(marble_audio_dma_virtual + 65536);
                 bzero(speakerRing, kRingFrames * 8);
+#if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
                 input::publish();
-                marble_audio_stats[58] = marble_speaker_ioa2[0]==6;
+#else
+                marble_speaker_publish();
 #endif
+                marble_audio_stats[58] = marble_speaker_ioa2[0]==6;
             }
             IOLockLock(lock);
         }
@@ -1048,12 +1054,16 @@ void worker(void *, wait_result_t) {
 }
 }
 #if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
+static inline bool speakerInputBusy() { return input::busy; }
+#else
+static inline bool speakerInputBusy() { return false; }
+#endif
 // Consume the native IOAudio2 stereo ring at 48 kHz. The board TDM
 // graph takes 96 kHz signed 32-bit samples, two slots per input frame.
 extern "C" void marble_speaker_feed(const int16_t *src,unsigned start,unsigned mask,unsigned frames,unsigned gain) {
     if (!lock) return;
     IOLockLock(lock);
-    if (!src || !up || stopping || !graphsReady || handsetBusy || input::busy || !speakerRing) {
+    if (!src || !up || stopping || !graphsReady || handsetBusy || speakerInputBusy() || !speakerRing) {
         if (wanted) {
             // Retain one real period for the stop envelope. Never drain
             // unbounded stale audio after a route change.
@@ -1102,6 +1112,7 @@ extern "C" void marble_speaker_feed(const int16_t *src,unsigned start,unsigned m
     IOLockWakeup(lock,&count,false);
     IOLockUnlock(lock);
 }
+#if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
 // The modem owner reports occupancy independently of voice media demand.
 // Ringing, hold and calls which did not originate here also preempt input.
 extern "C" void marble_voice_occupied(bool occupied) {
@@ -1119,6 +1130,12 @@ extern "C" void marble_voice_demand(uint64_t value) {
     if (__atomic_exchange_n(&vgDemand,value,__ATOMIC_ACQ_REL)!=value)
         IOLockWakeup(lock,&count,false);
     IOLockUnlock(lock);
+}
+#else
+extern "C" void marble_input_close(void *) {}
+extern "C" int marble_input_read(void *,int16_t *,unsigned,unsigned *got) {
+    if (got) *got=0;
+    return ENXIO;
 }
 #endif
 extern "C" void native_marble_audio_start(void) {

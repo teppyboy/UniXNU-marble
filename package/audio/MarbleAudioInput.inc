@@ -57,12 +57,20 @@ extern "C" int marble_input_read(void *id,int16_t *pcm,unsigned frames,unsigned 
     IOLockUnlock(lock);
     return error;
 }
-static void publish() {
+static bool canPublishSpeaker() {
+    return graphsReady && up && !stopping;
+}
+static bool canPublishMic() {
     unsigned stage=0;
     if (!PE_parse_boot_argn("marble-ipa-stage",&stage,sizeof stage) || stage<64 ||
         stage>kLastIpaStage || !native_xigua_duplex[0] || !up || stopping ||
-        (stage>=86 && !native_xigua_memo_probe[20])) return;
-    const bool ready=marble_input_publish();
+        (stage>=86 && !native_xigua_memo_probe[20])) return false;
+    return true;
+}
+static void publish() {
+    if (canPublishSpeaker()) marble_speaker_publish();
+    if (!canPublishMic()) return;
+    const bool ready=marble_mic_publish();
     native_xigua_input_mics[0]=ready;
     diag[0]=ready;
 }
