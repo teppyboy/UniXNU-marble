@@ -67,7 +67,7 @@ static void sleepMs(uint32_t ms) {
     if (__atomic_exchange_n(&gVrrWake, 0u, __ATOMIC_ACQ_REL)) return;
     assert_wait_deadline(event_t(&gVrrWake), THREAD_UNINT, deadline);
     if (__atomic_load_n(&gVrrWake, __ATOMIC_ACQUIRE)) {
-        clear_wait(current_thread(), THREAD_INTERRUPTED);
+        clear_wait(current_thread(), THREAD_AWAKENED);
         __atomic_store_n(&gVrrWake, 0u, __ATOMIC_RELEASE);
         return;
     }
