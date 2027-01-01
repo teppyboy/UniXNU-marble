@@ -14,6 +14,7 @@ static const char policy_head[] =
  "<plist version=\"1.0\"><dict>";
 static char policy[4096], jobs[200];
 static const char cellular_jobs[] =
+ "com.apple.CommCenter,com.apple.WirelessRadioManager,"
  "com.apple.CommCenterMobileHelper,com.apple.CommCenterRootHelper,"
  "com.apple.telephonyutilities.callservicesd,com.apple.voicemail.vmd,com.apple.CallHistorySyncHelper";
 /* Verified unavailable hardware, diagnostic probes, crash-looping services, and
@@ -92,8 +93,25 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  for(const char *cursor=jobs;*cursor;)if((error=append_job(&cursor)))return error;
  {
   unsigned modem=0;
+  int has_modem_fw=0;
   PE_parse_boot_argn("marble-modem",&modem,sizeof(modem));
-  if(modem!=1)
+  if(modem==1) {
+   const char *fw="/private/var/marble/modem/modem.mbn";
+   int fw_fd=-1;
+   if(!copyout(fw,scratch,strlen(fw)+1)) {
+    struct open_args fw_op={.path=scratch,.flags=O_RDONLY|O_NOFOLLOW,.mode=0};
+    if(!open(p,&fw_op,&result)) {
+     fw_fd=result;
+     struct fstat64_args fw_sa={.fd=fw_fd,.ub=scratch+0x800};
+     struct stat64 fw_st={0};
+     if(!sys_fstat64(p,&fw_sa,&result) && !copyin(fw_sa.ub,&fw_st,sizeof(fw_st)))
+      has_modem_fw=S_ISREG(fw_st.st_mode) && fw_st.st_size>=4096;
+     struct close_args fw_cl={.fd=fw_fd};
+     (void)sys_close(p,&fw_cl,&result);
+    }
+   }
+  }
+  if(modem!=1 || !has_modem_fw)
    for(const char *cursor=cellular_jobs;*cursor;)if((error=append_job(&cursor)))return error;
  }
  {
