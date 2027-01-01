@@ -99,7 +99,7 @@ bool native_legacy_gop_mapping_observed(IOService *, IOMemoryMap *mapping, uint3
     marble_display_bytes = mapping->getLength();
     PE_Video video = {};
     if (PE_current_console(&video)) return false;
-    marble_display_pixels = static_cast<uint32_t *>(IOMalloc(mapping->getLength()));
+    marble_display_pixels = static_cast<uint32_t *>(IOMallocZero(mapping->getLength()));
     if (!marble_display_pixels) return false;
     marble_display_geometry[0] = width;
     marble_display_geometry[1] = height;
