@@ -71,6 +71,25 @@ class BluetoothProfile(unittest.TestCase):
                 cache = build.configure_jobs(data, enabled)
             labels = {job['Label'] for job in cache['LaunchDaemons'].values()}
             self.assertEqual(labels & build.ANALYSIS_JOBS, bt.JOBS if enabled else set())
+    def test_archived_system_build(self):
+        import build_marble_bluetooth_userspace as userspace
+        def build(product_build):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                plist = root / 'os/System/Library/CoreServices/SystemVersion.plist'
+                plist.parent.mkdir(parents=True)
+                plist.write_bytes(plistlib.dumps({'ProductBuildVersion': product_build,
+                                                  'ProductVersion': target.SYSTEM['version']}))
+                argv = ['build_marble_bluetooth_userspace', '--baseline-addon', str(root / 'addon'),
+                        '--os-root', str(root / 'os'), '--output', str(root / 'out')]
+                with patch.object(sys, 'argv', argv), \
+                        patch.object(userspace.subprocess, 'run', side_effect=RuntimeError('compiler invoked')):
+                    return userspace.main()
+        # The BlueTool source comes from the OS volume being packaged, not from the Data record.
+        with self.assertRaisesRegex(ValueError, 'original archived system'):
+            build('22H384')
+        with self.assertRaisesRegex(RuntimeError, 'compiler invoked'):
+            build(target.SYSTEM['build'])
 
 
 if __name__ == '__main__':

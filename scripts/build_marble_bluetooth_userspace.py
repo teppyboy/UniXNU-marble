@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline BlueTool development for the archived controller ABI."""
 import argparse
-from target import STORAGE, PAGE_SIZE
+from target import SYSTEM, PAGE_SIZE
 import hashlib
 import importlib.util
 import json
@@ -337,7 +337,7 @@ def main():
         parser.error('--advertising-instances requires --coherent-advertising')
     out = args.output.resolve()
     version = plistlib.loads((args.os_root / 'System/Library/CoreServices/SystemVersion.plist').read_bytes())
-    if version['ProductBuildVersion'] != json.loads(STORAGE.read_text())['build']:
+    if version['ProductBuildVersion'] != SYSTEM['build']:
         raise ValueError('BlueTool requires the original archived system')
     source = args.os_root / 'usr/sbin/BlueTool'
     (out / 'bin').mkdir(parents=True, exist_ok=True)
