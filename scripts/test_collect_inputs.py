@@ -30,7 +30,13 @@ class CollectInputsTests(unittest.TestCase):
             profile = Path(tmp) / 'storage.json'
             for bad in ({**PROFILE, 'data_logical_bytes': 4095},
                         {**PROFILE, 'data_logical_bytes': True},
-                        {**PROFILE, 'data_volume_uuid': 'not-a-uuid'}):
+                        {**PROFILE, 'data_volume_uuid': 'not-a-uuid'},
+                        {**PROFILE, 'data_volume_uuid': PROFILE['data_volume_uuid'].lower()},
+                        {**PROFILE, 'data_volume_uuid': PROFILE['data_volume_uuid'].replace('-', '')},
+                        {**PROFILE, 'data_volume_uuid': '{' + PROFILE['data_volume_uuid'] + '}'},
+                        {**PROFILE, 'userdata_tail_reserve_bytes': 0},
+                        {**PROFILE, 'userdata_tail_reserve_bytes': 2 << 20},
+                        {k: v for k, v in PROFILE.items() if k != 'userdata_tail_reserve_bytes'}):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     profile.write_text(json.dumps(bad))
                     collect_inputs.board_record(profile)

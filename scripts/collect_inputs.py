@@ -23,10 +23,18 @@ def board_record(profile):
         spec = json.loads(raw)
         uuid.UUID(spec['data_volume_uuid'])
         logical = spec['data_logical_bytes']
+        reserve = spec['userdata_tail_reserve_bytes']
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         raise ValueError(f'{profile}: invalid storage profile: {error}') from error
     if not isinstance(logical, int) or isinstance(logical, bool) or logical <= 0 or logical % 4096:
         raise ValueError('data_logical_bytes must be a positive 4096-byte multiple')
+    # The KernelSeed mailbox carries this string verbatim and MarbleRootDisk compares it with the
+    # APFS volume UUID property, which is published in canonical uppercase form.
+    if spec['data_volume_uuid'] != str(uuid.UUID(spec['data_volume_uuid'])).upper():
+        raise ValueError('data_volume_uuid must be the canonical uppercase UUID')
+    # MarbleUfs keeps the last 256 blocks (1 MiB) of the partition clear of the Data window.
+    if reserve != 1 << 20:
+        raise ValueError('userdata_tail_reserve_bytes must be 1048576')
     return {'storage_profile_sha256': hashlib.sha256(raw).hexdigest(),
             'data_logical_bytes': logical,
             'data_uuid': spec['data_volume_uuid']}

@@ -1,3 +1,4 @@
+import json
 import runpy
 import sys
 import tempfile
@@ -27,6 +28,18 @@ class ManifestReads(unittest.TestCase):
             board.write_text('{}')
             with self.assertRaisesRegex(RuntimeError, 'storage.json'):
                 target.storage()
+            profile = Path(tmp) / 'storage.json'
+            profile.write_text(json.dumps({'build': '24C101', 'data_logical_bytes': 68719476736,
+                                           'data_volume_uuid': '01234567-89AB-CDEF-0123-456789ABCDEF',
+                                           'userdata_tail_reserve_bytes': 1 << 20}))
+            record = {'storage_profile_sha256': target.digest(profile), 'data_logical_bytes': 68719476736,
+                      'data_uuid': '01234567-89ab-cdef-0123-456789abcdef'}
+            board.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, 'Data identity'):
+                target.storage()
+            record['data_uuid'] = '01234567-89AB-CDEF-0123-456789ABCDEF'
+            board.write_text(json.dumps(record))
+            self.assertEqual(target.storage()['data_logical_bytes'], 68719476736)
 
     def test_xigua(self):
         with tempfile.TemporaryDirectory() as tmp:

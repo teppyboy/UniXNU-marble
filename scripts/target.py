@@ -49,6 +49,6 @@ def storage():
     spec = read_json(STORAGE)
     if (board['storage_profile_sha256'] != digest(STORAGE)
             or board['data_logical_bytes'] != spec['data_logical_bytes']
-            or board['data_uuid'].upper() != spec['data_volume_uuid'].upper()):
+            or board['data_uuid'] != spec['data_volume_uuid']):
         raise ValueError('Data identity differs from the installed storage profile')
     return spec
