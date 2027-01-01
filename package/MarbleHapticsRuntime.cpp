@@ -113,27 +113,39 @@ int deviceWrite(dev_t, struct uio *uio, int) {
             else if (needed > kSegments - count) result = EWOULDBLOCK;
             else {
                 const auto *samples = reinterpret_cast<const int16_t *>(packet + 1);
-                for (unsigned offset = 0; offset < packet->frames; offset += kFramesPerSegment) {
-                    const unsigned frames = packet->frames - offset < kFramesPerSegment ?
-                        packet->frames - offset : kFramesPerSegment;
-                    unsigned peak = 0;
-                    for (unsigned i = 0; i < frames; ++i) {
-                        int sample = samples[offset + i];
-                        unsigned magnitude = unsigned(sample < 0 ? -sample : sample);
-                        if (magnitude > peak) peak = magnitude;
-                        if (sample) ++marble_haptics_runtime_stats[4];
-                    }
-                    if (peak > marble_haptics_runtime_stats[11]) marble_haptics_runtime_stats[11] = peak;
-                    Segment &segment = queue[(head + count) % kSegments];
-                    segment = {at + frameTicks(offset), at + frameTicks(offset + frames),
-                        peak < 128 ? 0u : (peak * 255u + 16384u) / 32768u, generation};
-                    ++count;
+                unsigned packetPeak = 0;
+                for (unsigned i = 0; i < packet->frames; ++i) {
+                    int sample = samples[i];
+                    unsigned magnitude = unsigned(sample < 0 ? -sample : sample);
+                    if (magnitude > packetPeak) packetPeak = magnitude;
+                    if (sample) ++marble_haptics_runtime_stats[4];
                 }
+                if (packetPeak > marble_haptics_runtime_stats[11]) marble_haptics_runtime_stats[11] = packetPeak;
                 ++marble_haptics_runtime_stats[2];
                 marble_haptics_runtime_stats[3] += packet->frames;
-                marble_haptics_runtime_stats[5] += needed;
-                if (count > marble_haptics_runtime_stats[12]) marble_haptics_runtime_stats[12] = count;
-                IOLockWakeup(lock, &count, false);
+                // Avoid waking the worker thread or arming 2 ms segment timers for
+                // silence when the queue is empty and the actuator is already quiet.
+                if (packetPeak < 128 && !count && !marble_haptics_runtime_stats[13]) {
+                    /* nothing to schedule */
+                } else {
+                    for (unsigned offset = 0; offset < packet->frames; offset += kFramesPerSegment) {
+                        const unsigned frames = packet->frames - offset < kFramesPerSegment ?
+                            packet->frames - offset : kFramesPerSegment;
+                        unsigned peak = 0;
+                        for (unsigned i = 0; i < frames; ++i) {
+                            int sample = samples[offset + i];
+                            unsigned magnitude = unsigned(sample < 0 ? -sample : sample);
+                            if (magnitude > peak) peak = magnitude;
+                        }
+                        Segment &segment = queue[(head + count) % kSegments];
+                        segment = {at + frameTicks(offset), at + frameTicks(offset + frames),
+                            peak < 128 ? 0u : (peak * 255u + 16384u) / 32768u, generation};
+                        ++count;
+                    }
+                    marble_haptics_runtime_stats[5] += needed;
+                    if (count > marble_haptics_runtime_stats[12]) marble_haptics_runtime_stats[12] = count;
+                    IOLockWakeup(lock, &count, false);
+                }
             }
         }
         IOLockUnlock(lock);
