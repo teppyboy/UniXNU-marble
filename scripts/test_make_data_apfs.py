@@ -15,15 +15,16 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / 'shared/source/scripts'))
-import data_template
-import make_data_apfs
-import mkapfs
-from unixnu import apfs_codec as C
-from unixnu import apfs_verify as V
+import data_template  # noqa: E402
+import make_data_apfs  # noqa: E402
+import mkapfs  # noqa: E402
+from unixnu import apfs_codec as C  # noqa: E402
+from unixnu import apfs_verify as V  # noqa: E402
 
 BS = 4096
 GIB = 1 << 30
@@ -37,6 +38,55 @@ def jtype(key):
 
 def joid(key):
     return struct.unpack_from('<Q', key)[0] & ((1 << 60) - 1)
+
+
+class OutputTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.image = Path(work.name) / 'out.img'
+        self.record = self.image.with_suffix('.json')
+
+    def refuse(self):
+        argv = ['make_data_apfs.py', '--out', str(self.image), '--gib', '3', '--json', str(self.record)]
+        with mock.patch.object(sys, 'argv', argv), mock.patch('sys.stderr'), self.assertRaises(SystemExit) as error:
+            make_data_apfs.main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_alias(self):
+        self.record = self.image
+        self.refuse()
+        self.assertFalse(self.image.exists())
+
+    def test_existing_record(self):
+        self.record.write_bytes(b'keep')
+        self.refuse()
+        self.assertEqual(self.record.read_bytes(), b'keep')
+        self.assertFalse(self.image.exists())
+
+    def test_dangling_links(self):
+        target = self.image.with_name('missing')
+        for path in (self.image, self.record):
+            with self.subTest(path=path):
+                path.symlink_to(target)
+                self.refuse()
+                self.assertFalse(target.exists())
+                path.unlink()
+
+    def test_racing_creator(self):
+        layout = mkapfs.Container.layout
+        for path in (self.image, self.record):
+            def race(container, path=path):
+                layout(container)
+                with path.open('xb') as stream:
+                    stream.write(b'keep')
+            with self.subTest(path=path), mock.patch.object(mkapfs.Container, 'layout', race), \
+                    mock.patch.object(mkapfs.Container, 'write') as write:
+                self.refuse()
+                write.assert_not_called()
+                with path.open('rb') as stream:
+                    self.assertEqual(stream.read(4), b'keep')
+                path.unlink()
 
 
 class DataContainerTests(unittest.TestCase):
@@ -169,7 +219,8 @@ class DataContainerTests(unittest.TestCase):
         (var / 'mobile/Library/Preferences/.GlobalPreferences.plist').write_bytes(plistlib.dumps({'Kept': 1}))
         tree = mkapfs.read_tree(source)
         manifest = self.dir / f'owners-{compress}'
-        manifest.write_text('40711\t501\t501\tprivate/var/mobile\n'
+        manifest.write_text('40755\t0\t0\tprivate/var\n'
+                            '40711\t501\t501\tprivate/var/mobile\n'
                             '40755\t501\t501\tprivate/var/mobile/Library\n'
                             '100600\t64\t65\tprivate/var/db/blob\n')
         mkapfs.apply_manifest(tree, manifest)

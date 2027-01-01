@@ -26,11 +26,13 @@ parses the container and lists the volume.
 """
 import argparse
 import json
+import os
 import stat
 import sys
 import tempfile
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -59,7 +61,7 @@ def ensure_dirs(root):
     root.children['tmp'].mode = stat.S_IFDIR | 0o1777
 
 
-def make(out, gib, volume_uuid, root_dir=None, when=None, manifest=None):
+def make(out, gib, volume_uuid, root_dir=None, when=None, manifest=None, *, record_path=None):
     """Write the container to `out` and return its record."""
     if not 3 <= gib <= 1024:
         raise ValueError('--gib must be in 3..1024')
@@ -75,10 +77,15 @@ def make(out, gib, volume_uuid, root_dir=None, when=None, manifest=None):
                            role=ROLE_DATA, volume_uuid=volume_uuid.bytes)
     container = mkapfs.Container([volume], 256, str(volume_uuid), blocks=blocks)
     container.layout()
-    free = container.write(str(out))
-    return {'output': str(out), 'logical_bytes': blocks * BS, 'block_size': BS,
-            'block_count': blocks, 'free_blocks': free, 'volume_uuid': str(volume_uuid).upper(),
-            'role': ROLE_DATA, 'extents': container.ranges}
+    with open(out, 'xb') as image, (record_path.open('x') if record_path else nullcontext()) as stream:
+        # Container.write opens in wb mode and closes its argument; never reopen the path.
+        free = container.write(os.dup(image.fileno()))
+        record = {'output': str(out), 'logical_bytes': blocks * BS, 'block_size': BS,
+                  'block_count': blocks, 'free_blocks': free, 'volume_uuid': str(volume_uuid).upper(),
+                  'role': ROLE_DATA, 'extents': container.ranges}
+        if stream:
+            stream.write(json.dumps(record, indent=2) + '\n')
+        return record
 
 
 def main():
@@ -90,8 +97,11 @@ def main():
     ap.add_argument('--time', type=int, help='every timestamp, in seconds; default: now')
     ap.add_argument('--json', type=Path, help='write the record here')
     args = ap.parse_args()
-    if args.out.exists():
-        ap.error('refuse to overwrite ' + str(args.out))
+    for path in (args.out, args.json):
+        if path is not None and os.path.lexists(path):
+            ap.error('refuse to overwrite ' + str(path))
+    if args.json and args.out.resolve() == args.json.resolve():
+        ap.error('--out and --json must be distinct')
     try:
         volume_uuid = uuid.UUID(args.uuid) if args.uuid else uuid.uuid4()
     except ValueError as error:
@@ -104,9 +114,10 @@ def main():
             root, manifest = Path(work) / 'var', Path(work) / 'manifest'
             root.mkdir()
             data_template.extract(args.os_image, root, manifest)
-        record = make(args.out, args.gib, volume_uuid, root, args.time, manifest)
-    if args.json:
-        args.json.write_text(json.dumps(record, indent=2) + '\n')
+        try:
+            record = make(args.out, args.gib, volume_uuid, root, args.time, manifest, record_path=args.json)
+        except FileExistsError as error:
+            ap.error('refuse to overwrite ' + str(error.filename))
     print(f"make_data_apfs.py: {record['output']}: {record['block_count']} blocks of "
           f"{record['block_size']} bytes, {record['free_blocks']} free, volume UUID "
           f"{record['volume_uuid']}, {len(record['extents'])} written ranges")
