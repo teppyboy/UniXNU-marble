@@ -494,7 +494,10 @@ extern "C" IOReturn native_gop_scanout_present(uint32_t slot) {
             __atomic_store_n(&marble_scanout_latch_count, count + 1, __ATOMIC_RELEASE);
         }
     }
-    else failed=true;
+    else if (status==kIOReturnBusy) {
+        ownership.pending=MarbleScanoutSlots;
+        marble_scanout_state[8]=ownership.pending;
+    } else failed=true;
     IOLockUnlock(scanoutLock);return status;
 }
 extern "C" bool native_gop_scanout_snapshot(void *output, uint64_t capacity) {
@@ -521,22 +524,9 @@ extern "C" bool native_gop_scanout_snapshot(void *output, uint64_t capacity) {
 // TCS3701 sensor (factory CWB center (745, 51) on 1080x2400) for per-channel
 // RGB leakage subtraction without allocating or stalling the display path.
 extern "C" bool native_marble_sample_als_patch(uint8_t rgbOut[3]) {
-    static uint8_t sLastAlsRgb[3];
-    static bool sLastAlsRgbValid = false;
     if (!rgbOut) return false;
-    if (!ready || !scanoutMdp || !mailbox || native_gop_scanout_is_parked()) {
-        sLastAlsRgbValid = false;
-        return false;
-    }
-    if (scanoutMdp[(kVig0 + 0x38) / 4] & 1U) { // BWC_EN (UBWC frame)
-        if (sLastAlsRgbValid) {
-            rgbOut[0] = sLastAlsRgb[0];
-            rgbOut[1] = sLastAlsRgb[1];
-            rgbOut[2] = sLastAlsRgb[2];
-            return true;
-        }
-        return false;
-    }
+    if (!ready || !scanoutMdp || !mailbox || native_gop_scanout_is_parked()) return false;
+    if (scanoutMdp[(kVig0 + 0x38) / 4] & 1U) return false; // BWC_EN (UBWC frame)
     const uint32_t iova = scanoutMdp[(kPipeOffsets[0] + 0x14) / 4];
     const uint32_t stride = scanoutMdp[(kPipeOffsets[0] + 0x24) / 4];
     uint32_t srcW = mailbox->width, srcH = mailbox->height;
@@ -583,10 +573,6 @@ extern "C" bool native_marble_sample_als_patch(uint8_t rgbOut[3]) {
     rgbOut[0] = uint8_t(sumR / count);
     rgbOut[1] = uint8_t(sumG / count);
     rgbOut[2] = uint8_t(sumB / count);
-    sLastAlsRgb[0] = rgbOut[0];
-    sLastAlsRgb[1] = rgbOut[1];
-    sLastAlsRgb[2] = rgbOut[2];
-    sLastAlsRgbValid = true;
     return true;
 }
 extern "C" void native_gop_scanout_restore() {

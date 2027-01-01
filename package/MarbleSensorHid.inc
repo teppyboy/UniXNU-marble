@@ -189,6 +189,9 @@ class MarbleSensorInput : public IOHIDDevice {
     int32_t alsHist[3]={};
     int32_t alsSmooth=-1;
     uint8_t alsHistCount=0,alsHistIdx=0;
+#if MARBLE_ALS_BRIDGE
+    bool alsBridgeActive=false;
+#endif
     bool matched=false;
     uint32_t sent=0;
 public:
@@ -234,7 +237,7 @@ public:
 #if MARBLE_ALS_BRIDGE
         if (index==2) {
             if (!screenOn) {
-                alsHistCount=0;alsHistIdx=0;alsSmooth=-1;
+                alsHistCount=0;alsHistIdx=0;alsSmooth=-1;alsBridgeActive=false;
             } else {
                 uint32_t crgb[8]={};
                 if (marble_als_snapshot(crgb) && crgb[0] && crgb[0]!=lastAlsSeq) {
@@ -256,7 +259,10 @@ public:
                     xyz[0]=alsSmooth;
                     stamp=mach_absolute_time();
                     lastAlsSeq=crgb[0];
+                    alsBridgeActive=true;
                     haveSample=true;
+                } else if (alsBridgeActive) {
+                    return;
                 }
             }
         }
