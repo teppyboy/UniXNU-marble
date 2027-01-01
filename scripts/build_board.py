@@ -150,7 +150,8 @@ def board_sources():
             continue
         elif old.stem == 'MarbleUiPolicy27':
             source = PKG/'runtime/MarbleUiPolicy27.c'
-        elif (old.stem in ('MarbleModem', 'MarbleCodecDevice', 'MarbleIpaFirmware', 'coachz_baseband')
+        elif (old.stem in ('MarbleModem', 'MarbleCodecDevice', 'MarbleIpaFirmware', 'coachz_baseband',
+                            'MarbleSdxQrtr')
               or group == 'runtime' or group.endswith(('-runtime', '-display', '-ioav'))
               or old.stem in ('MarbleSurfaceClock', 'MarbleSystemOS', 'MarbleUiPolicy')):
             continue
