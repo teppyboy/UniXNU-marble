@@ -36,12 +36,13 @@ import time
 import unittest
 import zlib
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parents[1] / 'shared/source/scripts'
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(HERE.parent))
-from unixnu import apfs_codec, apfs_verify
+from unixnu import apfs_codec, apfs_seal, apfs_verify
 
 SEALER = str(SCRIPTS / 'unixnu/apfs_seal.py')
 VERIFIER = str(SCRIPTS / 'unixnu/apfs_verify.py')
@@ -949,6 +950,13 @@ class TestSealed(unittest.TestCase):
         self.assertEqual(S['rc'], 0, f"sealer exit {S['rc']}:\n{S['log'][-3000:]}")
         self.assertTrue(os.path.exists(S['out']), 'no output file')
         self.assertEqual(os.path.getsize(S['out']), NB * BS)
+
+    def test_same_input_gives_same_image(self):
+        S = do_seal()
+        out = os.path.join(fresh_dir('again'), 'sealed.img')
+        with patch.object(apfs_seal.time, 'time', return_value=4102444800.0):
+            apfs_seal.main(['--in', S['syn'], '--out', out])
+        self.assertEqual(sha256_file(out), sha256_file(S['out']))
 
     def test_input_unchanged(self):
         S = do_seal()

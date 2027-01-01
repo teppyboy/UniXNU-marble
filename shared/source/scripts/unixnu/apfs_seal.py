@@ -115,7 +115,7 @@ UNPROVEN = [
     "decmpfs type 4: chunk table entry offsets are relative to 0x104 and a "
     "slot whose first byte is 0xff is stored uncompressed (container format only; "
     "the hashed bytes are the decompressed content, confirmed in the kext).",
-    "snapshot timestamps (create/change time = the sealing time) and the "
+    "snapshot timestamps (create/change time = the source volume's last modification) and the "
     "apfs_modified_by ring contents (shifted with a new entry "
     "{id 'apfs', timestamp, last_xid = the transaction xid}).",
     "reaper / reap_list / IP free-queue tree blocks copied with o_xid = the "
@@ -863,13 +863,6 @@ def fail(msg) -> NoReturn:
     sys.exit(1)
 
 
-APFS_EPOCH = 978307200
-
-
-def apfs_now():
-    return (int(time.time()) - APFS_EPOCH) * 1000000000
-
-
 def seal(args):
     t0 = time.time()
     out_f = None
@@ -969,7 +962,7 @@ def seal(args):
         alloc = Allocator(mv, cib)
         plan = []
         root_oid = nx['nx_next_oid']       # virtual oids live in the container space
-        now = apfs_now()
+        now = vsb['apfs_last_mod_time']    # not the clock: one input always gives one image
         snap_name = b'com.apple.os.update-%x\0' % XID
         snk, snv = build_snap_name(dict(obj_id_and_type=(JT_SNAP_NAME << 60) | MAX_KEY,
                                         name_len=len(snap_name), name=snap_name,
