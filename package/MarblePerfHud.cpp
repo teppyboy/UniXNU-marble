@@ -273,6 +273,7 @@ struct Telemetry {
     uint32_t fps10, low10, maxGapMs, subHz, vb10, panelHz;
     uint8_t lpm, lim;
     int32_t batPct, batMv, batMa, batTempC10, batMw;
+    bool batTempValid;
     bool external, charging, full;
     int32_t usbMv, usbMa, usbMw;
     int32_t sysMw;
@@ -306,8 +307,10 @@ static void renderHud(uint32_t *px, const Telemetry &t) {
     drawText(px, 36, 14, "MARBLE HUD", cWhite);
 
     char hdrRight[24];
-    snprintf(hdrRight, sizeof(hdrRight), "%3d%% %2d.%d^C",
-             t.batPct, t.batTempC10 / 10, (t.batTempC10 < 0 ? -t.batTempC10 : t.batTempC10) % 10);
+    if (t.batTempValid)
+        snprintf(hdrRight, sizeof(hdrRight), "%3d%% %2d.%d^C",
+                 t.batPct, t.batTempC10 / 10, (t.batTempC10 < 0 ? -t.batTempC10 : t.batTempC10) % 10);
+    else snprintf(hdrRight, sizeof(hdrRight), "%3d%% --.-^C", t.batPct);
     drawText(px, 300, 14, hdrRight, t.batTempC10 >= 430 ? cRed : cWhite);
 
     // Battery mini-bar on top right.
@@ -598,8 +601,9 @@ static void hudWorker(void *, wait_result_t) {
         t.batPct = native_battery_stats[1];
         t.batMv = native_battery_stats[2];
         t.batMa = native_battery_stats[3];
-        t.batTempC10 = native_battery_stats[4] / 10;
         const int32_t flags = native_battery_stats[5];
+        t.batTempValid = (flags & 32) != 0;
+        if (t.batTempValid) t.batTempC10 = native_battery_stats[4] / 10;
         t.external = (flags & 2) != 0;
         t.charging = (flags & 4) != 0;
         t.full = (flags & 8) != 0;

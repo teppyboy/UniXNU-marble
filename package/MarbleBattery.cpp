@@ -39,7 +39,7 @@ extern "C" MarbleAdspChannel *marble_adsp_channel(const char *, uint32_t, uint32
 extern "C" void native_marble_touch_report(char *, unsigned) __attribute__((weak_import));
 extern "C" int marble_adsp_send(MarbleAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed), [1] percent, [2] mV,
-// [3] mA, [4] temperature (raw), [5] flags (bit 0 present, 1 external, 2 charging, 3 full, 4 notifications enabled), [6] refresh
+// [3] mA, [4] governor centi-C (5000 if unavailable), [5] flags (bit 0 present, 1 external, 2 charging, 3 full, 4 notifications enabled, 5 thermal sample valid), [6] refresh
 // cycles, [7] answers, [8] timeouts | errors << 16, [9] notifications, [10] USB type (raw), [11] full mAh, [12] design mAh,
 // [13] cycles, [14] messages dropped (ring full) | ignored << 16, [15] send refusals
 extern "C" {extern volatile int32_t native_battery_stats[16];}
@@ -316,7 +316,8 @@ class MarbleBattery : public IOPMPowerSource {
     IOSimpleLock *ringLock = nullptr;
     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
     uint32_t ringHead = 0, ringCount = 0;
-    volatile uint32_t channelUp = 0, channelChanged = 0;
+    enum { ChannelUp = 1, ChannelLost = 2 };
+    volatile uint32_t channelEvents = 0;
     bool wasUp = false, published = false;
     bool rootDomainAcKnown = false, rootDomainAcConnected = false;
     uint32_t refreshes = 0;
@@ -383,8 +384,14 @@ class MarbleBattery : public IOPMPowerSource {
 
     static void dspState(void *context, int up) {
         MarbleBattery *self = static_cast<MarbleBattery *>(context);
-        __atomic_store_n(&self->channelUp, up ? 1u : 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&self->channelChanged, 1u, __ATOMIC_RELEASE);
+        // Preserve a loss even when reconnect precedes the inbox callback.
+        if (up) __atomic_fetch_or(&self->channelEvents, ChannelUp, __ATOMIC_RELEASE);
+        else {
+            IOSimpleLockLock(self->ringLock);
+            self->ringCount = 0;
+            __atomic_store_n(&self->channelEvents, ChannelLost, __ATOMIC_RELEASE);
+            IOSimpleLockUnlock(self->ringLock);
+        }
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
     }
     static void dspReceive(void *context, const uint8_t *data, uint32_t length) {
@@ -467,9 +474,25 @@ class MarbleBattery : public IOPMPowerSource {
         unsigned enabled = 0;
         return PE_parse_boot_argn("marble-battery-log", &enabled, sizeof(enabled)) && enabled == 1;
     }();
+    void publishThermal(const MarbleBatterySnapshot &s) {
+        const bool valid = marble_battmgr_thermal_valid(&bm, &s);
+        const int thermal = marble_battmgr_governor(&bm, &s, chargeNowMs() - monitorReadMs);
+        if (!valid) native_battery_stats[5] = native_battery_stats[5] & ~32;
+        native_battery_stats[4] = thermal;
+        if (valid) native_battery_stats[5] = native_battery_stats[5] | 32;
+        if (valid) number("Temperature", s.temperature);
+        else {
+            // updateStatus copies cached properties back into the registry.
+            properties->removeObject("Temperature");
+            removeProperty("Temperature");
+        }
+        flag("MarbleThermalValid", valid);
+        number("MarbleThermalCentiC", !valid ? 0 : thermal, 64);
+    }
     void publish() {
         MarbleBatterySnapshot s;
         marble_battmgr_snapshot(&bm, &s);
+        publishThermal(s);
         recordRaw();
         clock_sec_t seconds = 0;
         clock_usec_t microseconds = 0;
@@ -557,7 +580,6 @@ class MarbleBattery : public IOPMPowerSource {
             int32_t(ucsi.status), int32_t(bm.completed_valid)};
         for (unsigned i = 0; i < 16; ++i) marble_charge_history[seq % 256][i] = row[i];
         __atomic_store_n(&marble_charge_sequence, seq + 1, __ATOMIC_RELEASE);
-        if (s.temperature_valid) number("Temperature", s.temperature);
         if ((bm.completed_valid & (1u << BmGaugeRemaining)) && bm.value[BmGaugeRemaining] >= 0 &&
             (bm.completed_valid & (1u << BmGaugeFull)) && bm.value[BmGaugeFull] > 0 &&
             bm.value[BmGaugeRemaining] <= bm.value[BmGaugeFull])
@@ -605,10 +627,7 @@ class MarbleBattery : public IOPMPowerSource {
             }
         }
         native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
-        const int thermal = marble_battmgr_thermal_sample(&bm, s.temperature, chargeNowMs() - monitorReadMs);
-        native_battery_stats[4] = thermal;
-        number("MarbleThermalCentiC", thermal, 64);
-        native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
+        native_battery_stats[5] = (native_battery_stats[5] & 32) | s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         // Match AppleSmartBattery's epoch-seconds read-completion properties.
@@ -657,8 +676,28 @@ class MarbleBattery : public IOPMPowerSource {
     static void inboxAction(OSObject *owner, IOInterruptEventSource *, int) {
         MarbleBattery *self = OSDynamicCast(MarbleBattery, owner);
         if (!self) return;
-        if (__atomic_exchange_n(&self->channelChanged, 0u, __ATOMIC_ACQ_REL)) {
-            const bool up = __atomic_load_n(&self->channelUp, __ATOMIC_ACQUIRE) != 0;
+        const uint32_t events = __atomic_exchange_n(&self->channelEvents, 0u, __ATOMIC_ACQ_REL);
+        if (events) {
+            const bool up = events & ChannelUp;
+            if (events & ChannelLost) {
+                self->wasUp = false;
+                self->flag("MarblePowerValid", false);
+                self->number("MarbleMonitorDeciC", 0, 64);
+                self->number("MarbleMonitorUpdates", 0);
+                self->monitorReadMs = 0;
+                IOSimpleLockLock(gaugeLock);
+                gaugeLatestValid = false;
+                IOSimpleLockUnlock(gaugeLock);
+                self->authTimer->cancelTimeout();
+                marble_charge_auth_init(&self->auth, self->miPps ? &kChargeCrypto : nullptr);
+                self->authGeneration = 0;
+                self->request->cancelTimeout();self->ucsiTimer->cancelTimeout();self->ucsi={};
+                self->gaugeTimer->cancelTimeout();
+                if (self->hudPowerTimer) self->hudPowerTimer->cancelTimeout();
+                marble_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                self->publishThermal({});
+                if (self->published) self->updateStatus();
+            }
             if (up && !self->wasUp) {
                 marble_battmgr_monitor(&self->bm, __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE));
                 self->sendUcsi(ucsi_start(&self->ucsi,self->ucsiOutput));
@@ -670,18 +709,6 @@ class MarbleBattery : public IOPMPowerSource {
                 self->refresh->setTimeoutMS(kRefreshMs);
                 if (self->hudFastPoll && self->hudPowerTimer) self->hudPowerTimer->setTimeoutMS(1500);
                 if (__atomic_load_n(&gaugeUsers, __ATOMIC_ACQUIRE)) self->gaugeTimer->setTimeoutMS(1000);
-            }
-            if (!up && self->wasUp) {
-                IOSimpleLockLock(gaugeLock);
-                gaugeLatestValid = false;
-                IOSimpleLockUnlock(gaugeLock);
-                self->authTimer->cancelTimeout();
-                marble_charge_auth_init(&self->auth, self->miPps ? &kChargeCrypto : nullptr);
-                self->authGeneration = 0;
-                self->request->cancelTimeout();self->ucsiTimer->cancelTimeout();self->ucsi={};
-                self->gaugeTimer->cancelTimeout();
-                if (self->hudPowerTimer) self->hudPowerTimer->cancelTimeout();
-                marble_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
             }
             self->wasUp = up;
         }

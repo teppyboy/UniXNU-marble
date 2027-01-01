@@ -81,6 +81,16 @@ void marble_battmgr_init(MarbleBattmgr *b);
 void marble_battmgr_monitor(MarbleBattmgr *b, int blank);
 /* Conservative CPU/GPU thermal input in centi-C, independent of charge policy. */
 int marble_battmgr_thermal_sample(const MarbleBattmgr *b, int standard, uint64_t age_ms);
+static inline int marble_battmgr_thermal_valid(const MarbleBattmgr *b, const MarbleBatterySnapshot *s)
+{
+    return s->temperature_valid && (b->completed_valid & (1u << BmTemperature));
+}
+static inline int marble_battmgr_governor(const MarbleBattmgr *b, const MarbleBatterySnapshot *s, uint64_t age_ms)
+{
+    /* Existing highest CPU skin tier also selects the strictest GPU ceiling. */
+    if (!marble_battmgr_thermal_valid(b, s)) return 5000;
+    return marble_battmgr_thermal_sample(b, s->temperature, age_ms);
+}
 /* Negotiated source budget. Higher Type-C requests require firmware's
  * compliance flag; PD and source-role charging stay firmware-owned. */
 void marble_battmgr_source_budget(MarbleBattmgr *b,uint32_t known,uint32_t firmware_owned,uint32_t budget_ua);

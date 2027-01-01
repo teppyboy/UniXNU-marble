@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "../MarbleBattmgr.h"
+#include "../MarbleSchedPolicy.h"
 static uint32_t get(const uint8_t *p) {return p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
 static void put(uint8_t *p,uint32_t v) {for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(v>>(8*i));}
 static int32_t battery[22]={1,1,1,3,7300,100,4000000,4010000,4460000,-448000,2000000,16,2000000,3840,2,3022,419,5000000,4140000,0,600,65535};
@@ -80,6 +81,32 @@ static void monitor_test(void) {
     b.value[BmCapacity]=INT32_MAX;marble_battmgr_snapshot(&b,&s);
     assert(!s.charge_known);
 }
+static int governor(const MarbleBattmgr *b, uint64_t age) {
+    MarbleBatterySnapshot s;
+    marble_battmgr_snapshot(b,&s);
+    return marble_battmgr_governor(b,&s,age);
+}
+static void disconnect_test(void) {
+    MarbleBattmgr b;
+    marble_battmgr_init(&b);
+    marble_battmgr_refresh(&b,1);cycle(&b);
+    assert(governor(&b,0)==3840);
+    marble_battmgr_init(&b);
+    for (unsigned age=0;age<=31000;age+=31000) {
+        int t=governor(&b,age);
+        assert(marble_skin_domain_cap_khz(1,t,2400000)==1113600);
+        assert(marble_skin_domain_cap_khz(2,t,2400000)==marble_prime_parity_khz(1113600));
+        assert(marble_skin_gpu_cap_level(t,0,1)==3);
+    }
+    marble_battmgr_refresh(&b,1);
+    assert(governor(&b,31000)==5000);
+    battery[13]=4900;cycle(&b);
+    assert(governor(&b,0)==4900);
+    b.completed_valid &= ~(1u<<BmTemperature);
+    assert(marble_skin_domain_cap_khz(1,governor(&b,0),2400000)==1113600);
+    battery[13]=3840;marble_battmgr_refresh(&b,0);cycle(&b);
+    assert(governor(&b,0)==3840);
+}
 int main(void) {
     MarbleBattmgr b;MarbleBatterySnapshot s;uint8_t q[24],r[24]={0};
     marble_battmgr_init(&b);marble_battmgr_refresh(&b,1);cycle(&b);marble_battmgr_snapshot(&b,&s);
@@ -108,6 +135,7 @@ int main(void) {
     put(r+4,2);assert(marble_battmgr_receive(&b,r,12)==BmIgnored);assert(marble_battmgr_receive(&b,r,16)==BmNotified);
     cycle(&b);assert(b.notifications==1);
     monitor_test();
+    disconnect_test();
     puts("battery protocol, units, current limits, disconnect, timeout: passed");
     return 0;
 }
