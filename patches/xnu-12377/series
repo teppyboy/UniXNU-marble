@@ -18,3 +18,5 @@ marble-systemos-mount.patch
 marble-swapin-io-bootarg.patch
 # fix(xnu): accept early security initializers that return nothing
 marble-security-init-void.patch
+# fix(xnu): enable CONFIG_UNION_MOUNTS in RELEASE for SystemOS and overlay mounts
+marble-union-mounts.patch
