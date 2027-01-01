@@ -31,7 +31,9 @@ static const char board_bg_jobs[] =
  "com.apple.nanoprefsyncd.2,com.apple.nanotimekitcompaniond,com.apple.wcd,"
  "com.apple.nearbyd,com.apple.routined,"
  "com.apple.momentsd,com.apple.icloud.findmydeviced,"
- "com.apple.spotlightknowledged.updater,com.apple.tipsd";
+ "com.apple.spotlightknowledged.updater,com.apple.tipsd,"
+ "com.apple.aonsensed,com.apple.seld,"
+ "com.apple.iomfb_bics_daemon,com.apple.iomfb_fdr_loader,com.apple.mtmergeprops";
 volatile int sheng_watchdog_policy_status=-1;
 extern uint32_t vm_compressor_mode __attribute__((weak_import));
 extern boolean_t memorystatus_freeze_enabled __attribute__((weak_import));
