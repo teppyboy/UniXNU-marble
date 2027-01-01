@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81525d11ce 100644
+index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..c5b3aeaad018755c337d1ff43b82ad9c4cf0cd1b 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -12,6 +12,9 @@
@@ -72,7 +72,15 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    }
    return TRUE;
  }
-@@ -583,12 +596,17 @@ Boot (
+@@ -531,6 +544,7 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+   if (EFI_ERROR (Status)) {
+     CHAR16 Line[96];
+     UINTN  Row = 1;
++    Print (L"DARWINBOOT: no window: need 0x%lx bytes, largest free run 0x%lx at 0x%lx\n", WindowSize, BestBytes, BestStart);
+     UnicodeSPrint (Line, sizeof (Line), L"NO WINDOW %lx BIG RUN %lx @ %lx", WindowSize, BestBytes, BestStart);
+     DiagDraw (Line, 0);
+     for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+@@ -583,12 +597,17 @@ Boot (
    BOOLEAN                         KeepPacked;
    UINTN                           TrustCacheOffset;
    UINT64                          TrustCacheAddress;
@@ -90,7 +98,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    DARWIN_BOOT_ARGS                *Args;
    EFI_MEMORY_DESCRIPTOR           *Map;
    UINTN                           Capacity;
-@@ -621,6 +639,7 @@ Boot (
+@@ -621,6 +640,7 @@ Boot (
        CommandLine[Index] = (CHAR8)Request->BootArgs[Index];
      }
    }
@@ -98,7 +106,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    Root = NULL;
    Image = NULL;
    Tree = NULL;
-@@ -632,12 +651,26 @@ Boot (
+@@ -632,12 +652,26 @@ Boot (
    TreePath = NULL;
    Map = NULL;
    Address = 0;
@@ -126,7 +134,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    if (EFI_ERROR (Status)) { goto Fail; }
    Status = ParseKernel (Image, ImageSize, &Kernel);
    if (EFI_ERROR (Status)) { goto Fail; }
-@@ -652,10 +685,11 @@ Boot (
+@@ -652,12 +686,24 @@ Boot (
    RamdiskOffset = MAX_UINTN;
    TrustCacheOffset = MAX_UINTN;
    AddonOffset = MAX_UINTN;
@@ -137,9 +145,23 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
 -  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
 +  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &RootOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
-   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+-  if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
++  if (WindowSize == 0) {
++    if (RootStage != NULL) {
++      if (!DarwinWindowSizeValid (RootStage->KernelBytes)) {
++        Print (L"DARWINBOOT: RootStage kernel window 0x%lx bytes at 0x%lx refused: need 256 MiB..8 GiB in 2 MiB steps\n",
++               (UINT64)RootStage->KernelBytes, (UINT64)RootStage->KernelBase);
++        Status = EFI_COMPROMISED_DATA; goto Fail;
++      }
++      WindowSize = RootStage->KernelBytes;
++    } else {
++      WindowSize = WINDOW_SIZE;
++    }
++  }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -719,14 +753,33 @@ Boot (
+   if (Request->Ramdisk != NULL) {
+     if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
+@@ -719,39 +765,67 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -157,6 +179,9 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
 +    if ((RootStage == NULL) || (RootStage->Magic != ROOT_STAGE_MAGIC) ||
 +        (RootStage->Version != ROOT_STAGE_VERSION) || (RootStage->KernelBytes != WindowSize) ||
 +        (RootStage->KernelBase == 0) || (RootStage->KernelBase & (BLOCK_SIZE - 1))) {
++      Print (L"DARWINBOOT: RootStage refused: base 0x%lx bytes 0x%lx window 0x%lx present %u\n",
++             RootStage ? (UINT64)RootStage->KernelBase : 0, RootStage ? (UINT64)RootStage->KernelBytes : 0,
++             WindowSize, RootStage != NULL);
 +      Status = EFI_COMPROMISED_DATA; goto Fail;
 +    }
 +    Address = RootStage->KernelBase + (Kernel.Base & (BLOCK_SIZE - 1));
@@ -178,7 +203,12 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
    Used = ALIGN_VALUE (PolicyAddress + PolicySize, SIZE_16KB) - Address;
    if (Used > WindowSize - BLOCK_SIZE) {
-@@ -736,22 +789,26 @@ Boot (
+-    Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
++    Print (L"DARWINBOOT: used 0x%lx window 0x%lx base 0x%lx kernel 0x%lx ramdisk 0x%lx addon 0x%lx policies 0x%lx\n",
++           (UINT64)Used, (UINT64)WindowSize, (UINT64)Address, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes,
++           (UINT64)AddonSize, (UINT64)PolicySize);
+     Status = EFI_BAD_BUFFER_SIZE;
+     goto Fail;
    }
    ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
    for (Index = 0; Index < Kernel.Count; Index++) {
@@ -201,14 +231,14 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    Args->DeviceTreeLength = (UINT32)TreeSize;
    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
    CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
-+  if (RootStage != NULL) {
++  if ((RootStage != NULL) && (RootOffset != MAX_UINTN)) {
 +    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RootOffset), (UINTN)RootStage);
 +    WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RootOffset + 8), sizeof (*RootStage));
 +  }
    if (Request->Ramdisk != NULL) {
      if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
      else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
-@@ -761,7 +818,7 @@ Boot (
+@@ -761,7 +835,7 @@ Boot (
    if (TrustCaches != NULL) {
      CopyMem ((VOID *)(UINTN)TrustCacheAddress, TrustCaches, TrustCacheSize);
      WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + TrustCacheOffset), TrustCacheAddress);
@@ -217,7 +247,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
      FreePool (TrustCaches); TrustCaches = NULL;
    }
    if (Addon != NULL) {
-@@ -783,7 +840,7 @@ Boot (
+@@ -783,7 +857,7 @@ Boot (
    Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
    if (EFI_ERROR (Status)) { goto Fail; }
    Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
@@ -226,7 +256,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
           Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
    Print (L"DARWINBOOT: command line: %a\n", CommandLine);
-@@ -795,20 +852,30 @@ Boot (
+@@ -795,20 +869,30 @@ Boot (
    // screen first. This is what stays visible if the kernel never draws.
    //
    DEBUG ((DEBUG_ERROR, "\fDARWINBOOT: hand-off to the kernel\n\n"));
@@ -263,7 +293,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    for (Attempt = 0; Attempt < 3; Attempt++) {
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
-@@ -818,7 +885,7 @@ Boot (
+@@ -818,7 +902,7 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
@@ -272,7 +302,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -834,18 +901,21 @@ Fail:
+@@ -834,18 +918,21 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -295,7 +325,7 @@ index 3b6cafc015e19dc291a0bbfd7fe6af71103360db..3932b495a601432dd1d56ce74672ad81
    return gBS->UninstallMultipleProtocolInterfaces (ImageHandle, &gUniXNULoaderProtocolGuid, &mLoader, NULL);
  }
  
-@@ -863,7 +933,10 @@ DarwinBootEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
+@@ -863,7 +950,10 @@ DarwinBootEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
    Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded);
    if (EFI_ERROR (Status)) { return Status; }
    mImage = ImageHandle;

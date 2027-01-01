@@ -544,6 +544,7 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
   if (EFI_ERROR (Status)) {
     CHAR16 Line[96];
     UINTN  Row = 1;
+    Print (L"DARWINBOOT: no window: need 0x%lx bytes, largest free run 0x%lx at 0x%lx\n", WindowSize, BestBytes, BestStart);
     UnicodeSPrint (Line, sizeof (Line), L"NO WINDOW %lx BIG RUN %lx @ %lx", WindowSize, BestBytes, BestStart);
     DiagDraw (Line, 0);
     for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
@@ -691,7 +692,18 @@ Reload:
   KeepPacked = FALSE;
   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &RootOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
-  if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+  if (WindowSize == 0) {
+    if (RootStage != NULL) {
+      if (!DarwinWindowSizeValid (RootStage->KernelBytes)) {
+        Print (L"DARWINBOOT: RootStage kernel window 0x%lx bytes at 0x%lx refused: need 256 MiB..8 GiB in 2 MiB steps\n",
+               (UINT64)RootStage->KernelBytes, (UINT64)RootStage->KernelBase);
+        Status = EFI_COMPROMISED_DATA; goto Fail;
+      }
+      WindowSize = RootStage->KernelBytes;
+    } else {
+      WindowSize = WINDOW_SIZE;
+    }
+  }
   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
   if (Request->Ramdisk != NULL) {
     if ((RamdiskOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + RamdiskOffset) != 0) ||
@@ -764,6 +776,9 @@ Reload:
     if ((RootStage == NULL) || (RootStage->Magic != ROOT_STAGE_MAGIC) ||
         (RootStage->Version != ROOT_STAGE_VERSION) || (RootStage->KernelBytes != WindowSize) ||
         (RootStage->KernelBase == 0) || (RootStage->KernelBase & (BLOCK_SIZE - 1))) {
+      Print (L"DARWINBOOT: RootStage refused: base 0x%lx bytes 0x%lx window 0x%lx present %u\n",
+             RootStage ? (UINT64)RootStage->KernelBase : 0, RootStage ? (UINT64)RootStage->KernelBytes : 0,
+             WindowSize, RootStage != NULL);
       Status = EFI_COMPROMISED_DATA; goto Fail;
     }
     Address = RootStage->KernelBase + (Kernel.Base & (BLOCK_SIZE - 1));
@@ -783,7 +798,9 @@ Reload:
   PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
   Used = ALIGN_VALUE (PolicyAddress + PolicySize, SIZE_16KB) - Address;
   if (Used > WindowSize - BLOCK_SIZE) {
-    Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
+    Print (L"DARWINBOOT: used 0x%lx window 0x%lx base 0x%lx kernel 0x%lx ramdisk 0x%lx addon 0x%lx policies 0x%lx\n",
+           (UINT64)Used, (UINT64)WindowSize, (UINT64)Address, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes,
+           (UINT64)AddonSize, (UINT64)PolicySize);
     Status = EFI_BAD_BUFFER_SIZE;
     goto Fail;
   }
@@ -805,7 +822,7 @@ Reload:
   Args->DeviceTreeLength = (UINT32)TreeSize;
   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
-  if (RootStage != NULL) {
+  if ((RootStage != NULL) && (RootOffset != MAX_UINTN)) {
     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RootOffset), (UINTN)RootStage);
     WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + RootOffset + 8), sizeof (*RootStage));
   }

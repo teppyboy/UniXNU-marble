@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 3932b49..419ae20 100644
+index c5b3aeaad018755c337d1ff43b82ad9c4cf0cd1b..f12e4070c446ef12a22c3871d81c29d9266450f4 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -8,7 +8,9 @@
@@ -123,7 +123,7 @@ index 3932b49..419ae20 100644
    }
    return TRUE;
  }
-@@ -559,6 +604,196 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+@@ -560,6 +605,196 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
    return Status;
  }
  
@@ -320,7 +320,7 @@ index 3932b49..419ae20 100644
  STATIC
  EFI_STATUS
  EFIAPI
-@@ -606,6 +841,7 @@ Boot (
+@@ -607,6 +842,7 @@ Boot (
    UINTN                           PolicyOffset;
    UINT64                          PolicyAddress;
    UINTN                           RootOffset;
@@ -328,7 +328,7 @@ index 3932b49..419ae20 100644
    ROOT_STAGE_TABLE                *RootStage;
    DARWIN_BOOT_ARGS                *Args;
    EFI_MEMORY_DESCRIPTOR           *Map;
-@@ -617,6 +853,19 @@ Boot (
+@@ -618,6 +854,19 @@ Boot (
    UINTN                           Attempt;
    CHAR8                           CommandLine[1024];
    UINT64                          Video[6];
@@ -348,7 +348,7 @@ index 3932b49..419ae20 100644
  
    (VOID)This;
    if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
-@@ -651,6 +900,10 @@ Reload:
+@@ -652,6 +901,10 @@ Reload:
    TreePath = NULL;
    Map = NULL;
    Address = 0;
@@ -359,7 +359,7 @@ index 3932b49..419ae20 100644
    RootStage = NULL;
    {
      EFI_GUID Guid=ROOT_STAGE_GUID;
-@@ -670,7 +923,7 @@ Reload:
+@@ -671,7 +924,7 @@ Reload:
      ImageSize=Update->Bytes;
      Image=AllocateCopyPool(ImageSize,(VOID *)(UINTN)Update->Extents[0].Address);
      Status=Image ? EFI_SUCCESS : EFI_OUT_OF_RESOURCES;
@@ -368,7 +368,7 @@ index 3932b49..419ae20 100644
    if (EFI_ERROR (Status)) { goto Fail; }
    Status = ParseKernel (Image, ImageSize, &Kernel);
    if (EFI_ERROR (Status)) { goto Fail; }
-@@ -689,7 +942,13 @@ Reload:
+@@ -690,7 +943,13 @@ Reload:
    PolicyOffset = MAX_UINTN;
    WindowSize = 0;
    KeepPacked = FALSE;
@@ -381,9 +381,9 @@ index 3932b49..419ae20 100644
 +  if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
 +  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &RootOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
-   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
-   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -720,7 +979,7 @@ Reload:
+   if (WindowSize == 0) {
+     if (RootStage != NULL) {
+@@ -732,7 +991,7 @@ Reload:
    //
    CopyMem (TreePath, Request->KernelPath, Length);
    StrCatS (TreePath, Length / sizeof (CHAR16) + 11, L".gpuaddon");
@@ -392,7 +392,7 @@ index 3932b49..419ae20 100644
    if (EFI_ERROR (Status) && (Status != EFI_NOT_FOUND)) { goto Fail; }
    if (Addon != NULL) {
      if ((AddonOffset == MAX_UINTN) || (U64 ((UINT8 *)Tree + AddonOffset) != 0) || (U64 ((UINT8 *)Tree + AddonOffset + 8) != 0) ||
-@@ -767,17 +1026,41 @@ Reload:
+@@ -782,17 +1041,41 @@ Reload:
        Status = EFI_COMPROMISED_DATA; goto Fail;
      }
      Address = RootStage->KernelBase + (Kernel.Base & (BLOCK_SIZE - 1));
@@ -438,7 +438,7 @@ index 3932b49..419ae20 100644
    TrustCacheAddress = Address;
    AddonAddress = ALIGN_VALUE (RamdiskAddress + RamdiskBytes, SIZE_16KB);
    PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-@@ -837,10 +1120,56 @@ Reload:
+@@ -854,10 +1137,56 @@ Reload:
    FreePool (Tree); Tree = NULL;
    FreePool (TreePath); TreePath = NULL;
    Root->Close (Root); Root = NULL;
@@ -495,7 +495,7 @@ index 3932b49..419ae20 100644
    Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
           Video[0], Video[1], Video[2], Video[3], Video[4], Video[5]);
    Print (L"DARWINBOOT: command line: %a\n", CommandLine);
-@@ -855,6 +1184,15 @@ Reload:
+@@ -872,6 +1201,15 @@ Reload:
    DEBUG ((DEBUG_ERROR, "kernel   va 0x%lx  pa 0x%lx\n", Kernel.Base, KernelAddress));
    DEBUG ((DEBUG_ERROR, "entry    pa 0x%lx\n", KernelAddress + Kernel.Entry - Kernel.Base));
    DEBUG ((DEBUG_ERROR, "args     pa 0x%lx  window 0x%lx bytes\n", ArgsAddress, (UINT64)WindowSize));
@@ -511,7 +511,7 @@ index 3932b49..419ae20 100644
    DEBUG ((DEBUG_ERROR, "video    base 0x%lx  %lux%lu  row %lu bytes  %lu bpp\n", Video[0], Video[3], Video[4], Video[2], Video[5]));
    DEBUG ((DEBUG_ERROR, "entry words %08x %08x %08x %08x\n",
            ReadUnaligned32 ((CONST UINT32 *)(UINTN)(KernelAddress + Kernel.Entry - Kernel.Base)),
-@@ -866,6 +1204,11 @@ Reload:
+@@ -883,6 +1221,11 @@ Reload:
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
@@ -523,7 +523,7 @@ index 3932b49..419ae20 100644
    if (RootStage && RootStage->WaitForHost) {
      Status=DarwinResidentRun(RootStage,ArgsAddress,KernelAddress+Kernel.Entry-Kernel.Base,
          Address,WindowSize,Video[0],Video[2]*Video[4],Map,MapSize,Stride);
-@@ -883,9 +1226,40 @@ Reload:
+@@ -900,9 +1243,40 @@ Reload:
        if (Attempt == 0) { goto Fail; }
        CpuDeadLoop ();
      }
@@ -565,7 +565,7 @@ index 3932b49..419ae20 100644
        CpuDeadLoop ();
      }
      if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
-@@ -893,6 +1267,7 @@ Reload:
+@@ -910,6 +1284,7 @@ Reload:
    CpuDeadLoop ();
    return EFI_ABORTED;
  Fail:
@@ -573,7 +573,7 @@ index 3932b49..419ae20 100644
    if (Root != NULL) { Root->Close (Root); }
    if (Image != NULL) { FreePool (Image); }
    if (Tree != NULL) { FreePool (Tree); }
-@@ -901,7 +1276,7 @@ Fail:
+@@ -918,7 +1293,7 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -583,7 +583,7 @@ index 3932b49..419ae20 100644
    return Status;
  }
 diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
-index 59f212d..af52e02 100644
+index 59f212dbbab6db61abb478f3f2cc9041aaa6788c..af52e0237caa4d5327f85c76dfb63b1152392d92 100644
 --- a/DarwinBootPkg/Driver/Entry.S
 +++ b/DarwinBootPkg/Driver/Entry.S
 @@ -5,13 +5,42 @@ ASM_FUNC(DarwinCurrentEl)
@@ -661,7 +661,7 @@ index 59f212d..af52e02 100644
 +  RecordEntry 0xb5
    br x1
 diff --git a/DarwinBootPkg/Driver/Resident.c b/DarwinBootPkg/Driver/Resident.c
-index e65f100..1d9569f 100644
+index e65f100ff3bb7f7e3380aa42d11a2948afc1a2bc..1d9569f6e523c804a4ed9f8080bf6609b09e73f5 100644
 --- a/DarwinBootPkg/Driver/Resident.c
 +++ b/DarwinBootPkg/Driver/Resident.c
 @@ -24,26 +24,51 @@ STATIC BOOLEAN mWatchdogArmed;

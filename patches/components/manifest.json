@@ -76,8 +76,8 @@
     "base": "3c75734014cdab0acd9541e88057b7606ee7ae08",
     "source": "shared/sources/DarwinBoot",
     "files": 25,
-    "index_sha256": "f92f7b3889b5cae3c27be737687c0a50b1e125e1cdfbcc527243955e2bc933d1",
-    "sha256": "3265341f2585dac6ff14e3b41ca4d103becf88c66d652277805c9167cbf89ac4"
+    "index_sha256": "dd276cfc10271cf8add3e8811c7acd57614a015abed2f3f0b94ad38c10359560",
+    "sha256": "d384e2028fca672326719d954b49350452695789bccf7897f93420cd5da304ca"
   },
   "GopFramebuffer": {
     "url": "https://github.com/UniXNU/GopFramebuffer.git",
