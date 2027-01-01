@@ -165,6 +165,8 @@ python3 scripts/install_system.py --serial "$serial" --new-data data.img data.js
 
 蓝牙开发版需要先运行 `python3 shared/sources/QcaBluetooth/tools/prepare-linux.py` 准备锁定的 btqca 源码。基础 `runtime.gpuaddon` 须含 `bluetooth-lib/QcaBTType0.dylib` 和 `bluetooth-bin/QcaBluetooth.runtime`。按 `firmware/bluetooth/manifest.json` 将固件放入 `inputs/firmware/bluetooth/`，也可使用基础包内的 `firmware/qca/`。缺失或校验失败时构建停止。重新运行 `./marble build` 恢复默认配置。
 
+视频解码固件 `vpu20_4v.mbn` 属本机原厂固件，不入库。按 `firmware/video/manifest.json` 将其放入 `inputs/firmware/video/`，也可使用基础包内的 `firmware/qcom/sm7475/marble/`。缺失或 SHA-256 不符时构建停止。
+
 开发记录采用 Git 主线。本版配套 [NativeMetal fdc726f](https://github.com/FoXLinne/NativeMetal/commit/fdc726f)，镜像中的 `gpu-build.json` 记录驱动版本。
 
 ```sh

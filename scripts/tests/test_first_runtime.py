@@ -1,4 +1,5 @@
 import json
+import hashlib
 import plistlib
 import struct
 import sys
@@ -105,7 +106,10 @@ class FirstRuntime(unittest.TestCase):
 
             firmware = {f'firmware/ath11k/WCN6855/hw2.1/{name}': (0o644, b'fw')
                         for name in build.FIRMWARE}
+            def stage_video(files):
+                files[build.video.PREFIX + '/vpu20_4v.mbn'] = (0o644, b'vfw')
             with patch.object(build, 'runtime', runtime), patch.object(build, 'system', system), \
+                    patch.object(build.video, 'stage', stage_video), \
                     patch.object(build, 'stock_launchd', return_value=stock_jobs()), \
                     patch.object(build, 'register_posters', return_value=['org.example.poster']), \
                     patch.object(build, 'board_services', services), \
@@ -130,6 +134,7 @@ class FirstRuntime(unittest.TestCase):
             self.assertEqual(report['launchd_signature']['cdhash'], 'd' * 40)
             files = unpack_addon(runtime / 'runtime.gpuaddon')
             self.assertIn('wired-hal/AirPlayHalogen.driver/Info.plist', files)
+            self.assertEqual(files[build.video.PREFIX + '/vpu20_4v.mbn'], (0o644, b'vfw'))
             cache = plistlib.loads(files['xpc/launchd.plist'][1])
             self.assertEqual({job['Label'] for job in cache['LaunchDaemons'].values()}
                              - {f'com.apple.{name}' for name in build.ANALYSIS_JOBS} - {'com.apple.assetsd'},
@@ -215,6 +220,7 @@ class InstalledRuntime(unittest.TestCase):
                 'xpc/launchd.plist': (0o644, plistlib.dumps(board_jobs())),
                 'addons/NativeAdrenoMetal.bundle/Info.plist': (0o644, b'info'),
                 **{f'firmware/ath11k/WCN6855/hw2.1/{name}': (0o644, b'fw') for name in build.FIRMWARE},
+                build.video.PREFIX + '/vpu20_4v.mbn': (0o644, b'vfw'),
             }
             pack_addon([(key, *value) for key, value in sorted(files.items())], base / 'runtime.gpuaddon')
             old = ['1' * 40, '2' * 40, '3' * 40]
@@ -231,7 +237,11 @@ class InstalledRuntime(unittest.TestCase):
                 return {'seed_sha256': 'seed', 'cdhash': 'a' * 40, 'phone_ui_cdhash': 'b' * 40,
                         'power_threads_cdhash': 'c' * 40, 'native_metal_commit': 'abc1234'}
 
+            manifest = {'files': {'vpu20_4v.mbn': {'sha256': hashlib.sha256(b'vfw').hexdigest()}}}
+            stage_video = build.video.stage
             with patch.object(build, 'base', base), patch.object(build, 'runtime', runtime), \
+                    patch.object(build.video, 'stage',
+                                 lambda files: stage_video(files, Path(root) / 'video', manifest)), \
                     patch.object(build, 'system', system), \
                     patch.object(build, 'stock_launchd', return_value=stock_jobs()), \
                     patch.object(build, 'register_posters', return_value=[]), \

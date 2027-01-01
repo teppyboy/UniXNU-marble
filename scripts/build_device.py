@@ -16,6 +16,7 @@ from pathlib import Path
 import build_board as board
 import kernel_toolchain as k
 import marble_bluetooth as bt
+import marble_video as video
 from build_marble_firmware import build as build_firmware
 from build_marble_haptics import build_driver
 from build_marble_wifi import build as build_wifi
@@ -491,6 +492,7 @@ def require_runtime_files(files, bluetooth=False):
         if plugin + 'Info.plist' in files:
             required.add(plugin + plistlib.loads(files[plugin + 'Info.plist'][1])['CFBundleExecutable'])
     required.update('firmware/ath11k/WCN6855/hw2.1/' + name for name in FIRMWARE)
+    required.add(video.PREFIX + '/vpu20_4v.mbn')
     if required - files.keys():
         raise ValueError(f'Missing board services: {sorted(required - files.keys())}')
 
@@ -612,6 +614,7 @@ def runtime_build(compiler, bluetooth=False):
             if not blob:
                 raise ValueError(f'Empty Wi-Fi firmware file: {key}')
             files[key] = (files[key][0], blob)
+    video.stage(files)
     model = KERNEL['ui_identity']['target_type']
     for resource in (f'System/Library/EventTimingProfiles/{model}.Default.plist',
                      f'System/Library/EventTimingProfiles/{model}.Touch.plist',
@@ -702,6 +705,7 @@ def runtime_source(compiler, bluetooth=False):
     if bluetooth:
         bt.stage(files)
     files.update(pinned_firmware())
+    video.stage(files)
     install_wallpapers(files, info)
     stock_hal(files, bluetooth)
     require_runtime_files(files, bluetooth)

@@ -1,0 +1,10 @@
+{
+  "device": "marble",
+  "source": "stock Android vendor firmware partition (/vendor/firmware/vpu20_4v.mbn); proprietary Qualcomm/Xiaomi blob kept local, not redistributed",
+  "files": {
+    "vpu20_4v.mbn": {
+      "sha256": "00298babea729d11ef9d3eaab261f48fd741ade59a79e1993c8891bde26a0c8a",
+      "source": "/vendor/firmware/vpu20_4v.mbn"
+    }
+  }
+}
