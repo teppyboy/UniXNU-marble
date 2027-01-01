@@ -599,8 +599,8 @@ class Container:
         if self.blocks is not None:
             total = self._layout(self.blocks)
             if total + self.slack > self.blocks:
-                raise ValueError('container of %d blocks cannot hold %d used and %d free blocks'
-                                 % (self.blocks, total, self.slack))
+                raise ValueError(f'container of {self.blocks} blocks cannot hold {total} used '
+                                 f'and {self.slack} free blocks')
             self.block_count = self.blocks
             return
         guess = 1024
@@ -741,7 +741,7 @@ class Container:
             struct.pack_into('<Q', sb, 0xb0, v.next_oid)
             struct.pack_into('<QQQQQ', sb, 0xb8, v.counts['files'], v.counts['dirs'], v.counts['symlinks'], 0, 0)
             struct.pack_into('<QQ', sb, 0xe0, alloc, 0)
-            sb[0xf0:0x100] = v.volume_uuid or self.uuid('volume %d' % v.index)
+            sb[0xf0:0x100] = v.volume_uuid or self.uuid(f'volume {v.index}')
             struct.pack_into('<QQ', sb, 0x100, v.when, 1)          # last modified; unencrypted
             fmt = b'mkapfs.py (hackios)'
             sb[0x110:0x110 + len(fmt)] = fmt
