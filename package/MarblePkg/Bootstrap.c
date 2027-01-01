@@ -316,7 +316,7 @@ MarbleBootstrapEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
     Status=MarbleRootUsbPrepare(NULL,mRootStage);
     if (EFI_ERROR(Status)) Print(L"RootStage USB: %r\r\n",Status);
     Status=MarbleRootStorage(mTemporaryKernel,mTemporaryKernelBytes);
-    if (EFI_ERROR(Status)) { Print(L"UFS boot: %r\r\n",Status); return Status; }
+    if (EFI_ERROR(Status)) { Print(L"UFS boot: %r\r\n",Status); return BootReturn(Status,11); }
     if (mBootPanelHz) {
       BOOLEAN Applied = MarbleDisplaySetBootRate(mBootPanelHz);
       Print(L"Marble panel %u Hz applied=%u\r\n", mBootPanelHz, (UINT32)Applied);
