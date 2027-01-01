@@ -233,12 +233,12 @@ bool vote()
         else if (!qcom_cmd_db_find(db, kCmdDbSize, "MM0", &mm1))
             native_video_stats[14] |= 4 | 64;
         ok = (native_video_stats[14] & 7) == 7;
-        auto send = [&](uint32_t address, uint32_t value) {
+        auto send = [&](uint32_t address, uint32_t value) -> bool {
             QcomRpmhWrite writes[16];
             const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
             unsigned waited = 0;
             while (!qcom_rpmh_tcs2_trylock()) {
-                if (++waited >= 200) return;
+                if (++waited >= 200) return false;
                 IOSleep(1);
             }
             for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
@@ -249,11 +249,12 @@ bool vote()
             const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
             for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
             qcom_rpmh_tcs2_unlock();
+            return true;
         };
         if (ok) {
-            send(mxc.address, mxcLevel);
-            send(mmcx.address, mmcxLevel);
-            send(mm1.address, (1u << 30) | (1u << 29) | 1u);
+            ok = ok && send(mxc.address, mxcLevel);
+            ok = ok && send(mmcx.address, mmcxLevel);
+            ok = ok && send(mm1.address, (1u << 30) | (1u << 29) | 1u);
         }
     }
     unmap(dbw);
@@ -601,7 +602,11 @@ int QcomIrisDeviceMap(IOMemoryDescriptor *memory, uint64_t offset, uint64_t leng
 void QcomIrisDeviceRelease(QcomIrisBuffer *b)
 {
     if (!b->memory) return;
-    if (qcom_iris_mmu_unmap(&v.mmu, b->iova, (b->bytes + 4095) & ~UINT64_C(4095))) {*b = {}; return;}
+    if (qcom_iris_mmu_unmap(&v.mmu, b->iova, (b->bytes + 4095) & ~UINT64_C(4095))) {
+        IOLog("MarbleVideo: unmap failed iova=%x bytes=%llu\n", b->iova, (unsigned long long)b->bytes);
+        *b = {};
+        return;
+    }
     b->memory->complete(kIODirectionInOut);
     b->memory->release();
     native_video_stats[17] = native_video_stats[17] - 1;
