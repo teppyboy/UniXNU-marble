@@ -459,7 +459,7 @@ struct GpuDcvs {
         const bool touch=age(&marbleLastTouch)<300000000ull;
         const bool active=submit || pending;
         const uint64_t prevLastWork=lastWork;
-        const int32_t batC100=native_battery_stats[4];
+        const int32_t batC100=marble_effective_bat_c100(native_battery_stats[4],native_battery_stats[5]);
         const bool lpmOn=(&marble_low_power_mode &&
             __atomic_load_n(&marble_low_power_mode,__ATOMIC_RELAXED)!=0u);
         const unsigned hardCap=marble_skin_gpu_cap_level(batC100,lpmOn?1:0,panel?1:0);
@@ -623,7 +623,7 @@ extern "C" void native_marble_gpu_late_frame(uint64_t pending) {
         (&marble_low_power_mode && __atomic_load_n(&marble_low_power_mode,__ATOMIC_RELAXED))) return;
     const unsigned cur=idlePolicy.currentLevel();
     if (cur>=SHENG_GPU_TOP || dcvs.state.cooling || dcvs.state.warm_cap ||
-        marble_skin_gpu_cap_level(native_battery_stats[4],0,1)<=cur) return;
+        marble_skin_gpu_cap_level(marble_effective_bat_c100(native_battery_stats[4],native_battery_stats[5]),0,1)<=cur) return;
     dcvs.deadlineFloor=sheng_gpu_level_for(2u*sheng_gpu_mhz[cur]);
     dcvs.deadlineUntil=runtimeMicros()+SHENG_GPU_POLL_NS/1000;
     if (!native_marble_gpu_power_activity(true,pending) && idlePolicy.currentLevel()>cur)

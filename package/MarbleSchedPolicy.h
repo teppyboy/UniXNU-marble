@@ -74,7 +74,10 @@ struct marble_thermal_safety_state {
     uint8_t stale_streak;
     uint8_t sensor_fault;
     uint8_t hottest_zone;
-    int32_t peak_mc;
+    int32_t peak_mc;              /* boot-latched maximum valid sample */
+    uint8_t zone_missing[5];      /* consecutive invalid polls per zone */
+    uint8_t zone_valid_mask;      /* bit i set when zone i is valid this poll */
+    uint8_t zone_fault_mask;      /* bit i set after N consecutive missing polls */
 };
 
 static inline int marble_thermal_valid_mc(int32_t mc)
@@ -163,14 +166,38 @@ static inline int marble_thermal_safety_step(
         }
     }
 
-    st->peak_mc = peak;
+    // Latch the boot maximum instead of overwriting it with the last sample.
+    if (peak != MARBLE_THERM_NONE &&
+        (st->peak_mc == MARBLE_THERM_NONE || st->peak_mc == 0 || peak > st->peak_mc)) {
+        st->peak_mc = peak;
+    }
     st->hottest_zone = peak_zone;
+
+    // Per-zone validity: one cluster or GPU zone returning NONE must not
+    // silently lose its thermal ceiling while the rest reports healthy.
+    uint8_t valid_mask = 0u, fault_mask = 0u;
+    for (unsigned i = 0; i < 5u; ++i) {
+        const int32_t mc = (tsens_ready && temps_mc) ? temps_mc[i] : MARBLE_THERM_NONE;
+        if (marble_thermal_valid_mc(mc)) {
+            valid_mask |= (uint8_t)(1u << i);
+            st->zone_missing[i] = 0u;
+        } else if (st->zone_missing[i] < 255u) {
+            st->zone_missing[i]++;
+        }
+        if (st->zone_missing[i] >= MARBLE_THERM_STALE_MAX_TICKS)
+            fault_mask |= (uint8_t)(1u << i);
+    }
+    st->zone_valid_mask = valid_mask;
+    st->zone_fault_mask = fault_mask;
 
     if (!tsens_ready || !any_cpu_valid || any_oob) {
         if (st->stale_streak < 255u) ++st->stale_streak;
         if (!tsens_ready || any_oob || st->stale_streak >= MARBLE_THERM_STALE_MAX_TICKS) {
             st->sensor_fault = 1u;
         }
+    } else if (fault_mask) {
+        if (st->stale_streak < 255u) ++st->stale_streak;
+        st->sensor_fault = 1u;
     } else {
         st->stale_streak = 0u;
         st->sensor_fault = 0u;

@@ -99,8 +99,9 @@ volatile int32_t marble_thermal_now[5] = {
 };
 // [0..2] cpu d0/d1/d2 mC, [3] gpu mC, [4] ddr mC, [5] mem_thermal_active,
 // [6..8] cap_khz[0..2], [9..11] lmh_clip_cnt[0..2],
-// [12] e_floor_khz, [13] bright_quiet, [14] l3_quiet, [15] tsens_ticks.
-volatile uint32_t marble_cpu_thermal_diag[16];
+// [12] e_floor_khz, [13] bright_quiet, [14] l3_quiet, [15] tsens_ticks,
+// [16] zone_valid_mask, [17] zone_fault_mask, [18..22] zone_missing[0..4].
+volatile uint32_t marble_cpu_thermal_diag[24];
 // [0] emerg_mask (d0|d1|d2), [1] crit_streak, [2] shutdown_triggered,
 // [3] stale_streak, [4] sensor_fault, [5] hottest_zone, [6] peak_mc, [7] tsens_ready.
 volatile uint32_t marble_cpu_thermal_safety_diag[8];
@@ -887,6 +888,10 @@ static void governorThread(void *, wait_result_t)
             marble_cpu_thermal_safety_diag[5] = thermSt.hottest_zone;
             marble_cpu_thermal_safety_diag[6] = uint32_t(thermSt.peak_mc);
             marble_cpu_thermal_safety_diag[7] = gTsens.ready ? 1u : 0u;
+            marble_cpu_thermal_diag[16] = thermSt.zone_valid_mask;
+            marble_cpu_thermal_diag[17] = thermSt.zone_fault_mask;
+            for (unsigned z = 0; z < 5u; ++z)
+                marble_cpu_thermal_diag[18 + z] = thermSt.zone_missing[z];
             if (mustShutdown) {
                 emergencyThermalShutdown(thermSt, curTemps);
             }
@@ -1151,13 +1156,15 @@ static void governorThread(void *, wait_result_t)
             if (hotLogAccumNs >= 5000000000ull) {
                 hotLogAccumNs = 0;
                 ++hotLogCount;
-                IOLog("MarbleCPU: hot d0=%d d1=%d d2=%d gpu=%d ddr=%d cap=%u/%u/%u bat=%d park=%u prime=%d\n",
+                IOLog("MarbleCPU: hot d0=%d d1=%d d2=%d gpu=%d ddr=%d cap=%u/%u/%u bat=%d park=%u prime=%d peak=%d fault=%u stale=%u zones=%02x/%02x\n",
                       d0Mc, d1Mc, d2Mc, gpuMc,
                       __atomic_load_n(&marble_thermal_now[4], __ATOMIC_RELAXED),
                       marble_cpu_thermal_diag[6] / 1000u,
                       marble_cpu_thermal_diag[7] / 1000u,
                       marble_cpu_thermal_diag[8] / 1000u,
-                      batC100, primeThermPark ? 1u : 0u, primeActive ? 1 : 0);
+                      batC100, primeThermPark ? 1u : 0u, primeActive ? 1 : 0,
+                      thermSt.peak_mc, thermSt.sensor_fault, thermSt.stale_streak,
+                      thermSt.zone_valid_mask, thermSt.zone_fault_mask);
             }
         } else {
             hotLogAccumNs = 0;
@@ -1183,6 +1190,17 @@ static void governorThread(void *, wait_result_t)
                       armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3],
                       armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5],
                       armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
+                // Always publish one thermal line at the postboot snapshot so
+                // the boot log carries peak/fault/zone state without a hot trip.
+                IOLog("MarbleCPU: thermal d0=%d d1=%d d2=%d gpu=%d ddr=%d peak=%d fault=%u stale=%u zones=%02x/%02x cap=%u/%u/%u\n",
+                      int32_t(marble_thermal_now[0]), int32_t(marble_thermal_now[1]),
+                      int32_t(marble_thermal_now[2]), int32_t(marble_thermal_now[3]),
+                      int32_t(marble_thermal_now[4]), thermSt.peak_mc,
+                      thermSt.sensor_fault, thermSt.stale_streak,
+                      thermSt.zone_valid_mask, thermSt.zone_fault_mask,
+                      marble_cpu_thermal_diag[6] / 1000u,
+                      marble_cpu_thermal_diag[7] / 1000u,
+                      marble_cpu_thermal_diag[8] / 1000u);
             }
         }
 
