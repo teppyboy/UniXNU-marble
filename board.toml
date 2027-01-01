@@ -56,12 +56,11 @@
 "size_mib" = 192
 "loader" = "firmware"
 "title" = "UniXNU"
-"dram_size" = "0x400000000"
+"dram_size" = "0xb00000000"
 "panic_screen" = true
 "kernel_args" = [
   "msgbuf=1048576",
   "cpus=7",
-  "memory-outside=1",
   "smp=1",
   "armcpu-self-ipi=1",
   "marble-ufs=1",
@@ -116,12 +115,9 @@
 
 ["payload"."adt"]
 "chip_id" = "8030"
-"owned_memory_size" = "0x200000000"
 "unique_chip_id" = "required"
 "tool" = "scripts/make-marble-adt.py"
 "cpu_regs" = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
-"owned_memory_outside_ranges" = 64
-"owned_memory_excluded_ranges" = 64
 "loader_inputs" = true
 
 ["package"]

@@ -331,6 +331,17 @@ def platform_node(name, table):
     return node(name, properties, children)
 
 
+def dram_extent(memory):
+    """The span from the lowest to the highest DRAM byte: XNU treats [base, base + size) as DRAM, so a sum would leave high banks out."""
+    ranges = [item for entry in memory for item in registers(entry)]
+    if not ranges:
+        raise Error('ADT handoff requires at least one DRAM range')
+    if any(not size or base + size > 1 << 64 for base, size in ranges):
+        raise Error('DRAM ranges must be nonempty and fit 64 bits')
+    start = min(base for base, _ in ranges)
+    return start, max(base + size for base, size in ranges) - start
+
+
 def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon=False, root_policies=False):
     root = read_fdt(Path(dtb).read_bytes())
     entries = list(root.walk())
@@ -344,9 +355,7 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
     payload, platform = config.get('payload', {}), config.get('adt', {})
     options = payload.get('adt', {})
     memory = [entry for entry in root.children if entry.strings('device_type') == ['memory'] and entry.enabled()]
-    if len(memory) != 1 or len(registers(memory[0])) != 1:
-        raise Error('ADT handoff requires one contiguous DRAM range')
-    dram_base, dram_size = registers(memory[0])[0]
+    dram_base, dram_size = dram_extent(memory)
     if payload.get('dram_size') is not None and int(str(payload['dram_size']), 0) != dram_size:
         raise Error('payload.dram_size differs from the hardware DTS')
     # xnu-12377 takes 4 x 64 seed bytes on ARM and panics with fewer; older kernels read the first 64.
