@@ -109,9 +109,9 @@ python scripts/apply_storage_plan.py --cache DIR --serial S \
 
 Without `--confirm` it prints the writes and touches nothing. With it:
 
-0. on a phone, requires a rooted recovery (`id -u` 0, `ro.twrp.version` set,
-   `sys.boot_completed` not 1) with neither `/dev/block/sda*` nor
-   `/dev/block/by-name/userdata` in `/proc/mounts` — the write stages through `/tmp`;
+0. on a phone, requires the marble OrangeFox recovery (`ro.product.name` `fox_marble`, root,
+   `sys.boot_completed` not 1) with nothing on `/dev/block/sda*`, on `/data` or on the
+   device-mapper node that holds a decrypted `userdata` mounted;
    the check runs again before each write (`AdbDisk.verify_recovery`);
 1. re-validates both saved GPT copies (header CRC, entry-array CRC, geometry, overlap,
    GUIDs) and the mode-specific change (dual: `userdata` shortened and one `unixnu` added;

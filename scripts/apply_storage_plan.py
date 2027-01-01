@@ -21,6 +21,7 @@ PLAN_FILES = ('sda_gpt_primary.bin', 'sda_gpt_backup.bin',
               'sda_gpt_primary_new.bin', 'sda_gpt_backup_new.bin')
 F2FS_MAGIC = 0xf2f52010
 SECTOR = 4096
+USERDATA = '/dev/block/by-name/userdata'
 
 
 def disk_identity(gpt, total_bytes, sector):
@@ -79,14 +80,21 @@ class AdbDisk:
         return subprocess.check_output([*self.adb, 'shell', command], text=True).strip()
 
     def verify_recovery(self):
-        """Writes go through /tmp, so the phone must be a rooted recovery with nothing mounted."""
-        require(self.shell('id -u') == '0', 'ADB shell is not root; use a rooted recovery')
-        require(self.shell('getprop ro.twrp.version') != '',
-                'not running a recovery; boot TWRP before touching the disk')
+        """Only the marble OrangeFox recovery (as install_system.py), with userdata not mounted."""
+        require(self.shell('id -u') == '0', 'ADB shell is not root; use the OrangeFox recovery')
+        require(self.shell('getprop ro.product.device') == 'marble'
+                and self.shell('getprop ro.product.name') == 'fox_marble',
+                'not the marble OrangeFox recovery')
         require(self.shell('getprop sys.boot_completed') != '1',
-                'Android is running; power off and boot recovery instead')
-        mounts = self.shell('cat /proc/mounts')
-        require(self.disk not in mounts and '/dev/block/by-name/userdata' not in mounts,
+                'Android is running; boot the recovery instead')
+        # A decrypted userdata is mounted through its device-mapper holder, not as sda33.
+        userdata = self.shell('readlink -f ' + USERDATA)
+        require(userdata.startswith('/dev/block/'), 'cannot resolve the userdata partition')
+        holders = self.shell(f'ls /sys/class/block/{Path(userdata).name}/holders').split()
+        busy = {USERDATA, '/dev/block/mapper/userdata', *('/dev/block/' + name for name in holders)}
+        mounts = [line.split()[:2] for line in self.shell('cat /proc/mounts').splitlines()]
+        require(not any(source in busy or source.startswith('/dev/block/sda') or target == '/data'
+                        for source, target in mounts),
                 'the disk or userdata is mounted; unmount it before writing')
 
     def read(self, offset, length):

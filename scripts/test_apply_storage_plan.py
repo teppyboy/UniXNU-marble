@@ -477,7 +477,10 @@ FAKE_ADB = """#!/bin/sh
 cmd="$4"
 case "$cmd" in
   'id -u') printf '%s\\n' "${FAKE_ROOT:-0}";;
-  'getprop ro.twrp.version') printf '%s\\n' "${FAKE_TWRP-3.7.0_12-0}";;
+  'getprop ro.product.device') echo marble;;
+  'getprop ro.product.name') printf '%s\\n' "$FAKE_NAME";;
+  'readlink -f /dev/block/by-name/userdata') printf '%s\\n' "$FAKE_USERDATA";;
+  'ls /sys/class/block/sda33/holders') echo dm-47;;
   'getprop sys.boot_completed') printf '%s\\n' "${FAKE_BOOT-}";;
   'cat /proc/mounts') cat "$FAKE_MOUNTS";;
   'blockdev --getsize64 '*) printf '%s\\n' "$FAKE_BYTES";;
@@ -498,7 +501,8 @@ class AdbRecoveryTests(unittest.TestCase):
         self.mounts = Path(self.tmp.name) / 'mounts'
         self.mounts.write_text('tmpfs /tmp tmpfs rw 0 0\n/dev/block/sdb1 /vendor ext4 ro 0 0\n')
         self.env = {'PATH': f'{bindir}:{os.environ["PATH"]}', 'FAKE_MOUNTS': str(self.mounts),
-                    'FAKE_BYTES': str(TOTAL_BYTES), 'FAKE_ROOT': '0', 'FAKE_TWRP': '3.7.0_12-0',
+                    'FAKE_BYTES': str(TOTAL_BYTES), 'FAKE_ROOT': '0', 'FAKE_NAME': 'fox_marble',
+                    'FAKE_USERDATA': '/dev/block/sda33',
                     'FAKE_BOOT': ''}
 
     def open_adb(self, **overrides):
@@ -517,8 +521,8 @@ class AdbRecoveryTests(unittest.TestCase):
             self.open_adb(FAKE_BOOT='1')
 
     def test_adb_refuses_a_non_recovery_shell(self):
-        with self.assertRaisesRegex(ValueError, 'not running a recovery'):
-            self.open_adb(FAKE_TWRP='')
+        with self.assertRaisesRegex(ValueError, 'not the marble OrangeFox recovery'):
+            self.open_adb(FAKE_NAME='marble_global')
 
     def test_adb_refuses_a_non_root_shell(self):
         with self.assertRaisesRegex(ValueError, 'not root'):
@@ -526,11 +530,20 @@ class AdbRecoveryTests(unittest.TestCase):
 
     def test_adb_refuses_a_mounted_disk_or_userdata(self):
         for line in ('/dev/block/sda33 /data f2fs rw 0 0\n',
-                     '/dev/block/by-name/userdata /data f2fs rw 0 0\n'):
+                     '/dev/block/by-name/userdata /data f2fs rw 0 0\n',
+                     '/dev/block/dm-47 /data f2fs rw 0 0\n',
+                     '/dev/block/dm-47 /sdcard f2fs rw 0 0\n',
+                     '/dev/block/mapper/userdata /mnt f2fs rw 0 0\n'):
             with self.subTest(mount=line.split()[0]):
                 self.mounts.write_text(line)
                 with self.assertRaisesRegex(ValueError, 'mounted'):
                     self.open_adb()
+
+    def test_adb_allows_other_mapped_partitions_but_needs_userdata(self):
+        self.mounts.write_text('/dev/block/dm-3 /system_root ext4 ro 0 0\n')
+        self.assertEqual(self.open_adb().total_bytes, TOTAL_BYTES)
+        with self.assertRaisesRegex(ValueError, 'cannot resolve'):
+            self.open_adb(FAKE_USERDATA='')
 
     def test_adb_rechecks_recovery_before_each_write(self):
         disk = self.open_adb()
