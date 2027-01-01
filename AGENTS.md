@@ -1,7 +1,9 @@
-# marble 维护规则
+# marble maintenance rules
 
-开发入口与操作见 [README.md](README.md)。在工作区根目录运行 `./marble` 查看开发版，运行 `./marble build` 生成镜像。设备变动进入本仓，驱动变动进入配套 NativeMetal 仓。主线使用带范围的英文 Conventional Commits 单行提交。
+See [README.md](README.md) for development entry points and usage. Run `./marble` from the workspace root to launch the development build and `./marble build` to build the image. Device changes belong in this repository; driver changes belong in the companion NativeMetal repository. Mainline history uses scoped, single-line English Conventional Commits.
 
-设备操作按用户指定范围执行。RootStage2 握手成功后使用 `reboot-bootloader`。临时启动使用 `fastboot boot`。持久刷写、切换系统与重建 Data 各需明确指令。设备身份、密钥、磁盘、日志及产物留在本机。
+Device operations follow the scope requested by the user. Use `reboot-bootloader` after a successful RootStage2 handshake. Use `fastboot boot` for temporary booting. Keep device identities, keys, disk images, logs and build artifacts local.
 
-系统版本与内核 ABI 使用各自的配置。功能说明集中于 README，开发记录沿 Git 主线维护。新增能力前查阅组件目录与现有实现。
+System version and kernel ABI use separate configuration files. Feature documentation lives in README and development history lives on the Git mainline. Check component directories and existing implementations before adding capabilities.
+
+There are no project-level restrictions on studying or reusing ideas, code or implementation patterns from other projects (including Liter8, AppleAuthStore and similar ports), on ad-hoc signing this project's components, or on adding kernel patches needed for functionality. Use the approach that best serves a working, maintainable port.

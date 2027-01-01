@@ -1,119 +1,119 @@
-# marble 开发指南
+# marble development guide
 
-设备为 Redmi Note 12 Turbo 或 POCO F5，平台 SM7475，GPU Adreno 725。设备仓与 [NativeMetal](https://github.com/FoXLinne/NativeMetal) 使用 `os27` 分支。`board.toml` 默认使用 RootStage 常驻 USB（`rootstage-runtime-usb=3`、`cpus=7`），固件占用亲和编号 `0x100` 的核心，XNU 使用七核。改为 `rootstage-runtime-usb=1` 与 `cpus=8` 后由 XNU 接管 Apple USB，使用八核。
+The device is the Redmi Note 12 Turbo or POCO F5, platform SM7475, GPU Adreno 725. The device repository and [NativeMetal](https://github.com/FoXLinne/NativeMetal) use the `os27` branch. `board.toml` uses RootStage resident USB by default (`rootstage-runtime-usb=3`, `cpus=7`); firmware occupies affinity `0x100` and XNU uses seven cores. With `rootstage-runtime-usb=1` and `cpus=8`, XNU takes over Apple USB and uses all eight cores.
 
-设备上游为 [UniXNU-fuxi](https://github.com/UniXNU/UniXNU-fuxi)。对照 Xiaomi 13 的 iOS 驱动时使用 `upstream/main`，本地源码位于 `work/upstream/UniXNU-fuxi`。Adreno 740 的图形与显示实现可供对照，marble 使用 SM7475 的硬件配置。上游版本记录见 [upstream_revisions.json](upstream_revisions.json)。
+The device upstream is [UniXNU-fuxi](https://github.com/UniXNU/UniXNU-fuxi). Use `upstream/main` when comparing Xiaomi 13 iOS drivers; the local source is under `work/upstream/UniXNU-fuxi`. Adreno 740 graphics and display implementations serve as references; marble uses SM7475 hardware configuration. See [upstream_revisions.json](upstream_revisions.json) for upstream revisions.
 
-在设备仓配置 Git 远程时执行以下命令。
+Configure the device repository remote with:
 
 ```sh
 git remote add upstream https://github.com/UniXNU/UniXNU-fuxi.git
 git fetch --no-tags upstream
 ```
 
-## 构建
+## Build
 
-在工作区根目录执行以下命令。
+Run from the workspace root:
 
 ```sh
 ./marble build
 ./marble
 ```
 
-| 路径 | 用途 |
+| Path | Purpose |
 | --- | --- |
-| `work/UniXNU-marble` | 设备代码、板级配置、固件及补丁 |
-| `work/upstream/NativeMetal` | Metal、AIR、IR3、PM4 与 XNU 提交代码 |
-| `outputs/UniXNU_marble/inputs` | 本机内核 SDK、系统卷、固件、设备身份和运行资源 |
-| `outputs/UniXNU_marble/build` | 编译中间文件、着色器缓存、打包目录 |
-| `outputs/UniXNU_marble/development/marble.img` | Fastboot 启动与刷写镜像 |
-| `outputs/UniXNU_marble/development/kernel.macho` | 同版内核，供符号解析与故障定位 |
-| `outputs/UniXNU_marble/development/image.json` | 镜像、启动参数、系统卷和硬件信息 |
+| `work/UniXNU-marble` | Device code, board configuration, firmware and patches |
+| `work/upstream/NativeMetal` | Metal, AIR, IR3, PM4 and XNU submission code |
+| `outputs/UniXNU_marble/inputs` | Local kernel SDK, system volumes, firmware, device identity and runtime resources |
+| `outputs/UniXNU_marble/build` | Intermediate files, shader caches and packaging directory |
+| `outputs/UniXNU_marble/development/marble.img` | Fastboot boot and flash image |
+| `outputs/UniXNU_marble/development/kernel.macho` | Matching kernel for symbolication and debugging |
+| `outputs/UniXNU_marble/development/image.json` | Image, boot arguments, system volumes and hardware metadata |
 
-### Linux 独立编译检查
+### Linux standalone build check
 
-在设备仓运行 `bash scripts/build_xnu_objects.sh /tmp/marble-objects`，输出目录必须不存在。需要 UniXNU Linux 工具链（默认 `/opt/unixnu-linux`）、同级 `UniXNU` 源码仓，以及 `../upstream` 中的 Apple 开源 Git 仓（可用绝对路径 `MARBLE_REFER` 指定）。
+In the device repository run `bash scripts/build_xnu_objects.sh /tmp/marble-objects`; the output directory must not already exist. It needs the UniXNU Linux toolchain (default `/opt/unixnu-linux`), the sibling `UniXNU` source repository and the Apple open-source Git repositories under `../upstream` (override with the absolute `MARBLE_REFER` path).
 
-仓名为 `xnu-12377.121.6`、`xnu-8796.101.5`、`AvailabilityVersions`、`libdispatch`、`libplatform`。前两个需要包含脚本中固定的提交，不要求同名标签，后三个使用 UniXNU 固定版本的 `feeds.toml` 中对应的提交。缺少蓝牙或视频依赖时会下载并校验锁定的 Linux 源码。
+The repository names are `xnu-12377.121.6`, `xnu-8796.101.5`, `AvailabilityVersions`, `libdispatch` and `libplatform`. The first two must contain the commits pinned in the script; matching tags are not required. The last three use the corresponding commits pinned in UniXNU `feeds.toml`. Missing Bluetooth or video dependencies are downloaded and verified from locked Linux sources.
 
-该命令从源码安装 XNU 头文件，检查 16 KiB 页配置，编译并检查 23 个独立的 arm64e 对象。它不生成内核归档、运行资源或可启动镜像，也不会填充正式 SDK。
+The command installs XNU headers from source, checks the 16 KiB page configuration, and compiles and checks 23 standalone arm64e objects. It does not produce kernel archives, runtime resources or a bootable image, and does not populate the production SDK.
 
-### Apple 参考文件
+### Apple reference files
 
-运行 `python3 scripts/prepare_apple_inputs.py` 从 Apple 下载并校验 24B119 内核参考集合与 24C101 设备树、静态信任缓存。该命令不会下载系统卷或生成设备身份。已存在的输入必须与配置中的 SHA-256 一致。
+Run `python3 scripts/prepare_apple_inputs.py` to download and verify the 24B119 kernel reference set and 24C101 device tree and static trust cache from Apple. It does not download system volumes or create device identity. Existing inputs must match the SHA-256 values in the configuration.
 
-### 本机输入
+### Local inputs
 
-常规构建在准备板级源码时也会检查 QcomIris 的 Linux 依赖。缓存缺失或校验不符时需要联网下载，下载内容按 `shared/sources/QcomIris/tools/source-lock.json` 校验。
+The normal build also checks QcomIris Linux dependencies while preparing board sources. Missing or mismatched cache entries are downloaded from the network and verified against `shared/sources/QcomIris/tools/source-lock.json`.
 
-构建主机使用 macOS、Xcode 与 iPhoneOS SDK、Python 3.11 或以上、Homebrew LLVM、LLD、dtc、mtools、Rust 1.98.0 和 rust-src。USB 工具使用工作区 `tools/marble-build/venv`、libusb 与 Android Platform Tools。固件构建由 `scripts/prepare_firmware.py` 把 `clang`、`lld-link`、`llvm-lib`、`llvm-objcopy` 与 `llvm-rc` 链接到工作区 `tools/marble-build/bin`，并用 `make` 编译 Mu_Basecore 的 BaseTools。`scripts/build_firmware.py` 用同一套工具编译 `MarblePkg/MarbleBoot.dsc` 的引导程序与 `marblePkg/marble.dsc` 的 `SILICIUM_UEFI.fd`，打包时直接使用这些产物。构建依赖设备配套输入，克隆两个代码仓后需配置下列本机资源。
+The build host uses macOS, Xcode and the iPhoneOS SDK, Python 3.11 or newer, Homebrew LLVM, LLD, dtc, mtools, Rust 1.98.0 and rust-src. USB tooling uses the workspace `tools/marble-build/venv`, libusb and Android Platform Tools. Firmware builds link `clang`, `lld-link`, `llvm-lib`, `llvm-objcopy` and `llvm-rc` into `tools/marble-build/bin` through `scripts/prepare_firmware.py`, and build Mu_Basecore BaseTools with `make`. `scripts/build_firmware.py` builds the `MarblePkg/MarbleBoot.dsc` bootloader and `marblePkg/marble.dsc` `SILICIUM_UEFI.fd` with the same toolchain; packaging uses those outputs directly. Builds depend on device-specific inputs; after cloning both repositories configure the local resources below.
 
-| inputs 下的路径 | 内容 |
+| Path under `inputs/` | Content |
 | --- | --- |
-| `sdk/` | XNU 源码与发布构建树、导出表、内核集合、板级编译记录、传感器注册表 |
-| `kernel/` | XNU 的 `core.a` 与可选的板级初始静态库（缺失时由编译记录生成 `libMarbleBoot.a`） |
-| `system/ipsw/` | 系统磁盘、设备树与系统信任缓存 |
-| `system/os`、`system/cryptex` | 指向挂载卷根目录的链接 |
-| `system/libraries.json`、`system/dyld-pins.json` | 系统 Metal 库索引与动态链接缓存数据 |
-| `runtime/` | 配套的 `runtime.gpuaddon`、`owner.trustcache`、`report.json` |
-| `mesa-source`、`mesa-build`、`mesa-host` | Mesa 源码、设备编译库与主机编译库 |
-| `firmware/` | `adsp2.mbn` 和 `slpi2.mbn` |
-| `board.json`、`identity.adt` | 安装数据与本机身份 |
+| `sdk/` | XNU source and release build tree, exports, kernel collection, board compile records, sensor registry |
+| `kernel/` | XNU `core.a` and optional board initial static libraries (`libMarbleBoot.a` is generated from compile records when absent) |
+| `system/ipsw/` | System disk, device tree and system trust cache |
+| `system/os`, `system/cryptex` | Links to mounted volume roots |
+| `system/libraries.json`, `system/dyld-pins.json` | System Metal library index and dyld cache data |
+| `runtime/` | Matching `runtime.gpuaddon`, `owner.trustcache` and `report.json` |
+| `mesa-source`, `mesa-build`, `mesa-host` | Mesa source, device build libraries and host build libraries |
+| `firmware/` | `adsp2.mbn` and `slpi2.mbn` |
+| `board.json`, `identity.adt` | Install data and local identity |
 
-系统清单的 `OS.sealed` 记录本机封存的 OS 卷、元数据、根哈希、快照名与测量出的零区段；打包器先校验未封存的 Apple 输入，再按哈希绑定封存镜像与元数据、检查根哈希，并把根哈希与快照名写入设备树的 `/chosen` 属性。
+The system manifest `OS.sealed` records the locally sealed OS volume, metadata, root hash, snapshot name and measured zero extents. The packer first verifies the unsealed Apple inputs, then binds the sealed image and metadata by hash, checks the root hash, and writes the root hash and snapshot name into the device-tree `/chosen` properties.
 
-CommCenter 桥接、QRTR 流控与发送队列使用 fuxi 集成分支的 [QcomSdx70Baseband](https://github.com/UniXNU/QcomSdx70Baseband/tree/e177c44b1c79b9c2d82dd8776ed8acca91cc8973)。构建从 `work/upstream/QcomSdx70Baseband`（可用 `MARBLE_SDX70` 指定）导出固定提交，无需切换工作分支。首次配置在工作区根目录执行以下命令。
+The CommCenter bridge, QRTR flow control and transmit queues use the fuxi integration branch of [QcomSdx70Baseband](https://github.com/UniXNU/QcomSdx70Baseband/tree/e177c44b1c79b9c2d82dd8776ed8acca91cc8973). The build exports a fixed commit from `work/upstream/QcomSdx70Baseband` (or `MARBLE_SDX70`); switching branches is not required. For first-time setup run from the workspace root:
 
 ```sh
 git clone https://github.com/UniXNU/QcomSdx70Baseband.git work/upstream/QcomSdx70Baseband
 git -C work/upstream/QcomSdx70Baseband fetch origin e177c44b1c79b9c2d82dd8776ed8acca91cc8973
 ```
 
-marble 使用 Mav23 固件和 SM7475 的 WAN 管道 23。板级 IPA、音频和 IMS 仍使用 `work/upstream/QcomBaseband-marble` 与 `work/upstream/unixnu-xigua`，可用 `MARBLE_QCOM_BASEBAND` 与 `MARBLE_XIGUA` 指向其他路径。语音校准来自 `cache/marble-voice-local/packs`（可用 `MARBLE_VOICE_DIR` 指定，同级 `vendor_acdb/` 存放 `Forte_acdb_cal.acdb`），界面设备树来自 `cache/device-identity/d37`。设备专属输入、签名材料与调试日志存放在本机。
+marble uses Mav23 firmware and SM7475 WAN pipe 23. Board IPA, audio and IMS still use `work/upstream/QcomBaseband-marble` and `work/upstream/unixnu-xigua`; override with `MARBLE_QCOM_BASEBAND` and `MARBLE_XIGUA`. Voice calibration comes from `cache/marble-voice-local/packs` (override with `MARBLE_VOICE_DIR`; the sibling `vendor_acdb/` holds `Forte_acdb_cal.acdb`). The UI device tree comes from `cache/device-identity/d37`. Device-specific inputs, signing material and debug logs stay local.
 
-## 蜂窝数据与信号诊断
+## Cellular data and signal diagnostics
 
-[IPA、数据聚合、带宽投票和收发队列对照](docs/ipa-wan.md)列出了原厂设备树、Android 参考驱动和 fuxi 的差异。
+[IPA, data aggregation, bandwidth votes and queue comparison](docs/ipa-wan.md) lists differences between the vendor device tree, Android reference drivers and fuxi.
 
-SM7475 使用 IPA 5.1。原厂设备树的 GSI 中断为 SPI 432，GIC ID 为 464。收发事件环 2、3 共用该中断。启动初期的内核日志 `MarbleWAN` 记录中断、空中断、收发完成、无效帧和错误计数。中断挂接失败或反复空触发时，驱动改用轮询。
+SM7475 uses IPA 5.1. The vendor device tree assigns GSI interrupt SPI 432, GIC ID 464. RX/TX event rings 2 and 3 share that interrupt. Early-boot `MarbleWAN` kernel logs report interrupt, empty interrupt, RX/TX completion, invalid frame and error counts. When interrupt attachment fails or fires empty repeatedly, the driver falls back to polling.
 
-设备上运行 `/usr/libexec/marble-cellular --radio` 可查看 CoreTelephony 当前制式。关闭 Wi-Fi 后可手动运行同一程序的 `--download-test-cn` 或 `--download-test`，分别向阿里云 Ubuntu 镜像请求 6 MB 范围或向 Cloudflare 请求 6 MB 测试数据。测试会使用蜂窝流量，耗时包含建连。用 `/usr/sbin/netstat -ibn` 核对 `pdp_ip0` 和 `en0` 字节增量。后台服务不会自动测速。
+Run `/usr/libexec/marble-cellular --radio` on the device to inspect the current CoreTelephony radio access technology. With Wi-Fi off, run the same program's `--download-test-cn` or `--download-test` to request a 6 MB range from an Alibaba Cloud Ubuntu mirror or 6 MB from Cloudflare. The test uses cellular data and its duration includes connection setup. Check `pdp_ip0` and `en0` byte counters with `/usr/sbin/netstat -ibn`. Background services do not run speed tests automatically.
 
-排查零格时，对照 CommCenter 的 `reg.qmi`、`sig` 和 `reg.mdl`。只有当前卡的 IMS 语音可用且对应制式支持 VoPS，才在交给 CommCenter 的副本中适配语音域。切换制式后从当前 PLMN 重新查询运营商名。主机运行 `python3 -m unittest discover -s scripts -p 'test_marble_nas.py'` 和 `python3 -m unittest discover -s scripts -p 'test_marble_wan.py'` 可验证这些路径。
+When troubleshooting zero bars, compare CommCenter `reg.qmi`, `sig` and `reg.mdl`. Only adapt the voice domain in the copy passed to CommCenter when the current SIM has IMS voice available and the current RAT supports VoPS. After switching RAT, re-query the carrier name from the current PLMN. Host tests `python3 -m unittest discover -s scripts -p 'test_marble_nas.py'` and `python3 -m unittest discover -s scripts -p 'test_marble_wan.py'` verify these paths.
 
-## 通过局域网连接 SSH
+## SSH over the local network
 
-构建时，`inputs/ssh` 下的 `id_ed25519.pub`、`dropbear.tar.bz2` 和 `dash.tar.gz` 用于安装 SSH 服务。未提供公钥时跳过安装。私钥留在主机上。
+During the build, `inputs/ssh/id_ed25519.pub`, `dropbear.tar.bz2` and `dash.tar.gz` are used to install SSH. SSH installation is skipped when no public key is provided. The private key stays on the host.
 
-主机和设备在同一局域网时，在工作区根目录执行以下命令。将 `<设备 IP>` 换成设备当前的 Wi-Fi 地址。首次连接时核对主机密钥。
+With the host and device on the same LAN, run from the workspace root. Replace `<device IP>` with the device's current Wi-Fi address and verify the host key on first connection.
 
 ```sh
-ssh -i outputs/UniXNU_marble/inputs/ssh/id_ed25519 -p 2222 root@"<设备 IP>"
+ssh -i outputs/UniXNU_marble/inputs/ssh/id_ed25519 -p 2222 root@"<device IP>"
 ```
 
-SSH 直连无需 USB 转发。查看系统日志可用 `./marble debug`。开发工具在请求进入引导加载器前会检查 RootStage2 握手。
+Direct SSH needs no USB forwarding. Use `./marble debug` to view system logs. Development tools check the RootStage2 handshake before requesting the bootloader.
 
-## 熄屏传感器与功耗
+## Display-off sensors and power
 
-熄屏后保留接近传感器，停用陀螺仪和环境光。SLPI 接受 `pickup` 订阅后才停用加速度计。若传感器缺失或订阅失败，继续用 250 ms 批量加速度数据判断抬起。亮屏后恢复旋转与光感。构建后可在设备仓运行 `python3 scripts/tests/check_marble_sensors.py`。
+With the display off, proximity stays enabled while gyro and ambient light are disabled. The accelerometer is disabled only after SLPI accepts the `pickup` subscription. If a sensor is missing or subscription fails, continue using 250 ms batched accelerometer data for raise detection. Rotation and ambient light return when the display turns on. After building, run `python3 scripts/tests/check_marble_sensors.py` in the device repository.
 
-用 `ioreg -r -c MarbleBattery -l -w0` 比较同一启动会话的两次快照。下列字段均按小端序读取。
+Use `ioreg -r -c MarbleBattery -l -w0` to compare two snapshots from the same boot session. Read these fields as little-endian:
 
-- `MarblePickup` 的 8 个 32 位值依次表示发现、订阅确认、暂停加速度、事件数、抬起数、错误数、状态变更数和亮屏状态。
-- `MarbleCpuIdle` 的 34 个 64 位值依次为物理计时器、亮屏状态、8 核累计空闲时间、8 核最近一次忙碌千分比、8 核定时器中断和 8 核核间中断。前两组核心数据按物理编号排列，后两组按逻辑编号排列。空闲时间包含采样时仍在进行的空闲区间。
-- 仅在 `MarblePowerValid` 有效时，用 USB 输入功率减去电池净充入功率，估算含转换损耗的整机消耗。记录电量、温度和屏幕状态，避开启动和交互窗口。
+- `MarblePickup` holds eight 32-bit values: discovery, subscription acknowledgement, accelerometer pause, event count, pickup count, error count, state change count and display-on state.
+- `MarbleCpuIdle` holds 34 64-bit values: physical timer, display-on state, accumulated idle time for eight cores, most recent busy per-mille for eight cores, timer interrupts for eight cores and IPIs for eight cores. The first two core groups use physical numbering; the latter two use logical numbering. Idle time includes the idle interval still in progress at sampling.
+- Only when `MarblePowerValid` is true, estimate whole-device power including conversion losses by subtracting net battery charge power from USB input power. Record battery level, temperature and display state, avoiding boot and interaction windows.
 
-## 启动与刷写
+## Boot and flash
 
-> marble 没有 Apple SEP。Data 卷按设计保持未加密，启动镜像通过设备树 `/filesystems/DoNotUseSEP` 让原版 APFS 挂载它；这不提供内容保护或锁屏加密。已有 Data 卷请原样保留，升级或恢复时不要重新分区、重建或覆盖 Data。
+marble has no Apple SEP. The Data volume is unencrypted by design; the boot image mounts it through the device-tree `/filesystems/DoNotUseSEP` property accepted by stock APFS. This does not provide content protection or passcode encryption.
 
-每次采集启动日志时，请为本次启动指定全新的输出目录，保留旧目录。只对照同一次启动的内核日志和 panic 记录。
+Use a fresh output directory for every boot log capture and keep older directories. Compare only the kernel log and panic record from the same boot.
 
-`./marble bootloader` 通过 RootStage2 协议发送 `reboot-bootloader`，识别匹配的引导加载器 Fastboot 后输出序列号。设备处于引导加载器 Fastboot 时可执行 `./marble boot` 临时启动。
+`./marble bootloader` sends `reboot-bootloader` over RootStage2, recognizes the matching Fastboot bootloader and prints its serial. With the device in bootloader Fastboot, `./marble boot` performs a temporary boot.
 
-八核 Apple USB 模式下，只连接已配对的目标手机，安装 libimobiledevice 后运行 `./marble bootloader --from-apple`。工具核对设备身份与内核会话，发送一次重启请求，在同一 USB 端口等待 RootStage2 返回固件，检查返回计数后再进入引导加载器。运行 `./marble boot --from-apple` 可接着临时启动当前开发版镜像。若系统或配对服务失去响应，这条路径无法触发重启。
+In eight-core Apple USB mode, connect only the paired target phone, install libimobiledevice and run `./marble bootloader --from-apple`. The tool verifies device identity and the kernel session, sends one reboot request, waits for RootStage2 firmware on the same USB port, checks the returned count and then enters the bootloader. Run `./marble boot --from-apple` to temporarily boot the current development image. This path cannot trigger a reboot if the system or pairing service stops responding.
 
-持久启动使用 B 槽。以下命令覆盖 `boot_b` 并激活 B 槽，要求设备已安装配套系统卷与 Data 卷。请在工作区根目录执行，使用引导加载器显示的硬件序列号。
+Persistent boot uses slot B. The following commands overwrite `boot_b` and activate slot B; the device must have matching system and Data volumes installed. Run from the workspace root with the hardware serial printed by the bootloader.
 
 ```sh
 ./marble bootloader
@@ -123,9 +123,9 @@ fastboot -s "$serial" set_active b &&
 fastboot -s "$serial" reboot
 ```
 
-### 首次安装系统卷
+### First system volume install
 
-以下命令构建并写入单容器双卷 APFS（密封 OS 卷 `role=0x1` 与未加密可写 Data 卷 `role=0x40` 共用 `disk1`）及 2 窗口 `SHNGROOT`（`SystemOS`、`KernelSeed`）。首次安装写入会覆盖整个 `unixnu` 分区；从旧 3 窗口布局迁移时显式传入 `--replace-layout`；中断后可按提示重试写入。
+The commands below build and write a single-container dual-volume APFS (sealed OS volume `role=0x1` and unencrypted writable Data volume `role=0x40` sharing `disk1`) plus a two-window `SHNGROOT` (`SystemOS`, `KernelSeed`). First installation overwrites the entire `unixnu` partition; migrating from the old three-window layout requires `--replace-layout`; interrupted writes can be retried as prompted.
 
 ```sh
 python3 scripts/make_combined_apfs.py \
@@ -136,69 +136,86 @@ python3 scripts/make_combined_apfs.py \
 python3 scripts/install_system.py --serial "$serial" --new-data combined.img combined.json --write
 ```
 
-### 进入 OrangeFox
+### Entering OrangeFox
 
-在 Android 位于 A 槽、UniXNU 位于 B 槽的双启动配置下，OrangeFox R12.0 的两个 Recovery 镜像都只包含 ramdisk，需要从同槽的 `boot` 读取 Android 内核。保留 `boot_a`，从 A 槽进入 Recovery。Android 下直接执行 `adb reboot recovery`。
+In the dual-boot layout with Android on slot A and UniXNU on slot B, both OrangeFox R12.0 recovery images contain only a ramdisk and read the Android kernel from the same slot's `boot`. Keep `boot_a` and enter recovery from slot A. From Android run `adb reboot recovery`.
 
-在引导加载器 Fastboot 下先执行 `fastboot getvar product` 和 `fastboot getvar current-slot`，确认设备为 marble。若当前为 B 槽且确定需要切回 Android，执行 `fastboot set_active a`。该选择重启后仍然有效。确认当前槽为 A 后执行 `fastboot reboot recovery`。Platform Tools 37.0.1 不接受 `rec` 简写。
+In bootloader Fastboot first run `fastboot getvar product` and `fastboot getvar current-slot` to confirm the device is marble. If it is on slot B and you need to return to Android, run `fastboot set_active a`. The selection persists across reboot. After confirming slot A run `fastboot reboot recovery`. Platform Tools 37.0.1 does not accept the `rec` abbreviation.
 
-退出 OrangeFox 时选择「重启 → 系统」，或在已进入 OrangeFox 的 ADB 环境里执行 `adb shell twrp reboot system`。直接重启到引导加载器可能保留 `misc` 里的 `boot-recovery` 请求，导致下一次普通重启又回到 Recovery。
+To leave OrangeFox select "Reboot → System", or from OrangeFox ADB run `adb shell twrp reboot system`. Rebooting directly to the bootloader can keep the `boot-recovery` request in `misc`, causing the next normal reboot to return to Recovery.
 
-## 设备配置
+## Device configuration
 
-[board.toml](board.toml) 定义设备树、启动参数和分区容量。[系统清单](profiles/system.json) 定义运行系统版本及磁盘资源，[内核配置](profiles/os/kernel/profile.toml) 定义内核 ABI、工具链部署目标及预链接输入。[存储配置](profiles/storage.json) 记录已安装 Data 卷的身份与容量。
+[board.toml](board.toml) defines the device tree, boot arguments and partition sizes. [System manifest](profiles/system.json) defines the runtime OS version and disk resources; [kernel profile](profiles/os/kernel/profile.toml) defines kernel ABI, toolchain deployment target and prelink inputs. [Storage profile](profiles/storage.json) records the installed Data volume identity and size.
 
-[构建入口](scripts/build_device.py) 编译板级驱动、音频和基带绑定、IOKit 服务、NativeMetal 及界面库，组装系统服务与壁纸。打包器写入 RootStage、内核、设备树、ADSP、SLPI、运行资源和系统卷映射。内核 SDK 与运行系统分别按各自的配置读取。
+[Build entry](scripts/build_device.py) compiles board drivers, audio and baseband bindings, IOKit services, NativeMetal and UI libraries, and assembles system services and wallpapers. The packer writes RootStage, kernel, device tree, ADSP, SLPI, runtime resources and system volume mappings. Kernel SDK and runtime OS are read from separate configurations.
 
-| 子系统 | 开发版配置 |
+| Subsystem | Development configuration |
 | --- | --- |
-| 显示与图形 | 1080 × 2400 面板、120 Hz、DPU、BGRA、UBWC、NativeMetal、系统 AIR 预编译缓存 |
-| 音频与触感 | AudioReach、AW88263 扬声器、麦克风、通话链路和触感服务 |
-| 网络 | WCN6855 Wi-Fi、认证服务、基带、IPA、蜂窝数据及语音 |
-| 传感器与电源 | SLPI、传感器注册表、HID、自动亮度、充电和休眠 |
-| 系统界面 | 屏幕几何、灵动岛、横屏合成、壁纸扩展、动态模板与本地化资源 |
-| 蓝牙 | 默认 `bluetooth=0`，停用蓝牙服务。`./marble build --bluetooth` 仅为本次构建启用实验性控制器、系统服务和音频插件 |
+| Display and graphics | 1080 × 2400 panel, 120 Hz, DPU, BGRA, UBWC, NativeMetal, system AIR precompile cache |
+| Audio and haptics | AudioReach, AW88263 speaker, microphone, call path and haptics service |
+| Networking | WCN6855 Wi-Fi, authentication service, baseband, IPA, cellular data and voice |
+| Sensors and power | SLPI, sensor registry, HID, auto-brightness, charging and sleep |
+| System UI | Display geometry, Dynamic Island, landscape compositing, wallpaper extension, dynamic templates and localization resources |
+| Bluetooth | Default `bluetooth=0` disables Bluetooth services. `./marble build --bluetooth` enables the experimental controller, system services and audio plugin for that build |
 
-### 有线充电与电量统计
+### Wired charging and battery statistics
 
-小米墙充认证默认关闭，仅观察认证状态。在 `board.toml` 加入 `mi-pps=1` 后开启。协议移植自 [fuxi 45cac2ea](https://github.com/UniXNU/UniXNU-fuxi/tree/45cac2ea60b625ccc46ab4f3b1a4caed70987cf6/package)，数据角色切换参考 [QcomDwc3 a24abde6](https://github.com/UniXNU/QcomDwc3/tree/a24abde6436f8b52e749e7f5e376a2aa61b8fa12)。marble 使用本机原厂 `qti_battery_charger_main.ko` 的属性编号。更换 ADSP 固件后应先核对编号。只有确认处于 PD 受电模式、没有电脑数据连接且电池读数有效时才尝试认证。PPS 合约、充电泵、限流及温控由原厂固件管理。
+Xiaomi wall-charger authentication is off by default and only reports status. Add `mi-pps=1` to `board.toml` to enable it. The protocol is ported from [fuxi 45cac2ea](https://github.com/UniXNU/UniXNU-fuxi/tree/45cac2ea60b625ccc46ab4f3b1a4caed70987cf6/package); data role switching references [QcomDwc3 a24abde6](https://github.com/UniXNU/QcomDwc3/tree/a24abde6436f8b52e749e7f5e376a2aa61b8fa12). marble uses property IDs from the local vendor `qti_battery_charger_main.ko`. Recheck the IDs after changing ADSP firmware. Attempt authentication only when PD sink mode is confirmed, no computer data connection is present and battery readings are valid. PPS contracts, charge pumps, current limits and thermal control are managed by vendor firmware.
 
-通过 SSH 执行 `/usr/sbin/ioreg -r -c MarbleBattery -l -w0`。查看 `MarbleChargeStatus` 的 `gauge`、`pd_verified`、`fast` 和 `icl_ua`。前三项分别表示电池认证、适配器认证和电量计快充模式，最后一项是输入限流。协议状态不能用来推算实际瓦数。`MarblePowerValid` 为真时，`MarbleUSBInputMilliwatts` 为输入功率，`MarbleBatteryMilliwatts` 为电池净功率，正值表示充入。若 ioreg 将负数显示成无符号数，按 64 位有符号数解读。`CurrentCapacity` 是系统显示电量，`MarbleGaugeRSOC` 是电量计读数，`MaximumCapacityPercent` 使用电量计的健康度。
+Run `/usr/sbin/ioreg -r -c MarbleBattery -l -w0` over SSH. Check `MarbleChargeStatus` fields `gauge`, `pd_verified`, `fast` and `icl_ua`: battery authentication, adapter authentication, gauge fast-charge mode and input current limit. Protocol state cannot be used to calculate actual watts. When `MarblePowerValid` is true, `MarbleUSBInputMilliwatts` is input power and `MarbleBatteryMilliwatts` is net battery power; positive means charging. If ioreg prints negative values as unsigned, read them as signed 64-bit. `CurrentCapacity` is the system displayed charge, `MarbleGaugeRSOC` is the gauge reading, and `MaximumCapacityPercent` uses gauge health.
 
-原厂模块 `qti_battery_charger_main.ko` 的 `notify_blankstate_changed_work` 通过 XM SET 属性 `0x5a` 上报屏幕状态，亮屏为 0，熄屏为 1。`xm_batt_update_work` 通过 XM GET 属性 `0x59` 读取温度。开发版在亮灭屏、通道重连时同步状态，复用现有 15 秒刷新定时器读取温度，保留 PMIC 主动通知。休眠期间定时器可能暂停，亮屏时主动刷新一轮电量并重新计时。面板状态与温度请求共用电池工作队列，失败时不在应答回调内循环重试。主电量采用原厂 `battery_psy_get_prop` 的整数除法。系统电池温度和充电保护继续使用原有接口。CPU、GPU 与性能浮窗共用 `MarbleThermalCentiC`（百分之一摄氏度），取标准温度与最近 30 秒内成功读取的小米温度中较高者。小米读数失效或超时时沿用标准温度。
+The vendor module `qti_battery_charger_main.ko` reports display state through XM SET property `0x5a` in `notify_blankstate_changed_work` (0 on, 1 off). `xm_batt_update_work` reads temperature through XM GET property `0x59`. The development build synchronizes state on display transitions and channel reconnects, reuses the existing 15-second refresh timer for temperature, and keeps PMIC notifications. The timer may pause during sleep; on display-on a battery refresh runs and restarts the timer. Display state and temperature requests share the battery work queue and do not retry in a loop inside the reply callback on failure. Main capacity uses vendor `battery_psy_get_prop` integer division. System battery temperature and charge protection continue using the original interface. CPU, GPU and performance HUD share `MarbleThermalCentiC` (hundredths of a degree Celsius), taking the higher of standard temperature and a successful Xiaomi temperature reading from the last 30 seconds. When the Xiaomi reading is invalid or times out, standard temperature is used.
 
-对比两版时，将同一启动会话的 IORegistry 快照分别保存在本地，在设备仓运行 `python3 scripts/marble_battery_trace.py 路径/快照* > discharge.csv`。工具按启动和更新时间去重。确认 `MarblePanelBlankAck` 随屏幕切换，2 表示尚未确认。`MarbleMonitorUpdates` 统计成功读取次数。检查持续放电时 `MarbleGaugeRemainingUAh`、`MarbleGaugeFullUAh`、`MarbleGaugeRSOC` 和 `MarbleCapacityCentiPct` 的变化，区分电量计缓存、固件显示算法与系统界面延迟。原厂调试日志中的 raw_soc 取自剩余容量和满充容量的比值。marble 的 XM 属性 `0x33` 在电池有电时也会返回零，工具按同轮有效的容量读数计算 `ratio_pct`。读请求成功不能保证底层测量已更新。比较电量时保留满充容量、设计容量与电量计健康度各自的含义。
+To compare two builds, save IORegistry snapshots from the same boot session locally and run `python3 scripts/marble_battery_trace.py path/snapshot* > discharge.csv` in the device repository. The tool deduplicates by boot and update time. Confirm `MarblePanelBlankAck` follows display transitions; 2 means not yet acknowledged. `MarbleMonitorUpdates` counts successful reads. Check changes in `MarbleGaugeRemainingUAh`, `MarbleGaugeFullUAh`, `MarbleGaugeRSOC` and `MarbleCapacityCentiPct` during continuous discharge to distinguish gauge cache, firmware display algorithm and system UI delay. The `raw_soc` field in vendor debug logs is the ratio of remaining to full capacity. marble XM property `0x33` returns zero even with charge; the tool computes `ratio_pct` from the valid capacity reading in the same sample. A successful read does not guarantee the underlying measurement updated. Keep full-charge capacity, design capacity and gauge health distinct when comparing charge levels.
 
-常驻 USB 内核保留最近 256 次刷新。墙充后接回电脑，在设备仓用构建环境的 Python 执行 `scripts/capture_marble_charge.py --kernel <本次启动的kernel.macho>`，标准输出为 CSV。每次重启会清空记录，拔插瞬间的读数可能跨越两个供电状态。比较持续功率时应选协议和电压稳定后的区间。主机回归测试为 `scripts/check_charging.py`、`scripts/test_apple_usb_cable.py` 和 `scripts/tests/check_marble_charge_source.py`。
+The resident USB kernel keeps the last 256 refreshes. After wall charging, reconnect to the computer and run `scripts/capture_marble_charge.py --kernel <kernel.macho for this boot>` in the device repository with the build environment Python; stdout is CSV. Each reboot clears the records, and readings at plug/unplug may span two supply states. Compare sustained power only after protocol and voltage stabilize. Host regression tests are `scripts/check_charging.py`, `scripts/test_apple_usb_cable.py` and `scripts/tests/check_marble_charge_source.py`.
 
-### 图形驱动
+### Graphics driver
 
-显示合成采用 [GopFramebuffer 94af491](https://github.com/UniXNU/GopFramebuffer/commit/94af491) 的图层校验与帧同步逻辑。SM7475 使用 VIG0 至 VIG3、LM0、视频模式垂直同步中断和十二个 32 MiB 映射槽。四层合成支持 BGRA、UBWC4 BGRA、l10r 与 RGhA。视频 YUV 转换交给 Metal。
+Display composition uses the layer validation and frame synchronization logic from [GopFramebuffer 94af491](https://github.com/UniXNU/GopFramebuffer/commit/94af491). SM7475 uses VIG0 through VIG3, LM0, video-mode vertical sync interrupts and twelve 32 MiB mapping slots. Four-layer composition supports BGRA, UBWC4 BGRA, l10r and RGhA. Video YUV conversion is handled by Metal.
 
-图层提交时复用物理地址，读取压缩布局，检查行跨度和分配长度。画面切换由硬件中断计数和 CTL_FLUSH 确认。NativeMetal 旋转写入时通过 UBW0 清理旧配对，局部绘制继承原画面。着色器编译和渲染管线使用持久缓存。主机预编译器与设备驱动共享 AIR 源码和第 13 版缓存格式，系统着色器包随编译器版本重建。
+Layer submission reuses physical addresses, reads compressed layouts and checks stride and allocation length. Frame switching is confirmed by hardware interrupt counters and CTL_FLUSH. NativeMetal rotation clears old pairs through UBW0; partial draws inherit the previous frame. Shader compilation and render pipelines use a persistent cache. The host precompiler and device driver share AIR source and cache format version 13; system shader packages are rebuilt with the compiler version.
 
-## 维护
+### AppleAuthStore authentication compatibility
 
-系统升级时替换系统清单、对应磁盘与挂载卷、系统库索引、动态链接缓存数据和运行资源。内核 ABI 变化时同步设备 SDK、预链接符号、补丁与音频绑定。共享源码位于 `shared/source` 与 `shared/sources`。板级适配位于 `package`、`hal`、`dts` 和 `patches`。组件来源见 [source_origins.json](source_origins.json)，蜂窝代码来源见 [UPSTREAM.json](package/xigua/UPSTREAM.json)。
+This build integrates [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) at pinned commit `5dcd67fc9cec7cc8d71fd520f40c898de4a4c53d`, as explicitly authorized by the operator, including its kernel inject patch and ad-hoc signing (`codesign --sign -`) of this project's new components. It adds:
 
-蓝牙开发版需要先运行 `python3 shared/sources/QcaBluetooth/tools/prepare-linux.py` 准备锁定的 btqca 源码。基础 `runtime.gpuaddon` 须含 `bluetooth-lib/QcaBTType0.dylib` 和 `bluetooth-bin/QcaBluetooth.runtime`。按 `firmware/bluetooth/manifest.json` 将固件放入 `inputs/firmware/bluetooth/`，也可使用基础包内的 `firmware/qca/`。缺失或校验失败时构建停止。重新运行 `./marble build` 恢复默认配置。
+- the compatibility dylib `/usr/lib/libunixnu_apple_auth_store.dylib`, loaded into allowlisted Apple platform binaries through `patches/xnu-12377/apple-auth-store-inject.patch`;
+- three loopback helper daemons `/usr/libexec/unixnu-anisetted`, `unixnu-nacd` and `unixnu-sapd` with their launchd jobs;
+- an opt-in in-kernel FairPlay pager (`patches/xnu-12377/fairplay-pager.patch`, enabled by `unixnu-fp-pager=1`, off by default in the kernel);
+- boot arguments `ios-auth-compat=1` and `ios-store-compat=1`, and removal of `com.apple.fairplayd.H2` from `sheng-disable-jobs`.
 
-视频解码固件 `vpu20_4v.mbn` 属本机原厂固件，不入库。按 `firmware/video/manifest.json` 将其放入 `inputs/firmware/video/`，也可使用基础包内的 `firmware/qcom/sm7475/marble/`。缺失或 SHA-256 不符时构建停止。
+Build scripts are `scripts/apple_auth_store.py` (compat dylib and `unixnu-anisetted`) and `scripts/apple_auth_daemons.py` (`unixnu-nacd` and `unixnu-sapd`); host checks are in `scripts/tests/test_appleauth.py`.
 
-开发记录采用 Git 主线。本版配套 [NativeMetal 0aaf41e](https://github.com/FoXLinne/NativeMetal/commit/0aaf41e)，镜像中的 `gpu-build.json` 记录驱动版本。
+Apple files are never re-signed. Licenses: compat dylib MIT; `unixnu-anisetted` MIT plus GPL-3.0-or-later (`redwood_fp_enroll`); `unixnu-nacd` GPL-3.0-or-later plus GPL-2.0 Unicorn; `unixnu-sapd` MPL-2.0 headers plus GPL-2.0 Unicorn; FairPlay pager MIT. Built binaries stay local.
+
+marble has no Apple SEP, so there is no hardware keybag, passcode, APFS content protection, SIK attestation, Anisette BAA, real activation, APNs, iCloud/Octagon or Apple Pay. `unixnu-nacd` and `unixnu-sapd` fetch macOS/OS X and Apple Music slices from Apple CDNs at runtime and contact Apple online services; those paths do not work offline.
+
+Not yet verified on device: full boot, entitlement acceptance for ad-hoc trust-cached binaries, the `/usr/lib` multi-union mount, addon headroom and app launch.
+
+## Maintenance
+
+For a system update replace the system manifest, matching disks and volumes, system library index, dyld cache data and runtime resources. When kernel ABI changes, update the device SDK, prelink symbols, patches and audio bindings together. Shared source lives in `shared/source` and `shared/sources`. Board adaptation lives in `package`, `hal`, `dts` and `patches`. Component origins are in [source_origins.json](source_origins.json); cellular origins are in [UPSTREAM.json](package/xigua/UPSTREAM.json).
+
+The Bluetooth development build first runs `python3 shared/sources/QcaBluetooth/tools/prepare-linux.py` to prepare locked btqca source. The base `runtime.gpuaddon` must contain `bluetooth-lib/QcaBTType0.dylib` and `bluetooth-bin/QcaBluetooth.runtime`. Place firmware into `inputs/firmware/bluetooth/` according to `firmware/bluetooth/manifest.json`, or use `firmware/qca/` from the base package. The build stops when files are missing or fail verification. Re-run `./marble build` to restore the default configuration.
+
+The video decode firmware `vpu20_4v.mbn` is local vendor firmware and is not committed. Place it in `inputs/firmware/video/` according to `firmware/video/manifest.json`, or use `firmware/qcom/sm7475/marble/` from the base package. The build stops when it is missing or fails SHA-256 verification.
+
+Development history follows the Git mainline. This build uses [NativeMetal 0aaf41e](https://github.com/FoXLinne/NativeMetal/commit/0aaf41e); `gpu-build.json` in the image records the driver version.
 
 ```sh
 git -C work/UniXNU-marble log --first-parent --oneline
 ```
 
-### 相机链路诊断（未启用硬件）
+### Camera path diagnostics (hardware not enabled)
 
-板级路由见 `package/MarbleCameraWiring.h`。使用 LineageOS 的 `android_kernel_xiaomi_sm8450-devicetrees` 提交 `27ed19d911349c27e341de5590cb405d7a1b1697`，运行 `python3 scripts/tests/check_camera_wiring.py <设备树仓库路径>` 核对四组 CCI、CSIPHY、时钟和复位引脚。路由表不包含模组识别、上电时序或校准数据。
+Board routing is in `package/MarbleCameraWiring.h`. It uses LineageOS `android_kernel_xiaomi_sm8450-devicetrees` commit `27ed19d911349c27e341de5590cb405d7a1b1697`; run `python3 scripts/tests/check_camera_wiring.py <device-tree repo path>` to verify four CCI, CSIPHY, clock and reset groups. The routing table does not include module identification, power sequencing or calibration data.
 
-使用同级目录的 HackiOS（`af2c28996adea7dabcc63fe323a8170e1e8b9dd3`，许可见其 NOTICE.md）编译单帧诊断工具：
+Build the single-frame diagnostic tool with the sibling HackiOS checkout (`af2c28996adea7dabcc63fe323a8170e1e8b9dd3`, license in its NOTICE.md):
 
     isp=../hackios/components/camera/src
     clang -std=gnu11 -I"$isp" -Ihal -Ipackage scripts/capture_marble_camera.c "$isp/camera_isp.c" -lm -o /tmp/marble-camera
     /tmp/marble-camera - < frame.rwframe > preview.bgra
 
-输入是一个完整的 RWFRAME1 头和 RAW10 数据，输出是宽高各减半的 BGRA，尺寸写入标准错误。省略 `-` 时读取本机 `/dev/hakios-camera`；Marble 尚无该设备的硬件驱动。主机测试 `python3 scripts/tests/check_camera_capture.py` 使用模拟读操作，不代表实机采集。
+Input is a complete RWFRAME1 header plus RAW10 data; output is BGRA at half width and height, with dimensions written to stderr. Without `-` it reads local `/dev/hakios-camera`; marble does not yet have a hardware driver for that device. Host test `python3 scripts/tests/check_camera_capture.py` uses mock reads and does not represent hardware capture.
