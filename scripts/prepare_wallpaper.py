@@ -34,7 +34,7 @@ def wallpaper_resources(ios_root, identity, cache):
             # JPEG only for opaque backgrounds, preserving alpha in PNGs.
             opaque = titanium and path.stem in ('AOD', 'HOME', 'LOCK', 'AOD_to_LOCK_One', 'AOD_to_LOCK_Two')
             suffix = '.jpg' if opaque else '.png'
-            limit = round(layout['logical_height'] * display['scale']) if titanium else 0
+            limit = min(round(layout['logical_height'] * display['scale']), 1704) if titanium else 0
             if titanium and not opaque:
                 limit = min(limit, 1280)
             asset = cache / (digest + (f'-{limit}' if limit else '') + suffix)

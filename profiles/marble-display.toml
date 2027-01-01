@@ -3,21 +3,21 @@ width_pixels = 1080
 height_pixels = 2400
 width_mm = 70
 height_mm = 154
-scale = 2
+scale = 3
 # m16t_36_0d_0b_dsc_vid in the captured marble firmware device tree.
 
 [layout]
-# D83 iPhone 15 Pro locked single display mode: 786x1704 (393x852 pt @ 2x, 3x UI size).
+# D83 iPhone 15 Pro locked single display mode: 1179x2556 (393x852 pt @ 3x).
 logical_width = 393.0
-standard_width_pixels = 786
-standard_height_pixels = 1704
-standard_scale = 2
-standard_pixels_per_inch = 307
-zoomed_width_pixels = 786
-zoomed_height_pixels = 1704
-zoomed_scale = 2
-zoomed_pixels_per_inch = 307
-reference_pixels_per_inch = 307
+standard_width_pixels = 1179
+standard_height_pixels = 2556
+standard_scale = 3
+standard_pixels_per_inch = 460
+zoomed_width_pixels = 1179
+zoomed_height_pixels = 2556
+zoomed_scale = 3
+zoomed_pixels_per_inch = 460
+reference_pixels_per_inch = 460
 # marble Android Frameworks/res/values/dimens.xml uses 70 px top and bottom.
 # 70 * 393 / 1080 = 25.47 pt, rounded to the nearest half point.
 corner_radius_points = 25.5

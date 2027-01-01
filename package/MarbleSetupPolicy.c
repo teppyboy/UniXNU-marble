@@ -108,13 +108,14 @@ static int migrateNativeDisplay(proc_t process, user_addr_t scratch)
     unsigned scale = 2;
     PE_parse_boot_argn("marble-ui-identity", &identity, sizeof(identity));
     PE_parse_boot_argn("marble-display-scale", &scale, sizeof(scale));
-    const char *marker = "/private/var/db/marble-display-d83-786x1704-v4";
+    const char *marker = "/private/var/db/marble-display-d83-1179x2556-v3";
     static const char *const old_markers[] = {
         "/private/var/db/marble-display-d83-1179x2556-v1",
         "/private/var/db/marble-display-d83-1179x2556-v2",
         "/private/var/db/marble-display-d83-786x1704-v1",
         "/private/var/db/marble-display-d83-786x1704-v2",
         "/private/var/db/marble-display-d83-786x1704-v3",
+        "/private/var/db/marble-display-d83-786x1704-v4",
         "/private/var/db/marble-display-d83-828x1792-v1",
         "/private/var/db/marble-display-d83-828x1792-v2",
         "/private/var/db/marble-display-n104-828x1792-v1",

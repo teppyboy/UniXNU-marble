@@ -2448,8 +2448,8 @@ public:
     // Query our actual generic provider instead; GOP supplies no dot pitch.
     uint32_t syncedCanvasScale=0;
     void syncDisplayScaleForCanvas(uint32_t,uint32_t) {
-        // Locked single display mode: 786x1704 @ 2x (393x852 pt, 3x UI size).
-        uint32_t width=786u,height=1704u,targetScale=2u,targetPitch=307u;
+        // Temporary single display mode: 1179x2556 @ 3x (393x852 pt).
+        uint32_t width=1179u,height=2556u,targetScale=3u,targetPitch=460u;
         if(syncedCanvasScale==targetScale)return;
         syncedCanvasScale=targetScale;
         if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {
@@ -2471,13 +2471,13 @@ public:
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    // Reject runtime canvas resizes so IOMFB stays locked at 786x1704 @ 2x.
+    // Reject runtime canvas resizes so IOMFB stays locked at 1179x2556 @ 3x.
     void opaque355() override {
         auto *base=reinterpret_cast<unsigned char *>(this);
         const uint64_t zero=0;
         memcpy(base+0x1dc4,&zero,sizeof(zero));
         base[0x1dd2]=0;
-        syncDisplayScaleForCanvas(786u,1704u);
+        syncDisplayScaleForCanvas(1179u,2556u);
     }
 #pragma clang diagnostic pop
     IOReturn getDotPitch(uint32_t *pitch) override {
