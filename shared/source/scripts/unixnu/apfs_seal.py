@@ -863,12 +863,19 @@ def fail(msg) -> NoReturn:
     sys.exit(1)
 
 
+def open_image(path):
+    try:
+        return open(path, 'rb')
+    except OSError as exc:
+        fail('cannot open image: %s' % exc)
+
+
 def seal(args):
     t0 = time.time()
     out_f = None
     out_created = False
     ok = False
-    in_f = open(args.input, 'rb')
+    in_f = open_image(args.input)
     try:
         st = os.fstat(in_f.fileno())
         mv = mmap.mmap(in_f.fileno(), 0, access=mmap.ACCESS_READ)
@@ -1326,7 +1333,7 @@ def chunk_hash(mv, extents, kind, size, blob_size, lba):
 
 def verify(path, summary, XID):
     """Self-verify the written image by re-opening it read-only."""
-    f = open(path, 'rb')
+    f = open_image(path)
     try:
         st = os.fstat(f.fileno())
         mv = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)

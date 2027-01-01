@@ -1217,6 +1217,12 @@ class TestRefusal(unittest.TestCase):
         self.assertFalse(os.path.exists(out), 'output created on refusal')
         self.assertEqual(sha256_file(syn), before)
 
+    def test_unreadable_image_is_reported(self):
+        with patch('sys.stderr') as err, self.assertRaises(SystemExit) as stop:
+            apfs_seal.open_image(fresh_dir('unreadable'))
+        self.assertEqual(stop.exception.code, 1)
+        self.assertIn('cannot open image', ''.join(call.args[0] for call in err.write.call_args_list))
+
     def test_refuse_missing_input(self):
         d = fresh_dir('missing')
         out = os.path.join(d, 'syn_sealed.img')
