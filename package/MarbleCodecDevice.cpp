@@ -92,10 +92,11 @@ class AHSFirmwareReadyNotifier final : public IOService {
 };
 OSDefineMetaClassAndStructors(AHSFirmwareReadyNotifier,IOService)
 
-static void publishHapticReady(IOService *provider) {
-    if (!provider || !marble_haptics_runtime_stats[0]) return;
+static bool publishHapticReady(IOService *provider) {
+    if (!provider || !marble_haptics_runtime_stats[0]) return false;
     auto *service=OSTypeAlloc(AHSFirmwareReadyNotifier);
-    if (!service) return;
+    if (!service) return false;
+    bool published=false;
     if (service->init()) {
         service->setName("AHSFirmwareReadyNotifier");
         service->setProperty("FirmwareReadyTimestamp",mach_absolute_time(),64);
@@ -103,10 +104,12 @@ static void publishHapticReady(IOService *provider) {
             if (service->start(provider)) {
                 service->registerService();
                 marble_speaker_ioa2[1]=1;
+                published=true;
             } else service->detach(provider);
         }
     }
     service->release();
+    return published;
 }
 class MarbleCodecDevice final : public IOAudio2Device {
     OSDeclareDefaultStructors(MarbleCodecDevice)
@@ -338,6 +341,8 @@ static bool hapticReadyPublished;
 static bool ensureAudioDeviceReady(IOService **outProvider) {
     if (ioa2State==4) {
         auto *provider=IOService::getPlatform();
+        if (provider && !hapticReadyPublished && publishHapticReady(provider))
+            hapticReadyPublished=true;
         if (outProvider) *outProvider=provider;
         return provider!=nullptr;
     }
@@ -360,10 +365,8 @@ static bool ensureAudioDeviceReady(IOService **outProvider) {
     ioa2State=4;
     auto *provider=IOService::getPlatform();
     if (!provider) return false;
-    if (!hapticReadyPublished) {
-        publishHapticReady(provider);
+    if (!hapticReadyPublished && publishHapticReady(provider))
         hapticReadyPublished=true;
-    }
     if (outProvider) *outProvider=provider;
     return true;
 }
