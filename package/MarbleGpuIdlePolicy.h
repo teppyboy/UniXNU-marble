@@ -7,9 +7,10 @@
 // multi-tier active DCVS (level 3 / bw 6 eco, level 5 / bw 9 mid, level 7 / bw 11 peak)
 // with instant boost under load and hysteresis before stepping down.
 class MarbleGpuIdlePolicy {
+    static constexpr unsigned kMaxConsecutiveFailures = 3;
     bool restore_ = false, low_ = false, disabled_ = false;
     unsigned level_ = 7, bandwidth_ = 11;
-    unsigned quietWindows_ = 0;
+    unsigned quietWindows_ = 0, consecutiveFailures_ = 0;
     uint64_t windowStartUs_ = 0, busyStartUs_ = 0, busyUs_ = 0;
 public:
     bool needsRestore() const { return restore_; }
@@ -24,9 +25,10 @@ public:
         if (level < 7) restore_ = true;
         const int status = vote(level, bandwidth);
         if (status) {
-            disabled_ = true;
+            if (++consecutiveFailures_ >= kMaxConsecutiveFailures) disabled_ = true;
             return status;
         }
+        consecutiveFailures_ = 0;
         level_ = level;
         bandwidth_ = bandwidth;
         low_ = (level == 1);
