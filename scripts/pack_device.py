@@ -373,6 +373,14 @@ def read_report(path, **fields):
         raise ValueError(f'Invalid report {path}: {exc}') from exc
 
 
+def allow_unencrypted_data(tree):
+    """Allow the stock APFS check to mount unencrypted Data on this SEP-less port via /filesystems/DoNotUseSEP."""
+    _, nodes = tree
+    if any(props['name'] == b'filesystems\0' for props, _ in nodes):
+        raise ValueError('ADT already has a filesystems node')
+    nodes.append(({'name': b'filesystems\0', 'DoNotUseSEP': (1).to_bytes(4, 'little')}, []))
+
+
 def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     out = BUILD / 'package'
     root = INPUTS / 'system'
@@ -499,6 +507,7 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
     adt = generate(hardware, merge(profile, board), unique_chip_id=identity,
                    data=False, trust=True, addon=True)
     tree, _ = read_adt(adt)
+    allow_unencrypted_data(tree)
     apple = original_apple_adt(root, profile)
     apple_product, apple_children = next(node for node in apple[1] if node[0]['name'] == b'product\0')
     product, children = next(node for node in tree[1] if node[0]['name'] == b'product\0')

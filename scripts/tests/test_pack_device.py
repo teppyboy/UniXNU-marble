@@ -6,6 +6,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pack_device
+from adt import read_adt, write_adt
+
+
+class UnencryptedDataFlag(unittest.TestCase):
+    def test_filesystems_property_added_once(self):
+        tree = ({'name': b'device-tree\0'}, [({'name': b'chosen\0'}, [])])
+        pack_device.allow_unencrypted_data(tree)
+        raw = write_adt(tree)
+        parsed, end = read_adt(raw)
+        self.assertEqual(end, len(raw))
+        node = next(props for props, _ in parsed[1] if props['name'] == b'filesystems\0')
+        self.assertEqual(node['DoNotUseSEP'], (1).to_bytes(4, 'little'))
+        with self.assertRaises(ValueError):
+            pack_device.allow_unencrypted_data(tree)
 
 
 class Report(unittest.TestCase):
