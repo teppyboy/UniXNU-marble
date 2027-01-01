@@ -71,6 +71,16 @@ class BluetoothProfile(unittest.TestCase):
                 cache = build.configure_jobs(data, enabled)
             labels = {job['Label'] for job in cache['LaunchDaemons'].values()}
             self.assertEqual(labels & build.ANALYSIS_JOBS, bt.JOBS if enabled else set())
+    def test_linkage_contract(self):
+        import build_board as board
+        self.assertEqual(board.BLUETOOTH_EXPORTS, bt.EXPORTS)
+        self.assertEqual(board.BLUETOOTH_CALLERS, bt.CALLERS)
+        cellular = (Path('/tmp/qcom'), {})
+        for stem in bt.CALLERS:
+            src = Path(f'/tmp/{stem}.cpp')
+            self.assertNotIn('-DMARBLE_BLUETOOTH=1', board.unit_flags(src, cellular, bluetooth=False))
+            self.assertIn('-DMARBLE_BLUETOOTH=1', board.unit_flags(src, cellular, bluetooth=True))
+
     def test_archived_system_build(self):
         import build_marble_bluetooth_userspace as userspace
         def build(product_build):

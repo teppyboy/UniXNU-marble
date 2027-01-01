@@ -167,11 +167,15 @@ def unit_late(source):
         'MarbleBacklight', 'NativeAdrenoAccelerator', 'NativeLegacyDisplay', 'NativeGOPPresenter')
 
 
+BLUETOOTH_CALLERS = ('MarbleMetal', 'MarbleHid18')
+BLUETOOTH_EXPORTS = ('_native_marble_bluetooth_start', '_native_marble_bluetooth_addon_ready')
+
+
 def unit_flags(source, cellular, bluetooth=False):
     flags = ['-I'+str(folder) for folder in INCLUDES] + ['-I'+str(OUT)]
     if source.stem in ('MarbleBacklight', 'MarbleQrtr', 'MarbleAdsp', 'MarbleSsc', 'NativeHomeInput', 'MarbleHid18'):
         flags += ['-DMARBLE_ALS_BRIDGE=1']
-    if bluetooth and source.stem in ('MarbleMetal', 'MarbleHid18'):
+    if bluetooth and source.stem in BLUETOOTH_CALLERS:
         flags.append('-DMARBLE_BLUETOOTH=1')
     if source.stem.startswith(('MarbleBluetooth', 'qbt_', 'btqca')):
         flags += ['-I'+str(SRC/'QcaBluetooth'/folder) for folder in ('include', 'src', 'shim', 'out/linux')]

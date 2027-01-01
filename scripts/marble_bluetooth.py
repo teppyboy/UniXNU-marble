@@ -7,6 +7,9 @@ from target import DEVICE, INPUTS, digest
 JOBS = {'com.apple.bluetoothd', 'com.apple.bluetoothuserd', 'com.apple.bluetoothaudiod'}
 OVERLAYS = ('bluetooth-lib/QcaBTType0.dylib', 'bluetooth-bin/QcaBluetooth.runtime')
 QBT = DEVICE/'shared/sources/QcaBluetooth'
+# Entry points retained against -dead_strip when callers are built with -DMARBLE_BLUETOOTH=1.
+EXPORTS = ('_native_marble_bluetooth_start', '_native_marble_bluetooth_addon_ready')
+CALLERS = ('MarbleMetal', 'MarbleHid18')
 
 
 def boot_args(args, enabled):
