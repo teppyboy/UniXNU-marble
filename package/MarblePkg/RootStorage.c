@@ -7,6 +7,7 @@
 #include <Library/UefiLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/RootStage.h>
+#include "MarbleKernelWindow.h"
 
 STATIC ROOT_STAGE_TABLE *mStorage;
 VOID MarbleRtcPrepare(ROOT_STAGE_TABLE *Stage);
@@ -69,9 +70,11 @@ EFI_STATUS MarbleRootStorage(VOID *TemporaryKernel, UINTN TemporaryKernelBytes) 
     if (!mStorage) { FreePages(Header,1); return EFI_OUT_OF_RESOURCES; }
     ZeroMem(mStorage,sizeof(*mStorage));
     mStorage->Magic=ROOT_STAGE_MAGIC; mStorage->Version=ROOT_STAGE_VERSION;
-    mStorage->KernelBytes=0x200000000ULL;
-    mStorage->KernelBase=(UINTN)AllocateAlignedPages(EFI_SIZE_TO_PAGES(mStorage->KernelBytes+0x200000),0x200000);
-    if (!mStorage->KernelBase) { FreePages(Header,1); return EFI_OUT_OF_RESOURCES; }
+    UINT64 Base=0, Bytes=0;
+    Status=MarbleKernelWindowAllocate(MARBLE_KERNEL_WINDOW_SLACK,&Base,&Bytes);
+    if (EFI_ERROR(Status)) { FreePages(mStorage,EFI_SIZE_TO_PAGES(sizeof(*mStorage))); mStorage=NULL; FreePages(Header,1); return Status; }
+    mStorage->KernelBase=(UINTN)Base;
+    mStorage->KernelBytes=Bytes;
   }
   mStorage->DiskCount=2;
   mStorage->WaitForHost=(UINTN)&StorageReturn;

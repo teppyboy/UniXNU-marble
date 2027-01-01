@@ -22,7 +22,7 @@ BOOLEAN MarbleRootReadRegister(UINT32 *Destination, CONST VOID *Source, UINTN Re
 #define TRANSFER_BYTES 0x400000
 #define EP_OUT 0x01
 #define EP_IN 0x81
-#define KERNEL_ALIGNMENT_SLACK 0x200000ULL
+#include "MarbleKernelWindow.h"
 #define NATIVE_USB_DISCONNECT_US 300000
 
 STATIC ROOT_USB_PROTOCOL *mUsb;
@@ -282,7 +282,7 @@ typedef struct {
 
 STATIC BOOLEAN OwnedRange(UINT64 Address, UINT64 Bytes)
 {
-  UINT64 Capacity=mStage->KernelBytes+KERNEL_ALIGNMENT_SLACK;
+  UINT64 Capacity=mStage->KernelBytes+MARBLE_KERNEL_WINDOW_SLACK;
   return Address>=mStage->KernelBase && Bytes<=Capacity &&
     Address-mStage->KernelBase<=Capacity-Bytes;
 }
@@ -735,8 +735,18 @@ STATIC EFI_STATUS InitializeUsb(VOID)
   for (UINTN I=0;I<gST->NumberOfTableEntries;I++) {
     if (CompareGuid(&TableGuid,&gST->ConfigurationTable[I].VendorGuid)) {
       ROOT_STAGE_TABLE *Installed=gST->ConfigurationTable[I].VendorTable;
-      if (!Installed || Installed->Magic!=ROOT_STAGE_MAGIC || Installed->Version!=ROOT_STAGE_VERSION ||
-          !Installed->KernelBase || !Installed->KernelBytes) return EFI_COMPROMISED_DATA;
+      if (!Installed || Installed->Magic!=ROOT_STAGE_MAGIC || Installed->Version!=ROOT_STAGE_VERSION) {
+        Print(L"RootStage table invalid: %p\r\n",Installed);
+        return EFI_COMPROMISED_DATA;
+      }
+      if (!Installed->KernelBase || !Installed->KernelBytes ||
+          (Installed->KernelBase & (MARBLE_KERNEL_WINDOW_STEP - 1)) ||
+          (Installed->KernelBytes & (MARBLE_KERNEL_WINDOW_STEP - 1)) ||
+          Installed->KernelBytes < MARBLE_KERNEL_WINDOW_MIN || Installed->KernelBytes > MARBLE_KERNEL_WINDOW_MAX) {
+        Print(L"RootStage kernel window refused: base 0x%lx bytes 0x%lx\r\n",
+              (UINT64)Installed->KernelBase,(UINT64)Installed->KernelBytes);
+        return EFI_COMPROMISED_DATA;
+      }
       mStage=Installed;
       goto StartUsb;
     }
@@ -747,10 +757,13 @@ STATIC EFI_STATUS InitializeUsb(VOID)
   mStage->Magic = ROOT_STAGE_MAGIC;
   mStage->Version = ROOT_STAGE_VERSION;
   mStage->WaitForHost = (UINTN)&MarbleRootUsb;
-  mStage->KernelBytes = 0x200000000ULL;
-  // DarwinBoot preserves the kernel virtual base's offset within a 2 MiB block.
-  mStage->KernelBase = (UINTN)AllocateAlignedPages(EFI_SIZE_TO_PAGES(mStage->KernelBytes+KERNEL_ALIGNMENT_SLACK),0x200000);
-  if (!mStage->KernelBase) return EFI_OUT_OF_RESOURCES;
+  {
+    UINT64 Base=0, Bytes=0;
+    Status=MarbleKernelWindowAllocate(MARBLE_KERNEL_WINDOW_SLACK,&Base,&Bytes);
+    if (EFI_ERROR(Status)) { FreePages(mStage,EFI_SIZE_TO_PAGES(sizeof(*mStage))); return Status; }
+    mStage->KernelBase = (UINTN)Base;
+    mStage->KernelBytes = Bytes;
+  }
   Print(L"Kernel RAM: 0x%lx bytes\r\n",mStage->KernelBytes);
   Print(L"Kernel base: %p\r\n",(VOID *)(UINTN)mStage->KernelBase);
   Status = gBS->InstallConfigurationTable(&TableGuid,mStage);

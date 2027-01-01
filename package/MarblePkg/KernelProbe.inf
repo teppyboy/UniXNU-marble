@@ -16,6 +16,7 @@
   RootRead.S
   RootUsbCore.S
   RootStorage.c
+  MarbleKernelWindow.c
 
 [Packages]
   MdePkg/MdePkg.dec
