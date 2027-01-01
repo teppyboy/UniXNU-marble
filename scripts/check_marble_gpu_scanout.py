@@ -28,6 +28,8 @@ volatile uint64_t marble_gpu_clock[64][4];
 static bool native_gpu_trace_enabled() {return true;}
 static uint64_t mach_absolute_time() {return 123;}
 static bool native_adreno_preempt_irq() {assert(!inInterrupt);++finished;return true;}
+static unsigned hooked; static uint32_t hookedStatus;
+static void native_adreno_gpu_interrupt(uint32_t status) {++hooked;hookedStatus=status;}
 static void thread_call_enter(void *) {assert(inInterrupt);++queued;}
 using event_t = void *;
 static void thread_wakeup(event_t) {++wakes;}
@@ -45,6 +47,7 @@ int main() {
     CommandProcessor cp;
     inInterrupt=true;cp.status=MarbleGpuFenceInterrupt;cp.interrupt(&cp);
     assert(cp.cleared==cp.status && wakes==1 && queued==0 && finished==0);
+    assert(hooked==1 && hookedStatus==MarbleGpuFenceInterrupt);
     assert(marble_gpu_irq[3]==1 && marble_gpu_irq[4]==0);
     cp.status=MarbleGpuFenceInterrupt|MarbleGpuPreemptInterrupt;cp.interrupt(&cp);
     assert(wakes==2 && queued==1 && finished==0);
