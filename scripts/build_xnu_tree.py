@@ -661,6 +661,29 @@ def build(output, seed, unixnu, apple, apple_headers, libdispatch, defconfig=DEF
     expected = expected_commands(target, source, objroot, switches)
     stale = stale_units(target, seed / 'src', source, source,
                         expected=expected, switches=switches)
+    # A seed object tree may carry a device_server.h generated without IOKIT; regenerate it so
+    # check_layout sees the real IOKit MIG subsystem instead of a stale empty header.
+    mig_dir = target / 'osfmk/RELEASE'
+    device_header = mig_dir / 'device/device_server.h'
+    def mig_valid(path):
+        if not path.is_file():
+            return False
+        for line in path.read_text(errors='replace').splitlines():
+            if line.startswith('#define') and 'iokit_MSG_COUNT' in line:
+                return int(line.split()[-1]) > 0
+        return False
+    if not mig_valid(device_header):
+        for rel in ('device/device_server.h', 'device/device_server.c', 'device_server.o',
+                    'device_server.d', 'device_server.o.json'):
+            path = mig_dir / rel
+            if path.exists():
+                path.unlink()
+        if make('osfmk', mig_dir / 'Makefile', mig_dir, source, objroot,
+                ['build_all_recurse_into_device'], switches).returncode:
+            raise RuntimeError('device MIG header regeneration failed')
+        if not mig_valid(device_header):
+            raise RuntimeError('device MIG header still lacks the IOKit subsystem')
+        stale.add(mig_dir / 'device_server.o')
     compile_units(target, source, objroot, stale, switches)
     tmp = output / 'build/xnu-ios-tmp'
     records = link_records(objroot, source, tmp, switches)
