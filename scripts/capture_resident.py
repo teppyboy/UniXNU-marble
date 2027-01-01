@@ -330,10 +330,14 @@ def start_capture(output):
 def capture_evidence(memory, symbols, output, limit=None):
     panic = b''
     try:
-        if '_native_resident_panic_message' in symbols:
-            panic = memory.read(symbols['_native_resident_panic_message'], 512).split(b'\0', 1)[0]
-            if panic:
-                (output / 'panic.txt').write_bytes(panic + b'\n')
+        for sym, size in (('_native_root_block_panic_text', 4096),
+                          ('_native_resident_panic_message', 512)):
+            if sym in symbols:
+                text = memory.read(symbols[sym], size).split(b'\0', 1)[0]
+                if text:
+                    panic = text
+                    (output / 'panic.txt').write_bytes(panic + b'\n')
+                    break
     finally:
         # Preserve either source even if reading the other fails.
         ordered, info, header, ring = read_message_buffer(memory, symbols, limit)

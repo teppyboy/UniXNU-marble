@@ -1,5 +1,6 @@
 """Build the marble board sources with the kernel SDK and ABI bindings."""
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -232,12 +233,21 @@ def prepare_cellular(out, voice_dir):
     bridge = prepare_bridge(qcom, out)
     from prepare_marble_voice import header
     voice = Path(voice_dir).resolve()
+    if not (voice / 'single.pack').is_file():
+        raise ValueError(
+            f'Missing voice pack {voice / "single.pack"}. '
+            'Set MARBLE_VOICE_DIR to the Forte packs directory (see README.md)')
+    acdb_dir = Path(os.environ.get('MARBLE_ACDB_DIR', voice.parent / 'vendor_acdb')).resolve()
+    if not (acdb_dir / 'Forte_acdb_cal.acdb').is_file():
+        raise ValueError(
+            f'Missing Forte ACDB {acdb_dir / "Forte_acdb_cal.acdb"}. '
+            'Set MARBLE_ACDB_DIR or place vendor_acdb beside MARBLE_VOICE_DIR (see README.md)')
     from prepare_marble_speaker import feedback_header, speaker_header
 
-    speaker_header(voice.parent/'vendor_acdb', out/'MarbleSpeakerInputs.inc')
-    feedback_header(voice.parent/'vendor_acdb', out/'MarbleFeedbackInputs.inc')
+    speaker_header(acdb_dir, out/'MarbleSpeakerInputs.inc')
+    feedback_header(acdb_dir, out/'MarbleFeedbackInputs.inc')
     inc = out/'MarbleVoiceInputs.inc'
-    if not inc.is_file():
+    if not inc.is_file() or (voice / 'single.pack').stat().st_mtime_ns > inc.stat().st_mtime_ns:
         header(voice/'single.pack', inc, voice)
     audio.prepare(out)
     slots = audio.stock(abi.Collection(abi.DEFAULT_KERNELCACHE), abi.derive_class)

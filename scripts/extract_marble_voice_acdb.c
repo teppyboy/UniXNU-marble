@@ -60,8 +60,9 @@ static void extract(const char *name, const uint32_t *values, uint32_t num_keys)
         check(at + 8 <= graph.size);
         const AcdbSubgraph *s = (const void *)(props + at);
         check(s->num_dst_sgids <= graph.num_subgraphs);
+        check(s->num_dst_sgids <= (graph.size - at - 8) / 4);
         sg[i] = s->sg_id;
-        at += 8 + 4 * s->num_dst_sgids;
+        at += 8 + 4 * (size_t)s->num_dst_sgids;
     }
     check(at == graph.size);
     AcdbSgIdGraphKeyVector sub = {graph.num_subgraphs, sg, gkv};

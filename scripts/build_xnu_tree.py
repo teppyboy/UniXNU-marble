@@ -620,6 +620,17 @@ def check_layout(tree, objroot, records):
     required += [records[0].parent / 'mach.release.bcm2837.link/mach.release.bcm2837.exp',
                  objroot / 'RELEASE_ARM64_BCM2837/osfmk/RELEASE/thread.o.json']
     missing = [path for path in required if not Path(path).is_file()]
+    device_header = objroot / 'RELEASE_ARM64_BCM2837/osfmk/RELEASE/device/device_server.h'
+    if not device_header.is_file():
+        missing.append(device_header)
+    else:
+        for line in device_header.read_text(errors='replace').splitlines():
+            if line.startswith('#define') and 'iokit_MSG_COUNT' in line:
+                if int(line.split()[-1]) <= 0:
+                    raise ValueError(f'{device_header}: empty IOKit MIG subsystem ({line.strip()}); regenerate with -DIOKIT')
+                break
+        else:
+            raise ValueError(f'{device_header}: missing iokit_MSG_COUNT definition')
     if not (tree / '.cache/xnu-work/osfmk').is_dir():
         missing.append(tree / '.cache/xnu-work/osfmk')
     if missing:
