@@ -69,7 +69,7 @@ void publishDiagnostics() {
     gDiagnostics->setProperty("BhiRegisters",native_marble_wifi_bhi,16*4);
     gDiagnostics->setProperty("PciRegisters",native_marble_wifi_pci,8*4);
     gDiagnostics->setProperty("WaitStats",const_cast<uint64_t *>(native_marble_wifi_wait_stats),4*8);
-    gDiagnostics->setProperty("LinkStats",native_marble_wifi_link_stats,10*4);
+    gDiagnostics->setProperty("LinkStats",const_cast<uint32_t *>(native_marble_wifi_link_stats),10*4);
     gDiagnostics->setProperty("WakeStats",const_cast<uint64_t *>(native_marble_wifi_wake_stats),2*8);
     gDiagnostics->setProperty("LogCapacity",static_cast<unsigned long long>(kLogEntries),32);
     static uint32_t publishedLogs; static bool haveLogs;
