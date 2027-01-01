@@ -290,7 +290,7 @@ def xfields(fields):
 
 
 class Volume:
-    def __init__(self, index, name, root, compress, when, spool=None, plain=()):
+    def __init__(self, index, name, root, compress, when, spool=None, plain=(), role=0, volume_uuid=None):
         self.spool = spool              # where compressed resource forks wait to be written (a file)
         self.plain = tuple(d.strip('/') + '/' for d in plain)   # never compressed below these
         self.index = index
@@ -298,6 +298,8 @@ class Volume:
         self.root = root
         self.compress = compress
         self.when = when
+        self.role = role                # apfs_role (0 = none)
+        self.volume_uuid = volume_uuid  # 16 bytes, or None for one derived from the container's seed
         self.streams = []               # (owning private id, bytes, is_rsrc) -- data to place
         self.counts = {'files': 0, 'dirs': 0, 'symlinks': 0}
         self.next_oid = MIN_USER_INO
@@ -579,10 +581,12 @@ def ip_fq_node_limit(chunks):
 
 
 class Container:
-    def __init__(self, volumes, slack, uuid_seed):
+    def __init__(self, volumes, slack, uuid_seed, blocks=None):
         self.vols = volumes
         self.slack = slack
         self.seed = uuid_seed
+        self.blocks = blocks            # a fixed container size in blocks, or None to fit the content
+        self.ranges = []                # (offset, length) of every written block, set by write()
 
     def uuid(self, what):
         return hashlib.sha256((self.seed + what).encode()).digest()[:16]
@@ -592,6 +596,13 @@ class Container:
         checkpoint areas and of the space manager, which come before everything else."""
         for v in self.vols:
             v.collect()
+        if self.blocks is not None:
+            total = self._layout(self.blocks)
+            if total + self.slack > self.blocks:
+                raise ValueError('container of %d blocks cannot hold %d used and %d free blocks'
+                                 % (self.blocks, total, self.slack))
+            self.block_count = self.blocks
+            return
         guess = 1024
         while True:
             total = self._layout(guess)
@@ -730,7 +741,7 @@ class Container:
             struct.pack_into('<Q', sb, 0xb0, v.next_oid)
             struct.pack_into('<QQQQQ', sb, 0xb8, v.counts['files'], v.counts['dirs'], v.counts['symlinks'], 0, 0)
             struct.pack_into('<QQ', sb, 0xe0, alloc, 0)
-            sb[0xf0:0x100] = self.uuid('volume %d' % v.index)
+            sb[0xf0:0x100] = v.volume_uuid or self.uuid('volume %d' % v.index)
             struct.pack_into('<QQ', sb, 0x100, v.when, 1)          # last modified; unencrypted
             fmt = b'mkapfs.py (hackios)'
             sb[0x110:0x110 + len(fmt)] = fmt
@@ -738,6 +749,7 @@ class Container:
             nm = v.name.encode()[:255]
             sb[0x2c0:0x2c0 + len(nm)] = nm
             struct.pack_into('<I', sb, 0x3c0, 3)                   # next document id
+            struct.pack_into('<H', sb, 0x3c4, v.role)
             seal(sb, v.oid, VIRTUAL | T_FS)
             put(v.sb_bno, bytes(sb))
             for b in [v.sb_bno, v.omap_bno] + v.omap_addrs + v.fs_addrs + v.er_addrs + [v.snap_bno]:
@@ -877,6 +889,19 @@ class Container:
         seal(cpm, self.desc_base, PHYSICAL | T_CPMAP)
         put(self.desc_base, bytes(cpm))
         put(self.desc_base + 1, bytes(nx))
+
+        # --- the blocks the container marks in use, as byte ranges: everything a copy that
+        # leaves the holes alone has to write (blocks outside them are free and never read)
+        for i, byte in enumerate(used):
+            if not byte:
+                continue
+            for bit in range(8):
+                if byte >> bit & 1:
+                    at = (i * 8 + bit) * BS
+                    if self.ranges and self.ranges[-1][0] + self.ranges[-1][1] == at:
+                        self.ranges[-1][1] += BS
+                    else:
+                        self.ranges.append([at, BS])
 
         # --- out, in order (holes stay holes in a sparse file); the files' data straight from where it is
         with open(path, 'wb') as f:
