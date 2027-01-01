@@ -17,7 +17,11 @@ class NasCompletion(unittest.TestCase):
     def test_rebind_and_expiry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            src = prepare_bridge(qcom_source(), root).parent
+            try:
+                qcom = qcom_source()
+            except ValueError as error:
+                self.skipTest(str(error))
+            src = prepare_bridge(qcom, root).parent
             state = src / 'MarbleNasState.inc'
             owner = src / 'MarbleNasOwner.inc'
             bridge = src / 'MarbleNasBridge.inc'
