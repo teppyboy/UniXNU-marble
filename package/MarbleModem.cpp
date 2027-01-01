@@ -176,12 +176,12 @@ void note(const char *prefix, const char *text) {
     native_modem_text[at] = 0;
 }
 void fail(int step, int error) {
-    printf("MarbleModem fail stage=%d error=%d\n", step, error);
+    IOLog("MarbleModem fail stage=%d error=%d\n", step, error);
     native_modem_stats[1] = error;
     native_modem_stats[0] = -step;
 }
 void stage(int value) {
-    if (native_modem_stats[0] != value) printf("MarbleModem stage=%d\n", value);
+    if (native_modem_stats[0] != value) IOLog("MarbleModem stage=%d\n", value);
     native_modem_stats[0] = value;
 }
 
@@ -1068,7 +1068,7 @@ int initRmtfs() {
     __asm__ volatile("dsb sy" ::: "memory");
     const int assignRc = scmAssignRmtfs(gRmtfsPhys, kRmtfsMemSize);
     native_modem_stats[5] = assignRc;
-    printf("MarbleModem rmtfs phys=0x%llx size=0x%x assignRc=%d\n", gRmtfsPhys, kRmtfsMemSize, assignRc);
+    IOLog("MarbleModem rmtfs phys=0x%llx size=0x%x assignRc=%d\n", gRmtfsPhys, kRmtfsMemSize, assignRc);
     for (unsigned i = 0; i < 4; ++i) {
         gRmtfsParts[i].desc = IOBufferMemoryDescriptor::withCapacity(gRmtfsParts[i].size, kIODirectionInOut);
         if (!gRmtfsParts[i].desc) return -1202 - (int)i;
@@ -1076,7 +1076,7 @@ int initRmtfs() {
         bzero(gRmtfsParts[i].data, gRmtfsParts[i].size);
         gRmtfsParts[i].loadedFromFile = loadOptionalFile(gRmtfsParts[i].filePath, gRmtfsParts[i].data, gRmtfsParts[i].size);
         if (gRmtfsParts[i].loadedFromFile) native_xigua_rmtfs[0]=native_xigua_rmtfs[0]|(1u<<i);
-        printf("MarbleModem rmtfs[%u] %s loaded=%d\n", i + 1, gRmtfsParts[i].qmiPath, gRmtfsParts[i].loadedFromFile ? 1 : 0);
+        IOLog("MarbleModem rmtfs[%u] %s loaded=%d\n", i + 1, gRmtfsParts[i].qmiPath, gRmtfsParts[i].loadedFromFile ? 1 : 0);
     }
     return 0;
 }
@@ -1890,7 +1890,7 @@ void serviceSmp2p() {
     if ((value & kHandover) && !gHandedOver) {
         gHandedOver = true;
         voteMssRail(0);
-        printf("MarbleModem handover complete (mss.lvl released)\n");
+        IOLog("MarbleModem handover complete (mss.lvl released)\n");
     }
 }
 
@@ -1978,7 +1978,7 @@ bool bootModem() {
     fw.ctx = vfs_context_kernel();
     int err = vnode_open(kModemFwPath, FREAD, 0, 0, &fw.vp, fw.ctx);
     if (err) {
-        printf("MarbleModem %s not found (err=%d)\n", kModemFwPath, err);
+        IOLog("MarbleModem %s not found (err=%d)\n", kModemFwPath, err);
         fail(StFirmware, err);
         return false;
     }
