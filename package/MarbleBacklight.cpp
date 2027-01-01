@@ -81,17 +81,14 @@ class MarbleBacklight : public IOService {
     // published to CoreBrightness. PM callbacks enter through the same gate.
     IOReturn setPanelPower(bool on) {
         if (on!=asleep) return kIOReturnSuccess;
-        // Pre-boost CPU/L3/SSC before the ~120 ms OLED Sleep-Out wait so
-        // SpringBoard and PosterBoard render the wake frame at full speed.
-        if (on) native_marble_display_backlight_state(true);
         const IOReturn status=native_legacy_panel_power(on);
         marble_backlight_stats[6]=status;
         if (status!=kIOReturnSuccess) return status;
         asleep=!on;
         if (!on) level=0;
         __atomic_store_n(&marble_backlight_stats[7],uint32_t(on),__ATOMIC_RELEASE);
-        publishLevel(on?level:0);
-        if (!on) native_marble_display_backlight_state(false);
+        if (!on) publishLevel(0);
+        native_marble_display_backlight_state(on);
         return status;
     }
     IOReturn writeLevel(uint32_t next) {
