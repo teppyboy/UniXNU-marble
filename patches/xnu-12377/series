@@ -24,3 +24,5 @@ marble-union-mounts.patch
 marble-lockdown-mode-public.patch
 # fix(xnu): wire executable directory search hooks for driverkitd/audiomxd
 marble-executable-directory-search.patch
+# fix(xnu): wire native_marble_haptics_vnode for /dev/marble-haptics and /dev/marble-speaker
+marble-haptics-device-access.patch
