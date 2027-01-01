@@ -30,5 +30,32 @@ int main() {
     assert(queue.append(&up));assert(queue.head==&down);
     assert(queue.completed()==&down && queue.head==&up);
     assert(queue.completed()==&up && queue.delivered==0);
+    // Pre-match policy: hold each distinct edge with its sampling timestamp;
+    // coalesce only a repeat of the last queued state; forward each edge once.
+    MarbleButtonReports pre;
+    MarbleButtonReport edges[7] = {};
+    const uint32_t preMasks[] = {2,2,0,4,12,0,2};
+    const uint64_t preTicks[] = {10,15,20,30,40,50,60};
+    const bool accepted[] = {true,false,true,true,true,true,true};
+    for (unsigned i = 0; i < 7; ++i) {
+        edges[i].mask = preMasks[i]; edges[i].timestamp = preTicks[i];
+        assert(pre.append(&edges[i]) == accepted[i]);
+    }
+    assert(pre.count == 6);
+    const uint64_t expectedTicks[] = {10,20,30,40,50,60};
+    const uint32_t expectedMasks[] = {2,0,4,12,0,2};
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(pre.head && pre.head->mask == expectedMasks[i]);
+        assert(pre.head->timestamp == expectedTicks[i]); // original sampling time preserved
+        pre.completed();
+    }
+    assert(!pre.head && pre.count == 0 && pre.delivered == 2 && pre.deliveredOnce);
+    // Power-down edge detection used for dark-wake requests.
+    MarbleButtonReport powerDown{}; powerDown.mask = 2;
+    assert(powerDown.powerDownSince(0));
+    assert(!powerDown.powerDownSince(2));
+    assert(powerDown.powerDownSince(4)); // power newly pressed while volume was held
+    MarbleButtonReport volumeDown{}; volumeDown.mask = 4;
+    assert(!volumeDown.powerDownSince(0));
     return 0;
 }

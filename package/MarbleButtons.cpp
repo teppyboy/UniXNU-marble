@@ -56,6 +56,16 @@ OSObject *sinkContext;
 uint32_t sinkMask;
 
 void barrier() { __asm__ volatile("dsb sy" ::: "memory"); }
+// Per-key HID masks and debounce, kept as plain helpers so host tests can pin them.
+constexpr uint32_t kButtonBits[3] = {2, 4, 8}; // Power, Volume Up, Volume Down
+uint32_t buttonMask(uint8_t p, uint8_t g) {
+    return ((p & 0x80) ? kButtonBits[0] : 0u) | ((g & 1) ? 0u : kButtonBits[1]) | ((p & 0x40) ? kButtonBits[2] : 0u);
+}
+unsigned buttonDebounceMS(unsigned key) {
+    // PM8350 vol_up GPIO is active-low with DT debounce-interval = 0x20 (32 ms).
+    const unsigned debounce[3] = {2, 32, 2};
+    return key < 3 ? debounce[key] : 0;
+}
 void fail(unsigned stage, int error) {
     marble_buttons_stats[0] = uint32_t(-int(stage));
     marble_buttons_stats[14] = marble_buttons_stats[14] + 1;
@@ -215,7 +225,7 @@ int sample(uint32_t &mask) {
     if (result) return result;
     marble_buttons_stats[8] = p; marble_buttons_stats[9] = g;
     marble_buttons_stats[12] = marble_buttons_stats[12] + 1;
-    mask = ((p & 0x80) ? 2u : 0u) | ((p & 0x40) ? 8u : 0u) | ((g & 1) ? 0u : 4u);
+    mask = buttonMask(p, g);
     return 0;
 }
 bool setup() {
@@ -288,7 +298,7 @@ void worker(void *, wait_result_t) {
     uint64_t changed[3] = {};
     bool initial = true;
     unsigned retryMS = 0;
-    const uint32_t bits[] = {2, 4, 8};
+    const uint32_t *bits = kButtonBits;
     while (!__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) {
         uint32_t seen = __atomic_load_n(&events, __ATOMIC_ACQUIRE), raw = 0;
         int result = sample(raw);
@@ -313,7 +323,7 @@ void worker(void *, wait_result_t) {
                 candidate = (candidate & ~bits[key]) | (raw & bits[key]);
             }
             if ((stable ^ candidate) & bits[key]) {
-                unsigned debounce = key == 1 ? 32 : 2;
+                unsigned debounce = buttonDebounceMS(key);
                 uint64_t elapsed = now - changed[key];
                 if (elapsed >= debounce) stable = (stable & ~bits[key]) | (candidate & bits[key]);
                 else if (!waitMS || debounce - elapsed < waitMS) waitMS = unsigned(debounce - elapsed);
