@@ -15,6 +15,8 @@ extern volatile uint32_t native_adreno_stall[24];
 extern volatile uint32_t native_adreno_stall_fault[32];
 extern volatile uint32_t native_adreno_switch_timeouts;
 }
+extern "C" void native_adreno_submit_rejected(uint32_t,uint32_t,uint32_t,
+    uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {}
 static bool test_boot_aging_set=false;
 static uint32_t test_boot_aging_val=0;
 static bool test_boot_min_slice_set=false;

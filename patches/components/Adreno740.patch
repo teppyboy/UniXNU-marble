@@ -11618,10 +11618,10 @@ index 00845ec3e0fcec87bcebc33281db6486e36c3a16..ec5e2f3d86887d22dd6ee6cd59698549
  IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
  {CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}
 diff --git a/tests/test_submit.cpp b/tests/test_submit.cpp
-index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9c1c553e8 100644
+index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..b582b0c7dba9d725997507acd0b6849f9bd2114f 100644
 --- a/tests/test_submit.cpp
 +++ b/tests/test_submit.cpp
-@@ -8,7 +8,31 @@
+@@ -8,7 +8,33 @@
  #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
  #define SMMU_BYTES 0x40000
  #define CB 0x22000
@@ -11633,6 +11633,8 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
 +extern volatile uint32_t native_adreno_stall_fault[32];
 +extern volatile uint32_t native_adreno_switch_timeouts;
 +}
++extern "C" void native_adreno_submit_rejected(uint32_t,uint32_t,uint32_t,
++    uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) {}
 +static bool test_boot_aging_set=false;
 +static uint32_t test_boot_aging_val=0;
 +static bool test_boot_min_slice_set=false;
@@ -11654,7 +11656,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
  {CHECK(out);*out={};return kIOReturnSuccess;}
  IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
  {
-@@ -41,6 +65,7 @@ struct CpPeer {
+@@ -41,6 +67,7 @@ struct CpPeer {
      std::vector<uint32_t> regs;
      std::vector<uint32_t> writes;
      unsigned publish=0,acquire=0,barriers=0,fail_publish=0,fail_acquire=0,fail_barrier=0;
@@ -11662,7 +11664,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
      CpPeer():regs(0x10000,0){}
  };
  static CpPeer cp;
-@@ -48,7 +73,7 @@ static uint64_t clock_us=0;
+@@ -48,7 +75,7 @@ static uint64_t clock_us=0;
  static int cwrite(void *c,uint32_t reg,uint32_t v)
  {CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
  static int cread(void *c,uint32_t reg,uint32_t *v)
@@ -11671,7 +11673,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
  static int cbarrier(void *c){CHECK(c==&cp);++cp.barriers;return cp.barriers==cp.fail_barrier;}
  static int cpublish(void *c,const volatile uint32_t *w,size_t bytes)
  {CHECK(c==&cp && w && (bytes==32768 || bytes==4096));++cp.publish;return cp.publish==cp.fail_publish;}
-@@ -108,6 +133,8 @@ static int exposed(Path &p,bool write_combined=false)
+@@ -108,6 +135,8 @@ static int exposed(Path &p,bool write_combined=false)
      return p.submit.attach(&p.vm,&p.ring);
  }
  void NativeAdrenoNotePhase(unsigned,size_t) {}
@@ -11680,7 +11682,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
  int main()
  {
      /* One validated indirect-buffer submission with exact ring bytes. */
-@@ -120,13 +147,13 @@ int main()
+@@ -120,13 +149,13 @@ int main()
          static_cast<volatile uint32_t *>(p.object.mapping())[0]=0x70970001u;
          const unsigned cache_calls=fixture.cache_calls;
          mmio[(CB+0x618)/4]=0xffffffffu;
@@ -11699,7 +11701,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
          CHECK(p.object.deviceReferences()==2); /* mapping + job */
          CHECK(p.submit.outstanding()==1 && p.submit.stats().references_held==1);
          CHECK(p.submit.detach()==kIOReturnBusy);
-@@ -139,12 +166,61 @@ int main()
+@@ -139,12 +168,61 @@ int main()
          CHECK(p.object.deviceReferences()==1 && p.submit.stats().references_retired==1);
          CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess); /* retired job: the ring says the CP passed it */
          CHECK(p.submit.wait(2,&ringclock,1000)==kIOReturnBadArgument); /* never submitted */
@@ -11763,7 +11765,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
      /* int-100: a write-combined BO is not maintained while the IB audit finds no dirty line; a dirty line or a failed audit ends the
       * trust, and that submission already maintains every BO through its physical pages. */
      {
-@@ -163,7 +239,9 @@ int main()
+@@ -163,7 +241,9 @@ int main()
          CHECK(audited.size()==2 && audited[0]==p.object.spans()[0].physical && audited[1]==4096);
          CHECK(native_adreno_wc_audit[0]==submissions+1 && native_adreno_wc_audit[1]==lines+64 && native_adreno_wc_distrusted==0);
          CHECK(fixture.physical_calls==physical && fixture.cache_calls==owned && p.vm.writeCombinedTrusted());   /* no maintenance */
@@ -11774,7 +11776,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
          dirty_lines=2;
          CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess && fence==2);
          CHECK(!p.vm.writeCombinedTrusted() && native_adreno_wc_distrusted);
-@@ -224,7 +302,7 @@ int main()
+@@ -224,7 +304,7 @@ int main()
          /* Duplicate buffers share one device reference. */
          NativeAdrenoSubmitBuffer twice[2]={{p.handle,0x800000,4096},{p.handle,0x800000,4096}};
          CHECK(p.submit.submit(twice,2,0,&fence)==kIOReturnSuccess);
@@ -11783,7 +11785,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
          fencemem[1]=1;
          CHECK(p.submit.wait(1,&ringclock,100)==kIOReturnSuccess && p.object.deviceReferences()==1);
          CHECK(p.submit.detach()==kIOReturnSuccess);
-@@ -251,6 +329,33 @@ int main()
+@@ -251,6 +331,33 @@ int main()
          CHECK(submit.detach()==kIOReturnNotReady);
          CHECK(submit.submit(nullptr,1,0,nullptr)==kIOReturnBadArgument);
      }
@@ -11817,7 +11819,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
      /* msm hangcheck: no fence progress with work pending is a hang once the CP state stops moving or after three progress retries; recovery
       * marks the guilty job's VM, moves the fence past it, restarts the ring and replays the later jobs with their own fences. */
      {
-@@ -264,7 +369,9 @@ int main()
+@@ -264,7 +371,9 @@ int main()
              CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);
          }
          cp.regs[0x0928]=0x9000;
@@ -11827,7 +11829,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
          CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);   /* progress retries start again: one retry for the changed state */
          static uint32_t restarted;restarted=~0u;
          auto restart=[](void *,NativeAdrenoRing *ring,uint32_t completed)->IOReturn {restarted=completed;return ring->restart(completed);};
-@@ -284,6 +391,30 @@ int main()
+@@ -284,6 +393,30 @@ int main()
          CHECK(p.submit.recover([](void *,NativeAdrenoRing *,uint32_t)->IOReturn {return kIOReturnIOError;},nullptr,&ringclock,&result)==kIOReturnIOError);
          CHECK(p.submit.poisoned());
      }
@@ -11858,7 +11860,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
      {
          Path p;CHECK(exposed(p)==kIOReturnSuccess);NativeAdrenoRing low;
          uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};
-@@ -307,9 +438,25 @@ int main()
+@@ -307,9 +440,25 @@ int main()
          cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
          clock_us=300001;CHECK(p.submit.retireCompleted()==0 && cp.regs[0x08a0]==0x341);
          cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq() && cp.regs[0x08a0]==0x340); // aged low ring gets a time slice
@@ -11886,7 +11888,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
          cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
          p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&second,&ringclock)==0);
          CHECK(low.lastSubmitted()==second && p.ring.lastSubmitted()==overtaking); // own queue cannot overtake
-@@ -319,8 +466,22 @@ int main()
+@@ -319,8 +468,22 @@ int main()
          cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());fencemem[1]=second;CHECK(p.submit.retireCompleted()==0);
          p.submit.nextPriority(1);CHECK(p.submit.submit(&p.vm,&buffer,1,7,&first,&ringclock)==0);
          cp.regs[0x08a0]=0x340;CHECK(p.submit.preemptIrq());
@@ -11909,7 +11911,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
              p.submit.nextPriority(0);CHECK(p.submit.submit(&p.vm,&buffer,1,8,&second,&ringclock)==0);
              cp.regs[0x08a0]=0x340;(void)p.submit.preemptIrq();
              fencemem[0]=p.ring.writePointer();fencemem[1]=second;
-@@ -329,7 +490,18 @@ int main()
+@@ -329,7 +492,18 @@ int main()
          }
          uint32_t issued=0,retired=0;CHECK(p.submit.fenceProgress(&issued,&retired) && issued==second && retired==first-1);
          CHECK(p.submit.observeFence(first,nullptr,0)==kIOReturnTimeout);
@@ -11929,7 +11931,7 @@ index 40d1832cf210f5b03026dfe463d1cc78ccb0d623..577d6d2d8028e3aa36e3df4e688853b9
          CHECK(p.submit.fenceProgress(&issued,&retired) && issued==second && retired==second);
          CHECK(p.submit.wait(first,&ringclock,0)==0 && p.submit.observeFence(first,nullptr,0)==0);
          CHECK(p.submit.wait(second+1,&ringclock,0)==kIOReturnBadArgument);
-@@ -338,6 +510,587 @@ int main()
+@@ -338,6 +512,587 @@ int main()
          fencemem[1]=second;CHECK(p.submit.retireCompleted()==0);
          std::puts("PASS two-ring priorities, per-ring table/context, queue FIFO, fence-history rollover and CPU-table fallback");
      }
