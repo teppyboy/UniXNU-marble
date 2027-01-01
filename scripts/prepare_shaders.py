@@ -1,5 +1,6 @@
 """Precompile the installed system Metal libraries for marble's A725."""
 import concurrent.futures
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,9 +47,11 @@ def prepare(root, compiler=None):
     compiler_env = dict(os.environ, NATIVE_METAL_SINGLE_SAMPLE='1')
     volume = SYSTEM['images']['OS']['volume_uuid']
     restored = {}
+    index_hash = digest(library_index) if library_index.is_file() else None
     if output.exists() and report.exists():
         prior = json.loads(report.read_text())
-        if (prior.get('native_msaa') is False and prior['build'] == build and prior.get('volume_uuid') == volume and
+        if (prior.get('ordered_merge') and prior.get('index_sha256') == index_hash and
+                prior.get('native_msaa') is False and prior['build'] == build and prior.get('volume_uuid') == volume and
                 prior['sha256'] == digest(output) and prior['compiler'] == digest(compiler)):
             if not any(r.get('timeout') or 'exit' in r for r in prior['libraries'].values()):
                 return output
@@ -67,14 +70,20 @@ def prepare(root, compiler=None):
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as staging:
         if restored:
-            restore_pack(output, Path(staging))
+            restore_pack(output, Path(staging) / 'merged')
 
+        # Compilers can publish the same cache key for multiple system
+        # libraries. Merge private output directories in library order.
+        merged = Path(staging) / 'merged'
+        merged.mkdir(exist_ok=True)
         def compile_one(path):
             rel = str(path.relative_to(system))
             if rel in restored:
                 return rel, restored[rel]
+            folder = Path(staging) / hashlib.sha256(rel.encode()).hexdigest()
+            folder.mkdir()
             try:
-                result = subprocess.run([compiler, path, '--cache-dir', staging, '--chip', 'a725', '--fs-desc-set-1'],
+                result = subprocess.run([compiler, path, '--cache-dir', folder, '--chip', 'a725', '--fs-desc-set-1'],
                                         env=compiler_env, capture_output=True, text=True, errors='replace',
                                         timeout=1800)
             except subprocess.TimeoutExpired:
@@ -83,11 +92,20 @@ def prepare(root, compiler=None):
             lines = [line for line in result.stdout.splitlines() if line.startswith('{')]
             return str(path.relative_to(system)), json.loads(lines[-1]) if lines else dict(exit=result.returncode)
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            results = dict(pool.map(compile_one, libraries))
+            results = dict(pool.map(compile_one, sorted(libraries)))
+        for rel in results:
+            folder = Path(staging) / hashlib.sha256(rel.encode()).hexdigest()
+            if not folder.exists():
+                continue
+            for entry in folder.rglob('*.nmir3'):
+                dst = merged / entry.relative_to(folder)
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    entry.rename(dst)
         quartz = results['System/Library/Frameworks/QuartzCore.framework/default.metallib']
         if not (quartz.get('cache_stores') or quartz.get('cache_hits')):
             raise ValueError('QuartzCore produced no cached shaders')
-        subprocess.run([sys.executable, TOOLS/'pack_air_cache.py', '--stage-dir', staging, '--out', output], check=True)
-    save(report, dict(build=build, volume_uuid=volume, native_msaa=False, compiler=digest(compiler),
+        subprocess.run([sys.executable, TOOLS/'pack_air_cache.py', '--stage-dir', merged, '--out', output], check=True)
+    save(report, dict(ordered_merge=True, index_sha256=index_hash, build=build, volume_uuid=volume, native_msaa=False, compiler=digest(compiler),
                       sha256=digest(output), libraries=results))
     return output
