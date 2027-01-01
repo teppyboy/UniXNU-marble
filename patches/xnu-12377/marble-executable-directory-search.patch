@@ -1,16 +1,27 @@
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
-@@ -5434,6 +5434,9 @@
- openat_internal(vfs_context_t ctx, user_addr_t path, int flags, int mode,
-     int fd, enum uio_seg segflg, int *retval, uint64_t *objidp, fsid_t *fsidp)
- {
-+	extern int native_marble_metadata_directory_open(proc_t, user_addr_t, int);
-+	if (segflg == UIO_USERSPACE)
-+		flags = native_marble_metadata_directory_open(vfs_context_proc(ctx), path, flags);
- 	struct filedesc *fdp = &vfs_context_proc(ctx)->p_fd;
- 	struct {
- 		struct vnode_attr va;
+@@ -5472,6 +5472,20 @@
+ 	    segflg, path, ctx);
+ 
+ 	error = open1at(ctx, ndp, flags, vap, NULL, NULL, retval, fd, AUTH_OPEN_NOAUTHFD);
++	if (segflg == UIO_USERSPACE && (error == EPERM || error == EACCES)) {
++		extern int native_marble_metadata_directory_open(proc_t, user_addr_t, int);
++		int search_flags = native_marble_metadata_directory_open(
++		    vfs_context_proc(ctx), path, flags);
++		if (search_flags != flags) {
++			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1,
++			    segflg, path, ctx);
++			int fallback_error = open1at(ctx, ndp, search_flags, vap, NULL, NULL,
++			    retval, fd, AUTH_OPEN_NOAUTHFD);
++			if (fallback_error == 0) {
++				error = 0;
++			}
++		}
++	}
+ 
+ out:
+ 	kfree_type(typeof(*__open_data), __open_data);
 diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 --- a/security/mac_vfs.c
 +++ b/security/mac_vfs.c

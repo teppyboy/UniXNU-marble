@@ -56,14 +56,16 @@ static boolean_t marble_own_executable_directory(proc_t process, const char *pat
 
 /* CoreFoundation resolves standalone /usr/libexec daemons through a directory
  * descriptor (and access(R_OK) / access(R_OK|X_OK)) on /usr/libexec itself.
- * Give verified platform binaries directly under /usr/libexec/* search-only
- * capability (O_EXEC | O_DIRECTORY / X_OK), keeping FREAD/FWRITE clear.
- * Existing vnode and sandbox checks authorize the search; directory enumeration
- * keeps its ordinary descriptor read-mode requirement.
+ * Only when an ordinary read-only open of /usr/libexec is denied with EPERM or
+ * EACCES do we retry verified direct /usr/libexec/* platform binaries with
+ * search-only capability (O_EXEC | O_DIRECTORY), keeping FREAD/FWRITE clear.
+ * Callers authorized for read-only open keep FREAD intact on the first attempt.
+ * Existing vnode and sandbox checks authorize both attempts; directory
+ * enumeration keeps its ordinary descriptor read-mode requirement.
  */
 int native_marble_metadata_directory_open(proc_t process, user_addr_t user_path, int flags)
 {
-    if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_EVTONLY | O_EXEC)) != 0)
+    if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_EVTONLY | O_EXEC | O_SYMLINK)) != 0)
         return flags;
     char path[MAXPATHLEN];
     size_t copied;
