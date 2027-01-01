@@ -30,7 +30,7 @@ extern "C" uint32_t native_aks_lock_state(void) {
     if (state > 7) state = 0;
     if (state == 0) return 0;
     // lockdownd requires sls=3 to advertise PasswordProtected=false for USB pairing.
-    // Media/audio daemons (audiomxd, mediaserverd) query MobileKeyBag on manual lock
+    // Media/audio daemons (audiomxd, mediaplaybackd) query MobileKeyBag on manual lock
     // and permanently latch device_state.locked=1 under sls=3, blocking all audio/video.
     struct proc *process = current_proc();
     char name[32] = {};
