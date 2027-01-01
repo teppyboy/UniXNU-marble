@@ -20,10 +20,13 @@ static const char cellular_jobs[] =
 /* Verified unavailable hardware, diagnostic probes, crash-looping services, and
  * telemetry uploaders on marble. Set marble-keep-bg=1 to keep them enabled.
  * The stock thermal policy expects Apple SMC/HID thermal sensors absent on SM7475;
- * SM7475 hardware TSENS throttling stays active inside MarbleCpu and MarbleGmu. */
+ * SM7475 hardware TSENS throttling stays active inside MarbleCpu and MarbleGmu.
+ * powerexperienced expects AppleSMC/AppleCLPC and crashes on Protobox syscall-mig 207;
+ * fitcore (Fitness+/SeymourServices) crashes without its system container. */
 static const char board_bg_jobs[] =
  "org.unixnu.marble.haptics.probe,"
  "com.apple.thermalmonitord,"
+ "com.apple.powerexperienced,com.apple.fitcore,"
  "com.apple.gamed,"
  "com.apple.analyticsd,com.apple.audioanalyticsd,com.apple.wifianalyticsd,"
  "com.apple.DumpPanic,com.apple.OTACrashCopier,com.apple.diagnosticspushd,"
