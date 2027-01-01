@@ -740,7 +740,7 @@ class Container:
             struct.pack_into('<QQQQ', sb, 0x80, v.omap_bno, v.fs_oids[0], v.er_addrs[0], v.snap_bno)
             struct.pack_into('<Q', sb, 0xb0, v.next_oid)
             struct.pack_into('<QQQQQ', sb, 0xb8, v.counts['files'], v.counts['dirs'], v.counts['symlinks'], 0, 0)
-            struct.pack_into('<QQ', sb, 0xe0, alloc, 0)
+            struct.pack_into('<QQ', sb, 0xe0, v.data_blocks, 0)
             sb[0xf0:0x100] = v.volume_uuid or self.uuid(f'volume {v.index}')
             struct.pack_into('<QQ', sb, 0x100, v.when, 1)          # last modified; unencrypted
             fmt = b'mkapfs.py (hackios)'

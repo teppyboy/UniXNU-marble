@@ -58,4 +58,4 @@ class AllocationTest(unittest.TestCase):
         # Charge the standalone volume map once, but not the APSB itself.
         expected = sum(lengths) + 1 + sum(map(len, trees.values()))
         self.assertEqual(unpack_from('<Q', sb, 0x58), (expected,))
-        self.assertEqual(unpack_from('<QQ', sb, 0xe0), (expected, 0))
+        self.assertEqual(unpack_from('<QQ', sb, 0xe0), (sum(lengths), 0))
