@@ -25,6 +25,56 @@ static struct ieee80211_hw *g_hw;
 static bool cfg_started, mac_started, pci_started, mhi_started, qrtr_started;
 static uint32_t link_info[10];
 static uint32_t card_caps;
+static int g_wmi_stuck;
+static int has_substr(const char *s, const char *sub) {
+  for (; *s; s++) {
+    const char *a = s, *b = sub;
+    while (*a && *b && *a == *b) { a++; b++; }
+    if (!*b) return 1;
+  }
+  return 0;
+}
+static void dump_ce_ring(struct ath11k_base *ab, int pipe_id) {
+  struct ath11k_ce_pipe *pipe = &ab->ce.ce_pipe[pipe_id];
+  if (pipe->src_ring) {
+    struct hal_srng *s = &ab->hal.srng_list[pipe->src_ring->hal_ring_id];
+    lx_log(3, "wmi-diag: ce%d src sw=%u wr=%u hp=%u reap=%u ctp=%u tp=%u",
+           pipe_id, pipe->src_ring->sw_index, pipe->src_ring->write_index,
+           s->u.src_ring.hp, s->u.src_ring.reap_hp, s->u.src_ring.cached_tp,
+           s->u.src_ring.tp_addr ? *(volatile u32 *)s->u.src_ring.tp_addr : 0xffffffffu);
+  }
+  if (pipe->dest_ring) {
+    struct hal_srng *s = &ab->hal.srng_list[pipe->dest_ring->hal_ring_id];
+    lx_log(3, "wmi-diag: ce%d dst sw=%u wr=%u hp=%u ctp=%u tp=%u need=%u",
+           pipe_id, pipe->dest_ring->sw_index, pipe->dest_ring->write_index,
+           s->u.src_ring.hp, s->u.src_ring.cached_tp,
+           s->u.src_ring.tp_addr ? *(volatile u32 *)s->u.src_ring.tp_addr : 0xffffffffu,
+           pipe->rx_buf_needed);
+  }
+  if (pipe->status_ring) {
+    struct hal_srng *s = &ab->hal.srng_list[pipe->status_ring->hal_ring_id];
+    lx_log(3, "wmi-diag: ce%d sts tp=%u chp=%u hp=%u",
+           pipe_id, s->u.dst_ring.tp, s->u.dst_ring.cached_hp,
+           s->u.dst_ring.hp_addr ? *s->u.dst_ring.hp_addr : 0xffffffffu);
+  }
+}
+static void wmi_timeout_tap(int level, const char *line) {
+  (void)level;
+  if (g_wmi_stuck || !g_hw) return;
+  if (!has_substr(line, "wmi command") || !has_substr(line, "timeout")) return;
+  g_wmi_stuck = 1;
+  struct ath11k *ar = g_hw->priv;
+  struct ath11k_base *ab = ar->ab;
+  enum ath11k_htc_ep_id eid = ar->wmi->eid;
+  int credits = eid < ATH11K_HTC_EP_COUNT ? ab->htc.endpoint[eid].tx_credits : -1;
+  struct mhi_controller *mhi = ath11k_pci_priv(ab)->mhi_ctrl;
+  lx_log(3, "wmi-diag: eid=%d credits=%d flags=0x%lx ee=%d dev=%d pm=%u",
+         (int)eid, credits, ab->dev_flags,
+         mhi ? (int)mhi->ee : -1,
+         mhi ? (int)READ_ONCE(mhi->dev_state) : -1,
+         mhi ? READ_ONCE(mhi->pm_state) : 0xffffffffu);
+  for (int i = 1; i <= 3; i++) dump_ce_ring(ab, i);
+}
 uint32_t nw_wifi_card_capabilities(void) { return __atomic_load_n(&card_caps,__ATOMIC_ACQUIRE); }
 void nw_wifi_link_info_get(struct nw_wifi_link_info *out) {
   if (!out) return;
@@ -122,7 +172,7 @@ void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
 int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
   lx_plat = p; nw_board = b; ath11k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
   nw_wifi_buffer_pool_configure(1024 * 1024);
-  lx_root_init(); lx_log_tap = NULL; nw_qrtr_init();
+  lx_root_init(); g_wmi_stuck = 0; lx_log_tap = wmi_timeout_tap; nw_qrtr_init();
   int r = nw_mainline_init(); if (r) goto fail;
   r = lx_init_cfg80211_init(); if (r) goto fail;
   cfg_started = true;
@@ -159,5 +209,5 @@ void nw_wifi_stop(void) {
   if (mhi_started) { bus_unregister(&mhi_bus_type); mhi_started = false; }
   if (mac_started) { lx_exit_ieee80211_exit(); mac_started = false; }
   if (cfg_started) { lx_exit_cfg80211_exit(); cfg_started = false; }
-  g_hw = NULL; nw_wifi_buffer_pool_configure(0);
+  lx_log_tap = NULL; g_hw = NULL; nw_wifi_buffer_pool_configure(0);
 }
