@@ -22,3 +22,5 @@ marble-security-init-void.patch
 marble-union-mounts.patch
 # feat(xnu): expose security.mac.lockdown_mode_state_public for 24C101 libsystem_darwin
 marble-lockdown-mode-public.patch
+# fix(xnu): wire executable directory search hooks for driverkitd/audiomxd
+marble-executable-directory-search.patch
