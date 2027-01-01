@@ -193,7 +193,7 @@ def capture_init(memory, symbols, layout, symbolicate, output, proc=None, label=
     while thread and thread != head and thread not in seen and len(seen) < max_threads:
         seen.add(thread)
         blob = memory.read(thread, thread_layout['bytes'])
-        def field(name, size=8):
+        def field(name, size=8, blob=blob):
             at = thread_layout[name]
             return int.from_bytes(blob[at:at + size], 'little')
         item = {'address': hex(thread), 'state': field('state', 4),
@@ -205,9 +205,10 @@ def capture_init(memory, symbols, layout, symbolicate, output, proc=None, label=
         if upcb:
             saved = memory.read(upcb, 320)
             (output / f'{label}-thread-{len(seen)}-user.bin').write_bytes(saved)
-            item['user'] = {name: hex(struct.unpack_from('<Q', saved, offset)[0])
+            register_state: dict = {name: hex(struct.unpack_from('<Q', saved, offset)[0])
                             for name, offset in (('fp', 240), ('lr', 248), ('sp', 256), ('pc', 264),
                                                  ('far', 280), ('esr', 288))}
+            item['user'] = register_state
             item['user']['cpsr'] = hex(struct.unpack_from('<I', saved, 272)[0])
             item['user']['registers'] = {f'x{index}': hex(struct.unpack_from('<Q', saved, 8 + index * 8)[0])
                                          for index in range(29)}
@@ -289,7 +290,32 @@ def read_message_buffer(memory, symbols, limit=None):
         ring = None
     info = {'address': hex(address), 'data': hex(data), 'size': size,
             'cursor': cursor, 'reader': reader, 'exported': len(ordered)}
-    return ordered.lstrip(b'\0'), info, header, ring
+    return ordered, info, header, ring
+
+
+def start_capture(output):
+    output.mkdir(parents=True, exist_ok=True)
+    if any(output.iterdir()):
+        raise FileExistsError(f'Use an empty capture directory: {output}')
+    # Claim even a pre-created directory before two readers can mix attempts.
+    (output / '.resident-capture').touch(exist_ok=False)
+
+
+def capture_evidence(memory, symbols, output, limit=None):
+    panic = b''
+    try:
+        if '_native_resident_panic_message' in symbols:
+            panic = memory.read(symbols['_native_resident_panic_message'], 512).split(b'\0', 1)[0]
+            if panic:
+                (output / 'panic.txt').write_bytes(panic + b'\n')
+    finally:
+        # Preserve either source even if reading the other fails.
+        ordered, info, header, ring = read_message_buffer(memory, symbols, limit)
+        (output / 'msgbuf-header.bin').write_bytes(header)
+        if ring is not None:
+            (output / 'msgbuf.bin').write_bytes(ring)
+        (output / 'kernel.log').write_bytes(ordered)
+    return info, panic
 
 
 def previous_log(memory, symbols, output):
@@ -306,8 +332,8 @@ def previous_log(memory, symbols, output):
         value = ((value ^ byte) * 16777619) & 0xffffffff
     if value != checksum:
         raise RuntimeError('UFS snapshot checksum mismatch')
-    output.mkdir(parents=True, exist_ok=True)
-    (output / 'previous.log').write_bytes(body.lstrip(b'\0'))
+    start_capture(output)
+    (output / 'previous.log').write_bytes(body)
     return dict(boot=boot, sequence=seq, ticks=ticks, size=size)
 
 
@@ -317,18 +343,13 @@ def capture_log(channel, kernel, output, *, memory=None, symbols=None):
     if memory is None:
         from root_ui import memory_for
         memory = memory_for(channel, symbols)
-    log, info, _, _ = read_message_buffer(memory, symbols, limit=128 * 1024)
-    if '_native_resident_panic_message' in symbols:
-        panic = memory.read(symbols['_native_resident_panic_message'], 512).split(b'\0', 1)[0]
-        if panic:
-            log += b'\nPANIC\n' + panic + b'\n'
-    output.mkdir(parents=True, exist_ok=True)
-    (output / 'kernel.log').write_bytes(log)
+    start_capture(output)
+    info, _ = capture_evidence(memory, symbols, output, limit=128 * 1024)
     return info
 
 
 def capture(channel, kernel, output, data_snapshot=False):
-    output.mkdir(parents=True, exist_ok=True)
+    start_capture(output)
     result = {'kernel': str(kernel.resolve()), 'completed': False}
     report = output / 'capture.json'
     try:
@@ -355,11 +376,9 @@ def capture(channel, kernel, output, data_snapshot=False):
         result['translation'] = {'ttbr1': hex(memory.ttbr1), 'tcr': hex(memory.tcr),
                                  'base': hex(memory.base), 'size': memory.size}
         symbols = kernel_symbols(kernel)
-        if '_native_resident_panic_message' in symbols:
-            message = memory.read(symbols['_native_resident_panic_message'], 512).split(b'\0', 1)[0].decode(errors='replace')
-            if message:
-                result['panic_detail'] = message
-                (output / 'panic.txt').write_text(message + '\n')
+        result['msgbuf'], panic = capture_evidence(memory, symbols, output)
+        if panic:
+            result['panic_detail'] = panic.decode(errors='replace')
         if '_marble_ui_exit_count' in symbols:
             count = int.from_bytes(memory.read(symbols['_marble_ui_exit_count'], 4), 'little')
             size = (int.from_bytes(memory.read(symbols['_marble_ui_exit_bytes'], 4), 'little')
@@ -420,12 +439,8 @@ def capture(channel, kernel, output, data_snapshot=False):
                            ('_cs_native4k_read_ticks', 8), ('_cs_native4k_hash_ticks', 8)):
             if name in symbols:
                 result['globals'][name] = int.from_bytes(memory.read(symbols[name], size), 'little')
-        ordered, result['msgbuf'], header, ring = read_message_buffer(memory, symbols)
         if '_marble_display_features' in symbols:
             result['display_features'] = struct.unpack('<4I', memory.read(symbols['_marble_display_features'], 16))
-        (output / 'msgbuf-header.bin').write_bytes(header)
-        (output / 'msgbuf.bin').write_bytes(ring)
-        (output / 'kernel.log').write_bytes(ordered)
         varargs = re.search(r'Resident varargs: ([0-9A-Fa-f ]+)', console)
         values = [int(value, 16) for value in varargs[1].split()] if varargs else []
         if values:
@@ -471,7 +486,7 @@ def capture(channel, kernel, output, data_snapshot=False):
                     if 'exit_reason' in result:
                         prefix = memory.read(values[1], 128).split(b'\0', 1)[0].decode(errors='replace')
                         match = re.search(r'\[(\d+)\] exited', prefix)
-                        if match and int(match[1]) != result['initproc']['pid']:
+                        if match and (result['initproc'] is None or int(match[1]) != result['initproc']['pid']):
                             process = next((item for item in result['processes'] if item['pid'] == int(match[1])), None)
                             if process:
                                 result['faultproc'] = capture_init(memory, symbols, fields, symbolicate, output,
@@ -503,7 +518,7 @@ def capture(channel, kernel, output, data_snapshot=False):
                  'bar_bytes', 'soc_version', 'soc_subversion', 'mhi_version', 'mhi_status',
                  'bhi_offset', 'bhi_environment', 'pci_command', 'wlan_pin', 'perst_pin',
                  'capability_pointer', 'requested_stage'),
-                struct.unpack('<24I', memory.read(symbols['_native_marble_wifi_stats'], 96))))
+                struct.unpack('<24I', memory.read(symbols['_native_marble_wifi_stats'], 96)), strict=True))
         keystore = (('refused_opens', '__ZL12refusedOpens'), ('opened_clients', '__ZL13openedClients'),
                     ('calls', '__ZL11clientCalls'))
         if all(symbol in symbols for _, symbol in keystore):
