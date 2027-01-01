@@ -299,6 +299,7 @@ STATIC EFI_STATUS ReadData(UINT64 Offset, UINTN Bytes, BOOLEAN Index)
   UINT64 Size=Index ? Header->IndexBytes : Header->Logical;
   if (!Bytes || Bytes>TRANSFER_BYTES || Offset>Size || Bytes>Size-Offset) return EFI_INVALID_PARAMETER;
   if (!mExport) {
+    if (mServiceStarted) return EFI_OUT_OF_RESOURCES;
     EFI_STATUS Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mExport);
     if (EFI_ERROR(Status)) return Status;
   }
@@ -459,6 +460,8 @@ STATIC EFI_STATUS RestartUsb(VOID)
   if (!mRx) Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mRx);
   if (EFI_ERROR(Status)) return Status;
   if (!mTx) Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mTx);
+  if (EFI_ERROR(Status)) return Status;
+  if (!mExport && !mServiceStarted) Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mExport);
   return Status;
 }
 
@@ -878,8 +881,10 @@ EFI_STATUS MarbleRootUsbContinue(VOID)
     }
     else if (!AsciiStrCmp(Command,"oem firmware-log")) {
       if (!mFirmwareLog) { Reply("FAIL","firmware log unavailable"); continue; }
-      if (!mExport) Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mExport);
-      else Status=EFI_SUCCESS;
+      if (!mExport) {
+        if (mServiceStarted) { Reply("FAIL","firmware log buffer unavailable"); continue; }
+        Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mExport);
+      } else Status=EFI_SUCCESS;
       if (EFI_ERROR(Status)) { Reply("FAIL","firmware log buffer allocation failed"); continue; }
       __asm__ volatile("dmb ish" ::: "memory");
       CopyMem(mExport,mFirmwareLog,65536);
@@ -1010,8 +1015,10 @@ EFI_STATUS MarbleRootUsbContinue(VOID)
       if (!Bytes || Bytes>TRANSFER_BYTES || !OwnedRange(Address,Bytes)) {
         Reply("FAIL","outside retained kernel memory"); continue;
       }
-      if (!mExport) Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mExport);
-      else Status=EFI_SUCCESS;
+      if (!mExport) {
+        if (mServiceStarted) { Reply("FAIL","memory export buffer unavailable"); continue; }
+        Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mExport);
+      } else Status=EFI_SUCCESS;
       if (EFI_ERROR(Status)) { Reply("FAIL","memory export allocation failed"); continue; }
       UINT64 Fault[2]={0};
       if (!MarbleRootReadMemory(mExport,(VOID *)(UINTN)Address,Bytes,Fault)) {
