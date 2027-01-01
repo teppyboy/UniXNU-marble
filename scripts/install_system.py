@@ -112,15 +112,18 @@ def install(dev, folder, write):
         if (mail[:8] != b'ROOTLOG1' or mail[64:100].decode().upper() != candidate['data_uuid']
                 or struct.unpack_from('<Q', mail, 56)[0] not in (64 << 30, size)):
             raise ValueError('Installed Data identity differs')
-    expected = SYSTEM['images']
-    hashes = [expected[k]['zero_extent']['packed_sha256'] for k in ('OS', 'Cryptex1,SystemOS')] + [candidate['ram_seed_sha256']]
+    expected = {name: image.get('sealed', image) for name, image in SYSTEM['images'].items()}
+    def packed_hash(image):
+        gap = image.get('zero_extent')
+        return gap['packed_sha256'] if gap else image['sha256']
+    hashes = [packed_hash(expected[k]) for k in ('OS', 'Cryptex1,SystemOS')] + [candidate['ram_seed_sha256']]
     end = MIB
     for i, (image, name, h) in enumerate(zip(images, ['OS','SystemOS','KernelSeed'], hashes, strict=True)):
         at = 24 + i*128
         start, length = struct.unpack_from('<QQ', header, at+32)
         src = Path(image['source'])
         original = expected[('OS', 'Cryptex1,SystemOS')[i]] if i < 2 else None
-        gap = original['zero_extent'] if original else None
+        gap = original.get('zero_extent') if original else None
         record = struct.pack('<8sQQ', b'MRBLZ001', gap['offset'], gap['length']) if gap else bytes(24)
         if (header[at+88:at+112] != record or image.get('zero_extent') != gap
                 or image['sha256'] != h or src.stat().st_size != length + (gap['length'] if gap else 0)
@@ -139,10 +142,10 @@ def install(dev, folder, write):
                     restored.update(bytes(gap['length']))
                 packed.update(raw)
                 restored.update(raw)
-            if packed.hexdigest() != h or restored.hexdigest() != original['sha256']:
+            if packed.hexdigest() != h or original is None or restored.hexdigest() != original['sha256']:
                 raise ValueError('Lossless system reconstruction failed for ' + name)
         end = start + length
-    with src.open('rb') as stream:
+    with Path(images[-1]['source']).open('rb') as stream:
         stream.seek(-MIB, 2)
         mail = stream.read(4096)
     if (mail[:8] != b'ROOTLOG1' or mail[64:100].decode() != candidate['data_uuid']

@@ -18,8 +18,9 @@ def minimum_bytes(storage, system):
     """Lower bound only: the actual KernelSeed depends on the build."""
     cursor = MIB
     for name in ('OS', 'Cryptex1,SystemOS'):
-        image = system['images'][name]
-        packed = image['bytes'] - image['zero_extent']['length']
+        image = system['images'][name].get('sealed', system['images'][name])
+        gap = image.get('zero_extent')
+        packed = image['bytes'] - (gap['length'] if gap else 0)
         cursor += packed + (-packed % MIB)
     # Firmware plus the 1 MiB mailbox rounds to at least 2 MiB before UFS clearance.
     return (cursor + 2*MIB + 4*MIB + storage['data_logical_bytes']

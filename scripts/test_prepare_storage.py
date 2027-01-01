@@ -37,6 +37,22 @@ class StoragePreflightTests(unittest.TestCase):
         self.system['images']['OS']['bytes'] -= 4096
         self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB - MIB)
 
+    def test_sealed_os_record_sets_the_packed_size(self):
+        self.system['images']['OS'] = {
+            'bytes': 4*MIB, 'sha256': 'unsealed',
+            'zero_extent': {'offset': MIB, 'length': MIB},
+            'sealed': {'bytes': 4*MIB, 'sha256': 'sealed',
+                       'zero_extent': {'offset': 2*MIB, 'length': 2*MIB}},
+        }
+        # OS 2 MiB packed + SystemOS 1 MiB + 6 MiB header/clearance/tail + Data (GIB - 12 MiB) = GIB.
+        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB)
+
+    def test_sealed_record_without_zero_extent(self):
+        self.system['images']['OS'].update(
+            bytes=4*MIB, sealed={'bytes': 4*MIB, 'sha256': 'sealed', 'zero_extent': None})
+        # OS full 4 MiB + SystemOS 1 MiB + 6 MiB + Data = GIB + 2 MiB.
+        self.assertEqual(prepare_storage.minimum_bytes(self.storage, self.system), GIB + 2*MIB)
+
     def test_exact_fit_and_one_block_short(self):
         argv = ['--serial', 'dummy', '--cache', 'synthetic', '--size-gib', '1']
         self.assertEqual(prepare_storage.parse_args(argv).size_gib, 1)
