@@ -81,7 +81,7 @@ static int is_running(const void *p) { for (int i = 0; i < g_nrunning; i++) if (
 static struct workqueue_struct default_queue = { .max_active = LX_MAX_DEPTH, .name = "system" };
 static struct workqueue_struct bottom_half_queue = { .max_active = LX_MAX_DEPTH, .flags = WQ_HIGHPRI | LX_WQ_IO_COMPLETION, .name = "bottom-half" };
 static unsigned high_priority_runs;
-static unsigned mutexes_held;
+static unsigned mutexes_held, delayed_depth;
 static struct mutex rtnl_mutex;
 static struct { struct workqueue_struct *queue; const struct work_struct *target; u64 ticket; } flushing[LX_MAX_DEPTH + 2];
 static unsigned flushing_depth;
@@ -91,7 +91,12 @@ struct workqueue_struct *system_power_efficient_wq = &default_queue;
 struct workqueue_struct *system_bh_wq = &bottom_half_queue, *system_long_wq = &default_queue;
 static bool work_runnable(const struct work_struct *work) {
   if (is_running(work)) return false;
-  if (__atomic_load_n(&mutexes_held, __ATOMIC_ACQUIRE) && !(work->queue->flags & LX_WQ_IO_COMPLETION)) {
+  /* A nested pump runs on the caller's stack. A control callback could
+   * synchronously cancel the delayed work beneath it, which cannot return
+   * until that callback finishes. Only dispatch I/O and explicit flush
+   * dependencies until the delayed callback has returned. */
+  if ((delayed_depth || __atomic_load_n(&mutexes_held, __ATOMIC_ACQUIRE)) &&
+      !(work->queue->flags & LX_WQ_IO_COMPLETION)) {
     bool allowed = false;
     for (unsigned i = 0; i < flushing_depth; i++) {
       if (flushing[i].queue != work->queue || work->ticket > flushing[i].ticket) continue;
@@ -426,7 +431,10 @@ int lx_pump(void) {
     where(3, (const void *)w->func);
     g_running_queue[g_nrunning] = w->queue; g_running_ticket[g_nrunning] = w->ticket;
     const void *function = (const void *)w->func; u64 began = lx_now_ms();
+    const bool delayed = w->delayed; /* callback may free w */
+    if (delayed) delayed_depth++;
     g_running[g_nrunning++] = w; if (w->func) w->func(w); g_nrunning--;
+    if (delayed) delayed_depth--;
     report_slow_callback(3, function, began);
     if (lx_now_ms() - work_started >= 2) break;
   }

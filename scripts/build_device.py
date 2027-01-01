@@ -401,14 +401,19 @@ def resign_addon_binaries(files, info, pagesize):
                 added.add(bytes.fromhex(cdhash))
                 files[key] = (mode, (tmp / 'MarbleHaptics.driver/MarbleHaptics').read_bytes())
                 continue
-            if key != 'bin/marble-cellular' and int(ps_m.group(1)) == pagesize:
+            if key not in ('bin/marble-cellular', 'bin/unixnu-wpa_supplicant') and int(ps_m.group(1)) == pagesize:
                 continue
             ent = subprocess.run(['codesign', '-d', '--xml', '--entitlements', '-', str(bin_path)],
                                  capture_output=True, check=True).stdout
+            if key == 'bin/unixnu-wpa_supplicant':
+                component = DEVICE / 'shared/sources/Ath12kWifi'
+                subprocess.run([sys.executable, component / 'tools/build-supplicant.py',
+                                '--target', 'ios'], check=True)
+                shutil.copyfile(component / 'out/wpa-ios/bin/wpa_supplicant', bin_path)
             if key == 'bin/marble-cellular':
                 subprocess.run(['xcrun', '--sdk', 'iphoneos', 'clang++', '-std=c++17', '-fobjc-arc',
                                 '-target', IOS_TARGET, '-Os', '-framework', 'Foundation',
-                                '-framework', 'SystemConfiguration', '-framework', 'CoreTelephony',
+                                '-framework', 'SystemConfiguration', '-framework', 'CoreTelephony', '-framework', 'Network',
                                 DEVICE / 'package/MarbleCellularAgent.mm', '-o', bin_path], check=True)
             cmd = ['codesign', '--force', '--sign', '-', '--pagesize', str(pagesize), '--identifier', id_m.group(1)]
             if ent.strip():

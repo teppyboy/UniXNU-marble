@@ -180,7 +180,10 @@ static void *kernel(void *unused)
       assert(!nw_control_put_u32(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 16));
       break;
     }
-    case NW_CONTROL_SCAN: break;
+    case NW_CONTROL_SCAN:
+      /* Match the measured slow scan start before the completion event. */
+      if (open_network) os_sleep(6, 0);
+      break;
     case NW_CONTROL_GET_BSS: {
       uint32_t index; assert(!nw_control_get_u32(&request, NW_CONTROL_ATTR_BSS_INDEX, &index));
       if (index) { nw_control_reply_state(&reply, generation, NW_CONTROL_NOT_FOUND); break; }
@@ -336,7 +339,7 @@ int main(int argc, char **argv)
   pthread_join(thread, NULL); close(kernel_fd); close(wake_fd);
   assert(passed);
   if (wrong_password) puts("supplicant: actual wrong passphrase produces an invalid M2 MIC; AP rejection reaches upstream WRONG_KEY decision and native failure report; no keys installed or port authorized passed");
-  else if (open_network) puts("supplicant: original open-network scan/auth/assoc and authorized port, pinned BSSID, no key/EAPOL installation passed");
+  else if (open_network) puts("supplicant: six-second scan start, open-network auth/assoc and authorized port, pinned BSSID, no key/EAPOL installation passed");
   else puts("supplicant: original scan/auth/assoc, pinned BSSID, passphrase PBKDF2, four-way handshake, PTK/GTK, group rekey, MIC rejection, stale-generation rejection, M3 replay without reinstall, wrong-key notification passed");
   return 0;
 }

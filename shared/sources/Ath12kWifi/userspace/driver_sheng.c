@@ -38,11 +38,11 @@ static void sheng_schedule(struct sheng_driver *driver)
   else
     eloop_terminate();
 }
-static int sheng_rpc(struct sheng_driver *driver,
+static int sheng_rpc_timeout(struct sheng_driver *driver,
                      struct nw_control_builder *request,
-                     struct nw_control_view *reply)
+                     struct nw_control_view *reply, unsigned timeout_ms)
 {
-  int result = nw_control_client_exchange(driver->client, request, reply, 3000);
+  int result = nw_control_client_exchange(driver->client, request, reply, timeout_ms);
   if (nw_control_client_failed(driver->client)) {
     if (!driver->failed) {
       driver->failed = 1;
@@ -54,6 +54,11 @@ static int sheng_rpc(struct sheng_driver *driver,
     sheng_schedule(driver);
   }
   return result == NW_CONTROL_OK ? 0 : -1;
+}
+static int sheng_rpc(struct sheng_driver *driver, struct nw_control_builder *request,
+                     struct nw_control_view *reply)
+{
+  return sheng_rpc_timeout(driver, request, reply, 3000);
 }
 static int sheng_begin(struct sheng_driver *driver, struct nw_control_builder *b,
                         void *bytes, size_t capacity, unsigned operation)
@@ -144,7 +149,9 @@ static int sheng_scan(void *priv, struct wpa_driver_scan_params *parameters)
       nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, frequencies, count * 4) ||
       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->extra_ies, parameters->extra_ies_len))
     return sheng_invalid(&b);
-  return sheng_rpc(driver, &b, &reply);
+  /* WCN6855 can spend ~6 s starting a scan during 11d discovery.
+   * Keep ownership through scan start, inside the 12 s frontend deadline. */
+  return sheng_rpc_timeout(driver, &b, &reply, 11000);
 }
 static struct wpa_scan_results *sheng_scan_results(void *priv)
 {

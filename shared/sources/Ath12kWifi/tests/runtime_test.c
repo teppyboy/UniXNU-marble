@@ -253,6 +253,38 @@ static void locked_control(struct work_struct *work) {
 static void completion_work(struct work_struct *work) { (void)work; io_calls++; complete(&io_completion); }
 static void locked_flush(struct work_struct *work) { (void)work; assert(mutex_is_locked(&control_mutex)); locked_flush_calls++; }
 static void completion_timer(struct timer_list *timer) { (void)timer; complete(&io_completion); }
+/* A scan completion can arrive while the timeout worker pumps firmware.
+ * Retiring its delayed work must run after that worker has unwound. */
+static struct delayed_work scan_timeout;
+static struct work_struct scan_retire;
+static unsigned scan_phase;
+static void retire_scan(struct work_struct *work) {
+  (void)work;
+  assert(scan_phase == 2);
+  assert(cancel_delayed_work_sync(&scan_timeout));
+  scan_phase = 3;
+}
+static void expire_scan(struct work_struct *work) {
+  (void)work;
+  assert(!scan_phase);
+  scan_phase = 1;
+  assert(queue_work(system_wq, &scan_retire));
+  struct timer_list timer;
+  timer_setup(&timer, completion_timer, 0);
+  init_completion(&io_completion);
+  mod_timer(&timer, (unsigned long)lx_now_ms() + 2);
+  assert(wait_for_completion_timeout(&io_completion, 10));
+  assert(scan_phase == 1);
+  assert(queue_delayed_work(system_wq, &scan_timeout, 100));
+  scan_phase = 2;
+}
+static void scan_cancel_contract(void) {
+  INIT_DELAYED_WORK(&scan_timeout, expire_scan);
+  INIT_WORK(&scan_retire, retire_scan);
+  assert(queue_delayed_work(system_wq, &scan_timeout, 1));
+  lx_delay_ms(5);
+  assert(scan_phase == 3 && !delayed_work_pending(&scan_timeout));
+}
 static void mutex_execution_contracts(void) {
   mutex_init(&control_mutex); assert(mutex_trylock(&control_mutex) && !mutex_trylock(&control_mutex));
   DECLARE_WORK(control, locked_control); DECLARE_WORK(io, completion_work); DECLARE_WORK(flushed, locked_flush);
@@ -316,7 +348,7 @@ int main(void) {
   for (unsigned i = 0; i < 3; i++) assert(wait_for_completion_timeout(&completion, 0) == 1);
   reinit_completion(&completion); assert(!completion_done(&completion));
   asynchronous_lifetimes();
-  precise_timers(); radio_lifetime(); workqueue_contracts(); bottom_half_contracts(); atomic_delay_contracts(); native_device_contracts(); mutex_execution_contracts();
+  precise_timers(); radio_lifetime(); workqueue_contracts(); bottom_half_contracts(); atomic_delay_contracts(); native_device_contracts(); mutex_execution_contracts(); scan_cancel_contract();
   assert(runtime_allocations == runtime_frees);
   puts("PASS: targeted MSI, deadline waits, ordered queues, flush/cancel lifetime, self-freeing work, nanosecond/boottime timers, async firmware, device references and rfkill");
   return 0;

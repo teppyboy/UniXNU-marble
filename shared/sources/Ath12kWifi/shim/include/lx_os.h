@@ -179,7 +179,7 @@ static inline bool try_wait_for_completion(struct completion *c) {
 /* deferred work */
 struct workqueue_struct;
 struct work_struct {
-  struct list_head entry; void (*func)(struct work_struct *); int queued;
+  struct list_head entry; void (*func)(struct work_struct *); int queued; bool delayed;
   struct workqueue_struct *queue; u64 ticket;
 };
 struct delayed_work { struct work_struct work; u64 due; int armed; };
@@ -208,11 +208,11 @@ u64 hrtimer_forward_now(struct hrtimer *timer, ktime_t interval);
 static inline bool hrtimer_is_queued(const struct hrtimer *timer) { return READ_ONCE(timer->armed); }
 static inline void hrtimer_start(struct hrtimer *timer, ktime_t time, int mode) { hrtimer_start_range_ns(timer, time, 0, mode); }
 #define DECLARE_WORK(name, callback) struct work_struct name = { .entry = LIST_HEAD_INIT(name.entry), .func = (callback) }
-#define DECLARE_DELAYED_WORK(name, callback) struct delayed_work name = { .work = { .entry = LIST_HEAD_INIT(name.work.entry), .func = (callback) } }
+#define DECLARE_DELAYED_WORK(name, callback) struct delayed_work name = { .work = { .entry = LIST_HEAD_INIT(name.work.entry), .func = (callback), .delayed = true } }
 #define work_pending(w) READ_ONCE((w)->queued)
 #define delayed_work_pending(d) (READ_ONCE((d)->armed) || work_pending(&(d)->work))
-#define INIT_WORK(w, f) do { (w)->func = (f); (w)->queued = 0; (w)->queue = NULL; (w)->ticket = 0; INIT_LIST_HEAD(&(w)->entry); } while (0)
-#define INIT_DELAYED_WORK(d, f) do { INIT_WORK(&(d)->work, f); (d)->armed = 0; } while (0)
+#define INIT_WORK(w, f) do { (w)->func = (f); (w)->queued = 0; (w)->delayed = false; (w)->queue = NULL; (w)->ticket = 0; INIT_LIST_HEAD(&(w)->entry); } while (0)
+#define INIT_DELAYED_WORK(d, f) do { INIT_WORK(&(d)->work, f); (d)->work.delayed = true; (d)->armed = 0; } while (0)
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 int lx_queue_work(struct work_struct *w);
 int lx_queue_work_on(struct workqueue_struct *queue, struct work_struct *w);

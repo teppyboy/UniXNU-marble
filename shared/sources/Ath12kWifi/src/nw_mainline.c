@@ -48,9 +48,7 @@ static void finish_scan(void) {
   memset(&next_scan, 0, sizeof(next_scan));
   scan_sent = scan_started = false;
   scan_retry_at = 0;
-  if (ui.operation) {
-    scan_deadline = lx_now_ms() + 12000;
-  } else {
+  if (!ui.operation) {
     scan_deadline = 0;
     scan_ack_pending = true;
     if (status.state == NW_STA_SCANNING) status.state = NW_STA_IDLE;
@@ -309,7 +307,9 @@ int nw_wifi_scan_channels(const u8 *ssid, size_t length, const u32 *frequencies,
     request->ssid_length = length;
     if (length) memcpy(request->ssid, ssid, length);
     scan_ack_pending = false;
-    if (request == &ui) scan_deadline = lx_now_ms() + 12000;
+    /* CoreWiFi waits for one completion across queued bands. Count from
+     * acceptance, including time behind a disconnect or a missing owner. */
+    if (!scan_deadline) scan_deadline = lx_now_ms() + 12000;
   } else if (!request->scan_count) { lx_shared_spin_unlock(&boundary_lock); return 0; }
   if (!filtered_count) request->scan_count = 0;
   for (size_t i = 0; i < filtered_count; ++i) {
@@ -521,7 +521,7 @@ void nw_mainline_run(void) {
   lx_shared_spin_lock(&boundary_lock);
   const u64 now = lx_now_ms();
   if (queued_scan_ready()) finish_scan();
-  if (ui.operation == NW_CONTROL_SCAN_REQUEST && now >= scan_deadline) finish_scan();
+  if (scan_deadline && now >= scan_deadline) cancel_scan();
   bool scan_ack = scan_ack_pending; scan_ack_pending = false;
   bool power_changing = radio.pending;
   pending = ui;
@@ -581,8 +581,8 @@ unsigned nw_mainline_wait_ms(unsigned maximum) {
   u64 deadline = now + maximum;
   lx_shared_spin_lock(&boundary_lock);
   if (radio.pending || scan_ack_pending || queued_scan_ready()) deadline = now;
+  if (scan_deadline && scan_deadline < deadline) deadline = scan_deadline;
   if (ui.operation == NW_CONTROL_SCAN_REQUEST) {
-    if (scan_deadline < deadline) deadline = scan_deadline;
     if (!scan_sent && scan_retry_at < deadline) deadline = scan_retry_at;
   }
   if (join_waiting && join_deadline < deadline) deadline = join_deadline;

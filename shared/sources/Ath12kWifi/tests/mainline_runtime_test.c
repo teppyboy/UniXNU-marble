@@ -182,11 +182,28 @@ static void power_and_scan_ordering(struct net_device *dev) {
   nw_wifi_power(1); assert(!nw_wifi_scan(NULL, 0));
   assert(radio.pending && ui.operation == NW_CONTROL_SCAN_REQUEST); /* Scan cannot replace the power vote. */
   nw_mainline_run(); assert(netif_running(dev) && !radio.pending && radio.enabled);
-  assert(scan_waiting && ui.operation == NW_CONTROL_SCAN_REQUEST); /* No user daemon has connected yet. */
+  assert(!scan_sent && scan_deadline && ui.operation == NW_CONTROL_SCAN_REQUEST); /* No user daemon has connected yet. */
   assert(!nw_wifi_scan(NULL, 0)); ticks += 12001; nw_mainline_run();
-  assert(!scan_waiting && !ui.operation && scan_completions == 1);
+  assert(!scan_sent && !scan_deadline && !ui.operation && scan_completions == 1);
   nw_wifi_disconnect(); assert(!nw_wifi_scan(NULL, 0) && ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
-  nw_mainline_run(); assert(scan_completions == 2); /* Scan cannot replace a queued disconnect either. */
+  nw_mainline_run();
+  assert(scan_completions == 1 && next_scan.operation == NW_CONTROL_SCAN_REQUEST);
+  ticks += 11999; nw_mainline_run();
+  assert(scan_completions == 1 && nw_mainline_wait_ms(5000) == 1);
+  ticks++; nw_mainline_run();
+  assert(scan_completions == 2 && !next_scan.operation && !scan_deadline);
+  assert(ui.operation == NW_CONTROL_DISCONNECT_REQUEST);
+  nw_mainline_run(); assert(scan_completions == 2);
+  /* Seven hours of 30 s retries with the disconnect still awaiting an
+   * owner. Duplicate probes must not move the first deadline. */
+  for (unsigned n = 0; n < 840; n++) {
+    assert(!nw_wifi_scan(NULL, 0));
+    ticks += 6000; nw_mainline_run();
+    assert(!nw_wifi_scan(NULL, 0));
+    ticks += 6000; nw_mainline_run();
+    assert(scan_completions == n + 3 && !scan_deadline && !next_scan.operation);
+    ticks += 18000;
+  }
   nw_wifi_power(1); nw_mainline_run();
 }
 static void reconnect_during_disconnect(void) {
