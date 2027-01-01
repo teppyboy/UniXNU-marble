@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Graph start retry bound and command failure status recording.
 #pragma once
-#include <errno.h>
+#include <sys/errno.h>
 #include <stdint.h>
 namespace marble_audio_retry {
 constexpr unsigned kGraphStartAttempts = 2;
