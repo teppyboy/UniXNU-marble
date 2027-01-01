@@ -280,22 +280,22 @@ static void marblePublishDisplayDiagnostics(IOService *display)
     if (!display) return;
     uint32_t vrr[8];
     for (unsigned i = 0; i < 8; ++i) vrr[i] = __atomic_load_n(&marble_vrr_diag[i], __ATOMIC_RELAXED);
-    display->setProperty("MarbleVrrDiag", static_cast<const void *>(vrr), sizeof(vrr));
+    display->setProperty("MarbleVrrDiag", static_cast<void *>(vrr), sizeof(vrr));
     uint32_t pub[4];
     for (unsigned i = 0; i < 4; ++i) pub[i] = __atomic_load_n(&marble_vrr_publish[i], __ATOMIC_RELAXED);
-    display->setProperty("MarbleVrrPublish", static_cast<const void *>(pub), sizeof(pub));
+    display->setProperty("MarbleVrrPublish", static_cast<void *>(pub), sizeof(pub));
     uint32_t mode[12];
     for (unsigned i = 0; i < 12; ++i) mode[i] = __atomic_load_n(&marble_panel_mode_state[i], __ATOMIC_RELAXED);
-    display->setProperty("MarblePanelModeState", static_cast<const void *>(mode), sizeof(mode));
+    display->setProperty("MarblePanelModeState", static_cast<void *>(mode), sizeof(mode));
     uint64_t scanout[17];
     for (unsigned i = 0; i < 17; ++i) scanout[i] = __atomic_load_n(&marble_scanout_state[i], __ATOMIC_RELAXED);
-    display->setProperty("MarbleScanoutState", static_cast<const void *>(scanout), sizeof(scanout));
+    display->setProperty("MarbleScanoutState", static_cast<void *>(scanout), sizeof(scanout));
     uint32_t snap[4];
     for (unsigned i = 0; i < 4; ++i) snap[i] = __atomic_load_n(&marble_display_snapshot_state[i], __ATOMIC_RELAXED);
-    display->setProperty("MarbleDisplaySnapshotState", static_cast<const void *>(snap), sizeof(snap));
+    display->setProperty("MarbleDisplaySnapshotState", static_cast<void *>(snap), sizeof(snap));
     uint32_t refresh[4];
     for (unsigned i = 0; i < 4; ++i) refresh[i] = __atomic_load_n(&marble_display_refresh[i], __ATOMIC_RELAXED);
-    display->setProperty("MarbleDisplayRefresh", static_cast<const void *>(refresh), sizeof(refresh));
+    display->setProperty("MarbleDisplayRefresh", static_cast<void *>(refresh), sizeof(refresh));
     if (marble_vrr_report) {
         char text[256] = {};
         marble_vrr_report(text, sizeof(text));
