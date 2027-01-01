@@ -56,7 +56,7 @@ static void govSleepMs(uint32_t ms)
     if (__atomic_exchange_n(&gGovWake, 0u, __ATOMIC_ACQ_REL)) return;
     assert_wait_deadline(event_t(&gGovWake), THREAD_UNINT, deadline);
     if (__atomic_load_n(&gGovWake, __ATOMIC_ACQUIRE)) {
-        clear_wait(current_thread(), THREAD_INTERRUPTED);
+        clear_wait(current_thread(), THREAD_AWAKENED);
         __atomic_store_n(&gGovWake, 0u, __ATOMIC_RELEASE);
         return;
     }
