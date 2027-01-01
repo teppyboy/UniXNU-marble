@@ -245,14 +245,15 @@ class NativeHomeInput : public IOHIDDevice {
     static void buttonsChanged(void *context, uint32_t mask) {
         auto *self = static_cast<NativeHomeInput *>(context);
         auto *report = static_cast<MarbleButtonReport *>(IOMalloc(sizeof(MarbleButtonReport)));
-        if (!report) { marble_buttons_hid_stats[2] = uint32_t(kIOReturnNoMemory); return; }
+        if (!report) { __atomic_store_n(&marble_buttons_hid_stats[2], uint32_t(kIOReturnNoMemory), __ATOMIC_RELAXED); return; }
         report->timestamp = mach_absolute_time(); report->mask = mask;
         IOLockLock(self->queueLock);
         if (!self->active || !self->reports.append(report)) {
             IOLockUnlock(self->queueLock); IOFree(report, sizeof(*report)); return;
         }
-        marble_buttons_hid_stats[6] = self->reports.count;
-        if (self->reports.count > marble_buttons_hid_stats[7]) marble_buttons_hid_stats[7] = self->reports.count;
+        __atomic_store_n(&marble_buttons_hid_stats[6], self->reports.count, __ATOMIC_RELAXED);
+        if (self->reports.count > __atomic_load_n(&marble_buttons_hid_stats[7], __ATOMIC_RELAXED))
+            __atomic_store_n(&marble_buttons_hid_stats[7], self->reports.count, __ATOMIC_RELAXED);
         // Scheduling a timer enqueues work; the sampling thread never waits for handleReport.
         if (self->timer) self->timer->setTimeoutUS(1);
         IOLockUnlock(self->queueLock);
@@ -266,22 +267,22 @@ class NativeHomeInput : public IOHIDDevice {
         (void)timestamp;
         IOReturn result = handleReport(reportBuffer, kInputReportType, 0);
 #endif
-        marble_buttons_hid_stats[1] = marble_buttons_hid_stats[1] + 1;
-        marble_buttons_hid_stats[2] = uint32_t(result);
-        if (!result) marble_buttons_hid_stats[3] = mask;
-        else marble_buttons_hid_stats[4] = marble_buttons_hid_stats[4] + 1;
+        __atomic_add_fetch(&marble_buttons_hid_stats[1], 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&marble_buttons_hid_stats[2], uint32_t(result), __ATOMIC_RELAXED);
+        if (!result) __atomic_store_n(&marble_buttons_hid_stats[3], mask, __ATOMIC_RELAXED);
+        else __atomic_add_fetch(&marble_buttons_hid_stats[4], 1, __ATOMIC_RELAXED);
         native_hid_input_observed(4, result);
         return result;
     }
     IOReturn flush() {
         if (!matched) {
-            marble_buttons_hid_stats[5] = marble_buttons_hid_stats[5] + 1;
+            __atomic_add_fetch(&marble_buttons_hid_stats[5], 1, __ATOMIC_RELAXED);
             IORegistryEntry *driver = findEventDriver(this, 4);
             matched = driver != nullptr;
             if (driver) {
                 driver->setProperty("Built-In", kOSBooleanTrue);
                 if (auto *interface = driver->getParentEntry(gIOServicePlane)) interface->setProperty("Built-In", kOSBooleanTrue);
-                marble_buttons_hid_stats[0] = 1;
+                __atomic_store_n(&marble_buttons_hid_stats[0], 1, __ATOMIC_RELAXED);
                 native_hid_input_observed(3, 1);
             }
         }
@@ -301,7 +302,7 @@ class NativeHomeInput : public IOHIDDevice {
                 if (auto *root = IOService::getPMRootDomain()) root->requestUserActive(this, "SideButton");
             }
             IOLockLock(queueLock);
-            reports.completed(); marble_buttons_hid_stats[6] = reports.count;
+            reports.completed(); __atomic_store_n(&marble_buttons_hid_stats[6], reports.count, __ATOMIC_RELAXED);
             IOLockUnlock(queueLock);
             IOFree(next, sizeof(*next));
         }
@@ -407,6 +408,7 @@ static const uint8_t touchDescriptor[] = {
 
 extern "C" { volatile uint64_t native_touch_idle_clears[2]; }
 extern "C" { volatile uint64_t native_touch_wake_requests; }
+extern "C" { volatile uint64_t native_touch_action_drops; }
 
 extern "C" {
 extern uint64_t marbleLastTouch __attribute__((weak_import));
@@ -418,6 +420,7 @@ class NativeMarbleTouchInput : public IOHIDDevice {
     OSDeclareDefaultStructors(NativeMarbleTouchInput)
     IOWorkLoop *inputLoop = nullptr;
     IOTimerEventSource *tapTimer = nullptr;
+    IOLock *matchLock = nullptr;
     bool eventDriverMatched = false;
     uint8_t previous[10][6] = {};
     MarbleBlankTap blankTap = {};
@@ -425,17 +428,24 @@ class NativeMarbleTouchInput : public IOHIDDevice {
     static void releaseTap(OSObject *owner, IOTimerEventSource *) {
         static_cast<NativeMarbleTouchInput *>(owner)->publish(0, nullptr);
     }
-    static IOReturn send(OSObject *owner, void *countValue, void *pointsValue, void *cancelled, void *) {
+    // The work-loop action owns its payload; publish() copies the caller's
+    // frame/synthetic point before scheduling, so the worker stack can be reused.
+    static IOReturn send(OSObject *owner, void *payloadValue, void *, void *, void *) {
         auto *self = static_cast<NativeMarbleTouchInput *>(owner);
-        unsigned count = reinterpret_cast<uintptr_t>(countValue);
-        auto *points = static_cast<const uint8_t *>(pointsValue);
+        auto *payload = static_cast<MarbleTouchPayload *>(payloadValue);
+        IOReturn result = self->deliver(payload->count, payload->points, payload->cancel);
+        IOFree(payload, sizeof(*payload));
+        return result;
+    }
+    IOReturn deliver(unsigned count, const uint8_t *points, bool cancelled) {
+        auto *self = this;
         if (homeInput && (self->blankTap.tracking || (count && marbleDisplayIsBlank()))) {
             bool priorContact = false;
             for (const auto &finger : self->previous) priorContact |= finger[0] == 3;
             const unsigned x = count ? points[2] | unsigned(points[3]) << 8 : 0;
             const unsigned y = count ? points[4] | unsigned(points[5]) << 8 : 0;
             const uint32_t action = marble_blank_tap_update(&self->blankTap, marbleDisplayIsBlank(),
-                priorContact, count, x, y, mach_absolute_time(), self->tapDuration, cancelled != nullptr);
+                priorContact, count, x, y, mach_absolute_time(), self->tapDuration, cancelled);
             if (action == MARBLE_BLANK_TAP_WAKE) {
                 ++native_touch_wake_requests;
                 homeInput->wakeFromTouch();
@@ -503,6 +513,7 @@ public:
     }
     bool start(IOService *provider) override {
         inputLoop = IOWorkLoop::workLoop();
+        matchLock = IOLockAlloc();
         clock_interval_to_absolutetime_interval(350, kMillisecondScale, &tapDuration);
         IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
         if(chosen) {
@@ -520,29 +531,41 @@ public:
         setProperty("DisplayIntegrated", true);
         setProperty("DigitizerCollectionDispatch", true);
         setProperty("HIDDefaultBehavior", true);
-        if (!inputLoop || !IOHIDDevice::start(provider)) return false;
+        if (!inputLoop || !matchLock || !IOHIDDevice::start(provider)) return false;
         tapTimer = IOTimerEventSource::timerEventSource(this, releaseTap);
         return tapTimer && inputLoop->addEventSource(tapTimer) == kIOReturnSuccess;
     }
     void publish(unsigned count, const uint8_t *points, bool cancel = false) {
-        if (!eventDriverMatched) {
-            if (auto *driver = findEventDriver(this, 4)) {
-                // backboardd classifies the event service and its interface, rather than the HID device.
-                IORegistryEntry *entries[] = {driver, driver->getParentEntry(gIOServicePlane)};
-                for (auto *entry : entries) {
-                    if (!entry) continue;
-                    entry->setProperty("Built-In", kOSBooleanTrue);
-                    entry->setProperty("DisplayIntegrated", kOSBooleanTrue);
-                    entry->setProperty("PrimaryUsagePage", 0x0dULL, 32);
-                    entry->setProperty("PrimaryUsage", 4ULL, 32);
+        if (count > 10 || (count && !points)) count = 0;
+        if (!__atomic_load_n(&eventDriverMatched, __ATOMIC_ACQUIRE)) {
+            if (matchLock) IOLockLock(matchLock);
+            if (!__atomic_load_n(&eventDriverMatched, __ATOMIC_ACQUIRE)) {
+                if (auto *driver = findEventDriver(this, 4)) {
+                    // backboardd classifies the event service and its interface, rather than the HID device.
+                    IORegistryEntry *entries[] = {driver, driver->getParentEntry(gIOServicePlane)};
+                    for (auto *entry : entries) {
+                        if (!entry) continue;
+                        entry->setProperty("Built-In", kOSBooleanTrue);
+                        entry->setProperty("DisplayIntegrated", kOSBooleanTrue);
+                        entry->setProperty("PrimaryUsagePage", 0x0dULL, 32);
+                        entry->setProperty("PrimaryUsage", 4ULL, 32);
+                    }
+                    __atomic_store_n(&eventDriverMatched, true, __ATOMIC_RELEASE);
+                    edge::install(driver);
                 }
-                eventDriverMatched = true;
-                edge::install(driver);
             }
+            if (matchLock) IOLockUnlock(matchLock);
         }
-        native_hid_input_observed(7, eventDriverMatched);
-        inputLoop->runAction(send, this, reinterpret_cast<void *>(uintptr_t(count)),
-                           const_cast<uint8_t *>(points), reinterpret_cast<void *>(uintptr_t(cancel)));
+        native_hid_input_observed(7, __atomic_load_n(&eventDriverMatched, __ATOMIC_ACQUIRE));
+        auto *payload = static_cast<MarbleTouchPayload *>(IOMalloc(sizeof(MarbleTouchPayload)));
+        if (!payload) {
+            __atomic_add_fetch(&native_touch_action_drops, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        payload->count = count;
+        payload->cancel = cancel;
+        if (count) memcpy(payload->points, points, count * 8);
+        inputLoop->runAction(send, this, payload, nullptr, nullptr);
     }
     void tap(unsigned x, unsigned y) {
         IOLog("MarbleTouch: synthetic tap x=%u y=%u\n", x, y);
@@ -564,7 +587,10 @@ public:
         if (tapTimer) { tapTimer->cancelTimeout(); inputLoop->removeEventSource(tapTimer); OSSafeReleaseNULL(tapTimer); }
         IOHIDDevice::stop(provider);
     }
-    void free() override { OSSafeReleaseNULL(inputLoop); IOHIDDevice::free(); }
+    void free() override {
+        if (matchLock) { IOLockFree(matchLock); matchLock = nullptr; }
+        OSSafeReleaseNULL(inputLoop); IOHIDDevice::free();
+    }
 };
 OSDefineMetaClassAndStructors(NativeMarbleTouchInput, IOHIDDevice)
 static NativeMarbleTouchInput *touchInput;

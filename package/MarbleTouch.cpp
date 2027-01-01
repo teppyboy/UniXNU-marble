@@ -27,7 +27,7 @@ volatile MarbleInputLatency marble_input_latency[128];
 volatile uint64_t marble_input_latency_count, marble_input_latency_unmatched;
 volatile uint64_t marble_input_timebase[2];
 volatile uint32_t marble_input_profile_enabled;
-volatile uint64_t marble_touch_retry_stats[6];
+volatile uint64_t marble_touch_retry_stats[8];
 }
 namespace {
 IOLock *inputProfileLock;
@@ -114,6 +114,7 @@ volatile uint32_t *touchPin;
 bool touchInterruptDriven;
 bool touchStarted = false;
 constexpr uint32_t touchInterruptId = 32 + 208;
+constexpr unsigned kTouchMaxRetries = 5, kTouchRetryBaseMS = 100;
 bool touchPending(volatile uint32_t *pin) {
     return pin && (pin[3] & 1u);
 }
@@ -240,13 +241,22 @@ struct TouchPower {
 struct Touch {
     Region gcc, pins, engine, wrapper, smmu;
     IOBufferMemoryDescriptor *dma = nullptr;
+    bool dmaPrepared = false;
     geni_spi spi = {};
     uint8_t tx[1033] = {}, rx[1033] = {};
+    void releaseDma() {
+        if (!dma) return;
+        if (dmaPrepared) { dma->complete(); dmaPrepared = false; }
+        OSSafeReleaseNULL(dma);
+    }
+    ~Touch() { releaseDma(); }
     int prepareDma() {
         IOLog("MarbleTouch: preparing QUP DMA\n");
         dma = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
             kIODirectionInOut | kIOMemoryPhysicallyContiguous, 8192, 0xfffffff000ULL);
-        if (!dma || dma->prepare() != kIOReturnSuccess || !smmu.map(0x15000000, 0x100000)) return GENI_ERR_IO;
+        if (!dma || dma->prepare() != kIOReturnSuccess) return GENI_ERR_IO;
+        dmaPrepared = true;
+        if (!smmu.map(0x15000000, 0x100000)) return GENI_ERR_IO;
         addr64_t length = 0, physical = dma->getPhysicalSegment(0, &length);
         if (length < 8192) return GENI_ERR_IO;
         smmu_io io = {reinterpret_cast<void *>(smmu.address), read32, write32};
@@ -364,7 +374,7 @@ struct Touch {
     int run() {
         int result = initialize();
         if (result) return result;
-        touchStage = 2;
+        __atomic_store_n(&touchStage, 2, __ATOMIC_RELEASE);
         uint8_t confirm[8], returned[8];
         memset(confirm, 0xaa, sizeof(confirm));
         for (unsigned attempt = 0; attempt < 3; ++attempt) {
@@ -403,9 +413,9 @@ struct Touch {
         IOLog("MarbleTouch: IC info=%lu event=%x head=%u point=%u\n", bytes,
             events, little16(info + at + 48), little16(info + at + 50));
         if (!events || little16(info + at + 48) != 8 || little16(info + at + 50) != 8) return GENI_ERR_PROTO;
-        touchStage = 3;
+        __atomic_store_n(&touchStage, 3, __ATOMIC_RELEASE);
         uint8_t frame[90];
-        touchInterruptDriven = armInterrupt();
+        __atomic_store_n(&touchInterruptDriven, armInterrupt(), __ATOMIC_RELEASE);
         uint32_t seen = __atomic_load_n(&touchInterrupts, __ATOMIC_ACQUIRE);
         if (!(touchPin[1] & 1)) --seen;
         bool retry = false, contactDown = false;
@@ -421,43 +431,43 @@ struct Touch {
         auto retryTransfer = [&](int error, unsigned counter) {
             // GENI has canceled the failed command. Re-read the pending
             // event from its header without waiting for another falling edge.
-            ++marble_touch_retry_stats[counter];
-            touchResult=error;
+            __atomic_add_fetch(&marble_touch_retry_stats[counter], 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&touchResult, error, __ATOMIC_RELAXED);
             retry=true;
             if (retryMS < 32) retryMS = retryMS ? retryMS * 2 : 1;
             if (retryMS >= 8) cancelContact();
             IOSleep(retryMS);
         };
         for (;;) {
-            if (touchInterruptDriven && !retry) {
+            if (__atomic_load_n(&touchInterruptDriven, __ATOMIC_ACQUIRE) && !retry) {
                 assert_wait((event_t)&touchInterrupts, THREAD_UNINT);
                 if (__atomic_load_n(&touchInterrupts, __ATOMIC_ACQUIRE) != seen)
                     clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
                 seen = __atomic_load_n(&touchInterrupts, __ATOMIC_ACQUIRE);
             }
-            touchIrq = read32(reinterpret_cast<void *>(pins.address), 0x5004) & 1;
-            if (touchIrq) {
+            __atomic_store_n(&touchIrq, read32(reinterpret_cast<void *>(pins.address), 0x5004) & 1, __ATOMIC_RELAXED);
+            if (__atomic_load_n(&touchIrq, __ATOMIC_RELAXED)) {
                 if (retryMS) {
                     cancelContact();
                     retryMS=0;
-                    touchResult=0;
+                    __atomic_store_n(&touchResult, 0, __ATOMIC_RELAXED);
                 }
                 __atomic_store_n(&touchPendingIrq,0ULL,__ATOMIC_RELEASE);
                 if(!firstContactIrq) {firstRead=0;firstHeaderRetries=firstPayloadDrops=0;}
                 retry = false;
-                if (!touchInterruptDriven) IOSleep(1);
+                if (!__atomic_load_n(&touchInterruptDriven, __ATOMIC_ACQUIRE)) IOSleep(1);
                 continue;
             }
             // Match the controller driver's two-contact pre-read; extend for additional contacts.
             if(!firstRead)firstRead=mach_absolute_time();
             result = read(events, frame, 26);
             if (result) {retryTransfer(result,2);continue;}
-            touchEvents++;
-            touchHeader = little32(frame);
+            __atomic_add_fetch(&touchEvents, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&touchHeader, little32(frame), __ATOMIC_RELAXED);
             if (!checksum(frame, 8)) {
-                touchInvalid++;
-                ++marble_touch_retry_stats[0];++firstHeaderRetries;
+                __atomic_add_fetch(&touchInvalid, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&marble_touch_retry_stats[0], 1, __ATOMIC_RELAXED);++firstHeaderRetries;
                 if (firstHeaderRetries < 5) {
                     retry = true;
                     IOSleep(1);
@@ -468,7 +478,7 @@ struct Touch {
                 if (result) {retryTransfer(result,3);continue;}
                 cancelContact();
                 retryMS=0;
-                touchResult=0;
+                __atomic_store_n(&touchResult, 0, __ATOMIC_RELAXED);
                 retry=false;
                 __atomic_store_n(&touchPendingIrq,0ULL,__ATOMIC_RELEASE);
                 continue;
@@ -488,43 +498,54 @@ struct Touch {
             result = acknowledge(events);
             if (result) {retryTransfer(result,3);continue;}
             retryMS=0;
-            touchResult=0;
+            __atomic_store_n(&touchResult, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&touchPendingIrq,0ULL,__ATOMIC_RELEASE);
             if (valid) {
                 if(count && !contactDown) {
-                    ++marble_touch_retry_stats[4];
+                    __atomic_add_fetch(&marble_touch_retry_stats[4], 1, __ATOMIC_RELAXED);
                     native_marble_input_begin(firstContactIrq,firstRead,readEnded,firstHeaderRetries,firstPayloadDrops);
                 }
                 contactDown=count!=0;
-                touchFrames++;
+                __atomic_add_fetch(&touchFrames, 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&marbleLastTouch,readEnded,__ATOMIC_RELEASE);
                 if (&native_marble_vrr_kick && count) native_marble_vrr_kick();
                 if (&native_marble_cpu_touch_kick && count) native_marble_cpu_touch_kick();
                 native_touch_publish(count, frame + 8);
                 firstRead=firstContactIrq=0;firstHeaderRetries=firstPayloadDrops=0;
             } else {
-                touchInvalid++;
-                if(touchEvent) {++marble_touch_retry_stats[1];++firstPayloadDrops;}
-                else {++marble_touch_retry_stats[5];firstRead=firstContactIrq=0;firstHeaderRetries=firstPayloadDrops=0;}
+                __atomic_add_fetch(&touchInvalid, 1, __ATOMIC_RELAXED);
+                if(touchEvent) {__atomic_add_fetch(&marble_touch_retry_stats[1], 1, __ATOMIC_RELAXED);++firstPayloadDrops;}
+                else {__atomic_add_fetch(&marble_touch_retry_stats[5], 1, __ATOMIC_RELAXED);firstRead=firstContactIrq=0;firstHeaderRetries=firstPayloadDrops=0;}
             }
         }
     }
 };
 void worker(void *, wait_result_t) {
-    auto *touch = new Touch;
-    int result = touch ? touch->run() : GENI_ERR_IO;
-    native_touch_cancel();
-    if (touchPin) {
-        touchPin[2] &= ~1u;
-        touchPin[3] = 0;
-        __asm__ volatile("dsb sy" ::: "memory");
-        touchPin = nullptr;
+    int result = GENI_ERR_IO;
+    unsigned retries = 0;
+    for (;;) {
+        auto *touch = new Touch;
+        result = touch ? touch->run() : GENI_ERR_IO;
+        native_touch_cancel();
+        if (touchPin) {
+            touchPin[2] &= ~1u;
+            touchPin[3] = 0;
+            __asm__ volatile("dsb sy" ::: "memory");
+            touchPin = nullptr;
+        }
+        __atomic_store_n(&touchInterruptDriven, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&touchResult, result, __ATOMIC_RELEASE);
+        delete touch;
+        __atomic_add_fetch(&marble_touch_retry_stats[7], 1, __ATOMIC_RELAXED);
+        if (retries >= kTouchMaxRetries) break;
+        ++retries;
+        __atomic_add_fetch(&marble_touch_retry_stats[6], 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&touchStage, 4, __ATOMIC_RELEASE);
+        IOLog("MarbleTouch: stopped status=%d retry=%u/%u\n", result, retries, kTouchMaxRetries);
+        IOSleep(kTouchRetryBaseMS << (retries - 1));
     }
-    touchInterruptDriven = false;
-    touchResult = result;
-    touchStage = 4;
-    IOLog("MarbleTouch: stopped status=%d\n", result);
-    delete touch;
+    __atomic_store_n(&touchStage, 4, __ATOMIC_RELEASE);
+    IOLog("MarbleTouch: stopped status=%d retries=%u\n", result, retries);
     __atomic_store_n(&touchStarted, false, __ATOMIC_RELEASE);
 }
 }
@@ -534,22 +555,31 @@ extern "C" bool native_marble_touch_wake(uint32_t irq) {
 }
 extern "C" void native_marble_touch_start(void) {
     if (__atomic_exchange_n(&touchStarted, true, __ATOMIC_ACQUIRE)) return;
-    if (!touchStage) native_marble_input_profile_init();
-    touchResult = 0;
-    touchStage = 1;
+    if (!__atomic_load_n(&touchStage, __ATOMIC_ACQUIRE)) native_marble_input_profile_init();
+    __atomic_store_n(&touchResult, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&touchStage, 1, __ATOMIC_RELEASE);
     thread_t thread;
     kern_return_t result = kernel_thread_start(worker, nullptr, &thread);
     // HID starts touch only once during boot.
     if (result) result = kernel_thread_start(worker, nullptr, &thread);
     if (!result) thread_deallocate(thread);
     else {
-        touchResult = result;
-        touchStage = 4;
+        __atomic_store_n(&touchResult, result, __ATOMIC_RELEASE);
+        __atomic_store_n(&touchStage, 4, __ATOMIC_RELEASE);
         IOLog("MarbleTouch: thread start=%d\n", result);
         __atomic_store_n(&touchStarted, false, __ATOMIC_RELEASE);
     }
 }
 extern "C" void native_marble_touch_report(char *out, unsigned size) {
-    snprintf(out, size, "MarbleTouch stage=%u result=%d irq=%u events=%u frames=%u invalid=%u header=%08x interrupts=%u driven=%u",
-        touchStage, touchResult, touchIrq, touchEvents, touchFrames, touchInvalid, touchHeader, touchInterrupts, touchInterruptDriven);
+    unsigned long long retry[8];
+    for (unsigned i = 0; i < 8; ++i)
+        retry[i] = (unsigned long long)__atomic_load_n(&marble_touch_retry_stats[i], __ATOMIC_RELAXED);
+    snprintf(out, size, "MarbleTouch stage=%u result=%d irq=%u events=%u frames=%u invalid=%u header=%08x interrupts=%u driven=%u"
+        " retry=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+        __atomic_load_n(&touchStage, __ATOMIC_RELAXED), __atomic_load_n(&touchResult, __ATOMIC_RELAXED),
+        __atomic_load_n(&touchIrq, __ATOMIC_RELAXED), __atomic_load_n(&touchEvents, __ATOMIC_RELAXED),
+        __atomic_load_n(&touchFrames, __ATOMIC_RELAXED), __atomic_load_n(&touchInvalid, __ATOMIC_RELAXED),
+        __atomic_load_n(&touchHeader, __ATOMIC_RELAXED), __atomic_load_n(&touchInterrupts, __ATOMIC_RELAXED),
+        (unsigned)__atomic_load_n(&touchInterruptDriven, __ATOMIC_ACQUIRE),
+        retry[0], retry[1], retry[2], retry[3], retry[4], retry[5], retry[6], retry[7]);
 }
