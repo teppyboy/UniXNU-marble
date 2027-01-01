@@ -15,15 +15,15 @@
       "sealed": {
         "path": "ipsw/141-82131-106.sealed.dmg",
         "metadata": "ipsw/141-82131-106.sealed.json",
-        "sha256": "309614fd5b1158a8f17f59c8d5d6b1594739abb4d3dadd70c686bfd382246b9d",
+        "sha256": "9707eb858fd8a1564a29d2c6dab50cc8004fed4e49f027e0f5dab0c2096cebd3",
         "bytes": 10764681216,
         "source_sha256": "93ca6abf612997ad914c1c0485439c2b2023c3e95a82e2a942bfdae48a3d8566",
-        "root_hash": "46ed57af81c8711b8b565fddbda270abb428eb2630d4fc8bb9b823a8970e4756",
+        "root_hash": "7bc17991060b2ffc261318180ffea6166b7191bbb49216fcc8c0db32a8741019",
         "snapshot_name": "com.apple.os.update-1e8",
         "zero_extent": {
           "offset": 134217728,
           "length": 134217728,
-          "packed_sha256": "fc116d001e37c664efdc077486978f42b6777226d81fd20c30750bfc27346127"
+          "packed_sha256": "95eecd80b9f8edd9a0fed2b9c04c700b89920496f51d38731badb5b8ae6463b1"
         }
       }
     },
