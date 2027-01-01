@@ -28,7 +28,6 @@ import hashlib
 import os
 import stat
 import struct
-import sys
 import unicodedata
 import zlib
 
@@ -233,7 +232,6 @@ class Tree:
             recs = self.levels[lvl][i]
             if lvl > 0:
                 # the child pointers: the children's ids (virtual) or addresses (physical)
-                first_child = sum(len(n) for n in self.levels[lvl - 1][:0])
                 children_before = sum(len(self.levels[lvl][j]) for j in range(i))
                 recs = [(k, struct.pack('<Q', where[(lvl - 1, children_before + c)][1]))
                         for c, (k, _) in enumerate(recs)]
@@ -266,7 +264,7 @@ class Tree:
         struct.pack_into('<HHI', block, 32, flags, level, len(recs))
         struct.pack_into('<HHHHHHHH', block, 40, 0, toc_len, koff, free, BTOFF_INVALID, 0, BTOFF_INVALID, 0)
         if is_root:
-            ks, vs = self.fixed if fixed else (0, 0)
+            ks, vs = self.fixed or (0, 0)
             lk, lv = (ks, vs) if fixed else (longest_k, longest_v)
             struct.pack_into('<IIIIIIQQ', block, BS - 40, self.tree_flags, BS, ks, vs, lk, lv,
                              len(self.records), self.node_count())
@@ -331,8 +329,10 @@ class Volume:
         files = [node for node, parent in self.items if stat.S_ISREG(node.mode)]
         for node in files:
             node.size = os.path.getsize(node.source)
-        forks = iter(())
+        forks, pool, spool = iter(()), None, self.spool
         if self.compress:
+            if spool is None:
+                raise ValueError('a compressed volume needs a spool file')
             # compressed by as many processes as there are processors, taken in the files' order
             pool = concurrent.futures.ProcessPoolExecutor()
             forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)],
@@ -342,18 +342,18 @@ class Volume:
                 continue
             if self.compress and not self.is_plain(node):
                 kind, rsrc = next(forks)
-                if kind == 'inline':
+                if rsrc is not None and kind == 'inline':
                     self.inline[node.oid] = struct.pack('<IIQ', DECMPFS_MAGIC, DECMPFS_ZLIB_ATTR, node.size) + rsrc
                     continue
-                if kind == 'rsrc':
+                if rsrc is not None and spool is not None and kind == 'rsrc':
                     sid = self.new_oid()
-                    self.spool.seek(0, 2)
-                    self.data[sid] = ('spool', self.spool.tell(), len(rsrc))
-                    self.spool.write(rsrc)
+                    spool.seek(0, 2)
+                    self.data[sid] = ('spool', spool.tell(), len(rsrc))
+                    spool.write(rsrc)
                     self.decmpfs[node.oid] = (struct.pack('<IIQ', DECMPFS_MAGIC, DECMPFS_ZLIB_RSRC, node.size), sid)
                     continue
             self.data[node.oid] = ('file', node.source, node.size)
-        if self.compress:
+        if pool is not None:
             pool.shutdown()
 
     def is_plain(self, node):
@@ -376,7 +376,7 @@ class Volume:
         self.counts = {'files': 0, 'dirs': 0, 'symlinks': 0}
         t = self.when
         children = {ROOT_DIR_INO: 0}
-        for node, parent in self.items:
+        for _, parent in self.items:
             children[parent] = children.get(parent, 0) + 1
 
         def inode(oid, parent, node_mode, uid, gid, name, nchild_or_link, internal, bsd_flags=0,
@@ -716,7 +716,7 @@ class Container:
             for b, d in fs_blocks.items():
                 put(b, d)
             omap_recs = [(struct.pack('<QQ', o, XID), struct.pack('<IIQ', 0, BS, a))
-                         for o, a in zip(v.fs_oids, v.fs_addrs)]
+                         for o, a in zip(v.fs_oids, v.fs_addrs, strict=True)]
             v.omap_tree.plan(omap_recs)
             for b, d in v.omap_tree.build(v.omap_addrs, v.omap_addrs).items():
                 put(b, d)
@@ -910,7 +910,7 @@ class Container:
                 f.seek(bno * BS)
                 f.write(blocks[bno])
             for v in self.vols:
-                for sid, (start, n) in sorted(v.extents.items(), key=lambda e: e[1][0]):
+                for sid, (start, _) in sorted(v.extents.items(), key=lambda e: e[1][0]):
                     kind, where, size = v.data[sid]
                     f.seek(start * BS)
                     if kind == 'file':
@@ -929,7 +929,7 @@ class Container:
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap = argparse.ArgumentParser(description='Build an APFS container from directories.')
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('-z', '--compress', action='store_true', help='zlib in the resource fork where it saves space')
     ap.add_argument('--plain', action='append', default=[], help='with -z: never compress what is under this directory')
