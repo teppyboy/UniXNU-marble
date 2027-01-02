@@ -64,7 +64,8 @@ class BuildParsing(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, patch.object(build, 'runtime', Path(root)), \
                 patch.object(build.subprocess, 'run') as run:
             for suffix in ('', '\nCDHash=bad'):
-                run.side_effect = [Mock(stderr=old), Mock(stdout=b''), None, None,
-                                   Mock(stderr='Page size=16384' + suffix)]
+                run.side_effect = [Mock(returncode=0, stderr=old), Mock(returncode=0, stdout=b''),
+                                   Mock(returncode=0), Mock(returncode=0),
+                                   Mock(returncode=0, stderr='Page size=16384' + suffix)]
                 with self.assertRaisesRegex(RuntimeError, 'CDHash.*addon'):
                     build.resign_addon_binaries(files, {}, 16384)
