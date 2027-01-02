@@ -109,10 +109,16 @@ def sign_16k(path: Path, identifier: str, entitlements: Path | None = None) -> s
         '--digest-algorithm', 'sha256', '--identifier', identifier,
     ]
     if entitlements is not None:
-        cmd += ['--entitlements', str(entitlements)]
+        cmd += ['--entitlements', str(entitlements), '--generate-entitlement-der']
     cmd.append(str(path))
     run(cmd)
     run(['codesign', '--verify', '--strict', str(path)])
+    if entitlements is not None:
+        signed_bytes = path.read_bytes()
+        is_exec = (len(signed_bytes) >= 16 and signed_bytes[:4] == b'\xcf\xfa\xed\xfe'
+                   and int.from_bytes(signed_bytes[12:16], 'little') == 2)
+        if is_exec and (b'\xfa\xde\x71\x71' not in signed_bytes or b'\xfa\xde\x71\x72' not in signed_bytes):
+            raise RuntimeError(f'Missing XML/DER entitlements after signing {path}')
     detail = subprocess.run(['codesign', '--display', '--verbose=4', str(path)],
                             check=True, capture_output=True, text=True).stderr
     m = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.MULTILINE)
@@ -125,12 +131,32 @@ def resign_preserving_entitlements(path: Path, fallback_id: str) -> str:
     """Re-sign a Mach-O at 16 KiB pages while preserving its existing entitlements."""
     with tempfile.TemporaryDirectory(prefix='ent-') as td:
         tmp = Path(td)
-        # Inspect entitlements via ldid -e (handles ad-hoc Mach-Os without CMS).
-        ent_out = subprocess.run(['ldid', '-e', str(path)], capture_output=True).stdout
+        raw = path.read_bytes()
+        had_ent = b'\xfa\xde\x71\x71' in raw or b'\xfa\xde\x71\x72' in raw
+        ent_out = b''
+        cs = subprocess.run(
+            ['codesign', '-d', '--entitlements', '-', '--xml', str(path)],
+            capture_output=True,
+        )
+        if cs.returncode == 0 and b'<plist' in cs.stdout:
+            ent_out = cs.stdout
+        elif had_ent:
+            # Fallback to extracting the embedded XML entitlements blob directly.
+            idx = raw.find(b'\xfa\xde\x71\x71')
+            if idx >= 0 and idx + 8 <= len(raw):
+                blen = int.from_bytes(raw[idx + 4:idx + 8], 'big')
+                if 8 < blen <= len(raw) - idx:
+                    cand = raw[idx + 8:idx + blen]
+                    if b'<plist' in cand:
+                        ent_out = cand
+        if had_ent and b'<plist' not in ent_out:
+            raise RuntimeError(f'Failed to extract existing entitlements from {path} (codesign rc={cs.returncode})')
         ent_file = None
         if ent_out.strip().startswith(b'<?xml') or b'<plist' in ent_out:
-            ent_file = tmp / 'ent.plist'
-            ent_file.write_bytes(ent_out)
+            ent_obj = plistlib.loads(ent_out)
+            if isinstance(ent_obj, dict) and ent_obj:
+                ent_file = tmp / 'ent.plist'
+                ent_file.write_bytes(ent_out)
         # Preserve existing identifier if present.
         ident = fallback_id
         d = subprocess.run(['codesign', '--display', '--verbose=2', str(path)],
