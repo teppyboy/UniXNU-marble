@@ -58,17 +58,28 @@ static inline uint32_t marble_epss_read_vote(volatile uint32_t *base, unsigned d
     return marble_epss_domain_regs(base, domain)[kEpssPerfStateOff / 4u];
 }
 
+static inline void marble_epss_write_vote_masked(volatile uint32_t *base, unsigned domain,
+                                                 uint32_t dcvs_ctrl, unsigned cpu_count,
+                                                 uint32_t core_mask, uint32_t state)
+{
+    if (!base || domain >= 3u) return;
+    volatile uint32_t *perf = &marble_epss_domain_regs(base, domain)[kEpssPerfStateOff / 4u];
+    if (dcvs_ctrl & 1u) {
+        for (unsigned c = 0u; c < cpu_count; ++c) {
+            if (core_mask & (1u << c))
+                perf[c] = state;
+        }
+    } else if (core_mask) {
+        *perf = state;
+    }
+}
+
 static inline void marble_epss_write_vote(volatile uint32_t *base, unsigned domain,
                                           uint32_t dcvs_ctrl, unsigned cpu_count,
                                           uint32_t state)
 {
-    if (!base || domain >= 3u) return;
-    volatile uint32_t *perf = &marble_epss_domain_regs(base, domain)[kEpssPerfStateOff / 4u];
-    *perf = state;
-    if (dcvs_ctrl & 1u) {
-        for (unsigned c = 1u; c < cpu_count; ++c)
-            perf[c] = state;
-    }
+    const uint32_t mask = cpu_count >= 32u ? 0xffffffffu : ((1u << cpu_count) - 1u);
+    marble_epss_write_vote_masked(base, domain, dcvs_ctrl, cpu_count, mask, state);
 }
 
 struct MarbleEpssSample {

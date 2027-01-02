@@ -97,6 +97,8 @@ volatile int32_t marble_thermal_now[5] = {
     MARBLE_THERM_NONE, MARBLE_THERM_NONE, MARBLE_THERM_NONE,
     MARBLE_THERM_NONE, MARBLE_THERM_NONE
 };
+// All 32 raw SM7475 TSENS v2 channels (tsens0 ch 0..15, tsens1 ch 0..15) in mC.
+volatile int32_t marble_tsens_zones[32];
 // [0..2] cpu d0/d1/d2 mC, [3] gpu mC, [4] ddr mC, [5] mem_thermal_active,
 // [6..8] cap_khz[0..2], [9..11] lmh_clip_cnt[0..2],
 // [12] e_floor_khz, [13] bright_quiet, [14] l3_quiet, [15] tsens_ticks,
@@ -108,6 +110,7 @@ volatile uint32_t marble_cpu_thermal_safety_diag[8];
 }
 
 static const unsigned kDomainCpuCount[3] = {4, 3, 1};
+static unsigned gRuntimeUsbMode = 3;
 struct DomainLevels {
     unsigned count;
     uint8_t index[40];
@@ -193,7 +196,11 @@ static void epssDelayUs(void *, unsigned usec)
 
 static void writeDomainPerf(volatile uint32_t *base, unsigned domain, unsigned state)
 {
-    marble_epss_write_vote(base, domain, domainDcvsCtrl[domain], kDomainCpuCount[domain], state);
+    uint32_t mask = (1u << kDomainCpuCount[domain]) - 1u;
+    // Resident USB mode 3 keeps CPU 1 owned by UEFI firmware; do not vote on its per-core EPSS lane.
+    if (domain == 0 && gRuntimeUsbMode == 3)
+        mask &= ~(1u << 1);
+    marble_epss_write_vote_masked(base, domain, domainDcvsCtrl[domain], kDomainCpuCount[domain], mask, state);
 }
 
 static unsigned readDomainStateKHz(unsigned domain)
@@ -513,6 +520,11 @@ static int32_t readTsensSensor(unsigned ctrlIdx, unsigned sensor)
 static void sampleTsens()
 {
     if (!gTsens.ready) return;
+    for (unsigned c = 0; c < 2; ++c) {
+        for (unsigned s = 0; s < 16; ++s) {
+            __atomic_store_n(&marble_tsens_zones[c * 16 + s], readTsensSensor(c, s), __ATOMIC_RELAXED);
+        }
+    }
     // Exact SM7475 channel mapping from marble_live.dts:
     //   d0 (Silver A510): tsens1 ch 1..4
     //   d1 (Gold A710):   tsens0 ch 5..10
@@ -1257,6 +1269,7 @@ static void governorThread(void *, wait_result_t)
 
 extern "C" void native_marble_cpu_start(void) {
     if (__atomic_load_n(&votesReady, __ATOMIC_ACQUIRE)) return;
+    PE_parse_boot_argn("rootstage-runtime-usb", &gRuntimeUsbMode, sizeof(gRuntimeUsbMode));
     auto *memory = IODeviceMemory::withRange(0x17d90000, 0x4000);
     auto *mapping = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     OSSafeReleaseNULL(memory);
