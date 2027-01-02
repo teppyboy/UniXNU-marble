@@ -46,4 +46,9 @@ jobs=$(sysctl -n hw.ncpu)
     make -j "$jobs"
 ) > "$build/dash.log" 2>&1
 
-printf '%s\n' "$build/dropbear-2025.89/dropbear" "$build/dash-0.5.12/src/dash"
+(
+    xcrun --sdk iphoneos clang -target "$target" -O2 -g0 -Wall -Wextra -Werror \
+        "$device/package/tools/marble_ssh_shell.c" -o "$build/marble-ssh-shell"
+) > "$build/shell-launcher.log" 2>&1
+
+printf '%s\n' "$build/dropbear-2025.89/dropbear" "$build/dash-0.5.12/src/dash" "$build/marble-ssh-shell"

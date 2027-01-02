@@ -35,11 +35,13 @@ def install_ssh(files, cache, hashes):
     subprocess.run(['ssh-keygen', '-lf', public], check=True, stdout=subprocess.DEVNULL)
     builder = DEVICE / 'scripts/build_marble_ssh.sh'
     patch = DEVICE / 'patches/dropbear-2025.89-marble.patch'
+    launcher_src = DEVICE / 'package/tools/marble_ssh_shell.c'
     archives = [source / 'dropbear.tar.bz2', source / 'dash.tar.gz']
-    version = hashlib.sha256((IOS_TARGET + ''.join(map(digest, [builder, patch, *archives]))).encode()).hexdigest()
+    version = hashlib.sha256((IOS_TARGET + ''.join(map(digest, [builder, patch, launcher_src, *archives]))).encode()).hexdigest()
     build = BUILD / 'ssh' / version
     programs = {'marble-dropbear': build / 'dropbear-2025.89/dropbear',
-                'marble-ssh-shell': build / 'dash-0.5.12/src/dash'}
+                'marble-ssh-dash': build / 'dash-0.5.12/src/dash',
+                'marble-ssh-shell': build / 'marble-ssh-shell'}
     if not all(p.is_file() for p in programs.values()):
         if build.exists():
             shutil.rmtree(build)
