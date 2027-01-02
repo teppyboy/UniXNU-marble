@@ -127,6 +127,21 @@ def encode_registry(features: Sequence[OverlayFeature], files: Mapping[str, tupl
     return MAGIC + struct.pack('<IIQ', VERSION, len(ordered), 24 + len(body)) + body
 
 
+def effective_mounts(features: Sequence[OverlayFeature]) -> tuple[OverlayMount, ...]:
+    """Deduplicate identical (source, target, union) mounts shared across features."""
+    seen: dict[tuple[str, str, bool], OverlayMount] = {}
+    for f in sorted(features, key=lambda item: (item.priority, item.id)):
+        for m in f.mounts:
+            key = (m.source, m.target, m.union)
+            previous = seen.get(key)
+            if previous is None:
+                seen[key] = m
+            elif previous.probes != m.probes:
+                probes = tuple(dict.fromkeys((*previous.probes, *m.probes)))[:MAX_PROBES]
+                seen[key] = OverlayMount(previous.source, previous.target, previous.union, probes)
+    return tuple(seen.values())
+
+
 def feature_compressed_sizes(features: Sequence[OverlayFeature],
                              files: Mapping[str, tuple[int, bytes]]) -> dict[str, int]:
     """Compute compressed NGPUADD2 byte footprint per feature."""
@@ -194,7 +209,7 @@ def default_marble_features() -> tuple[OverlayFeature, ...]:
                 OverlayMount('bluetooth-lib', '/usr/lib', union=True, probes=('/usr/lib/QcaBTType0.dylib',)),
                 OverlayMount('bluetooth-bin', '/usr/sbin', union=True, probes=('/usr/sbin/QcaBluetooth.runtime',)),
             ),
-            requires=('gpu', 'wifi'),
+            requires=('gpu',),
         ),
         OverlayFeature(
             id='appsync', priority=50, arg_name='appsync', arg_value=1,
@@ -202,6 +217,14 @@ def default_marble_features() -> tuple[OverlayFeature, ...]:
             mounts=(
                 OverlayMount('appsync/lib', '/usr/lib', union=True, probes=('/usr/lib/UniXNUAppSync.dylib',)),
                 OverlayMount('appsync/libexec', '/usr/libexec', union=True, probes=('/usr/libexec/unixnu-appinst',)),
+                OverlayMount('appsync/helper',
+                             '/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+                             'com.apple.MobileInstallationHelperService.xpc',
+                             union=True,
+                             probes=('/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/'
+                                     'com.apple.MobileInstallationHelperService.xpc/UniXNUAppSync.runtime',)),
+                OverlayMount('appsync/coreservices', '/System/Library/CoreServices', union=True,
+                             probes=('/System/Library/CoreServices/SpringBoard.app/UniXNUAppSync.runtime',)),
             ),
             requires=('gpu',),
         ),
@@ -211,6 +234,14 @@ def default_marble_features() -> tuple[OverlayFeature, ...]:
             mounts=(
                 OverlayMount('appleauth-lib', '/usr/lib', union=True,
                              probes=('/usr/lib/libunixnu_apple_auth_store.dylib', '/usr/lib/libunixnu-ldid.dylib')),
+                # Daemons and their launchd jobs share the addon bin/ and xpc/
+                # trees with Wi-Fi; the kernel mounts them when either feature
+                # is enabled, so auth never depends on marble-wifi-service.
+                OverlayMount('bin', '/usr/libexec', union=True,
+                             probes=('/usr/libexec/unixnu-anisetted', '/usr/libexec/unixnu-nacd',
+                                     '/usr/libexec/unixnu-sapd')),
+                OverlayMount('xpc', '/System/Library/xpc', union=True,
+                             probes=('/System/Library/xpc/launchd.plist.sig',)),
             ),
             requires=('gpu',),
         ),
