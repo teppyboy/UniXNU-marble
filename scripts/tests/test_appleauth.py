@@ -250,8 +250,11 @@ class KernelPatchChecks(unittest.TestCase):
         self.assertTrue(patch.is_file())
         text = patch.read_text()
         for needle in ('libunixnu_apple_auth_store.dylib', 'ios-auth-compat', 'ios-store-compat',
-                       'in_sys_path', '"/System/"', '"/usr/"', '"/Applications/"', '"/.jbroot-"'):
+                       'in_sys_path', '"/System/"', '"/usr/"', '"/Applications/"', '"/.jbroot-"',
+                       'csvnode_get_blob(imgp->ip_vp', 'csblob_get_platform_binary(exec_blob)',
+                       'want_lib != NULL && platform_binary'):
             self.assertIn(needle, text)
+        self.assertGreaterEqual(text.count('csblob_get_platform_binary('), 3)
 
     def test_fairplay_pager_patch(self):
         patch = ROOT / 'patches/xnu-12377/fairplay-pager.patch'

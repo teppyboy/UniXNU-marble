@@ -6,15 +6,17 @@ Boot-args (!XNU_TARGET_OS_OSX):
   - ios-store-compat=1 (default; 0 disables): App Store, AMS, Installd, Passd, NE, Passwords
 
 exec_extract_strings safely merges DYLD_INSERT_LIBRARIES (colon-append) only when
-the executable matches an enabled allowlist rule and the target dylib exists as a
-regular file. __mac_syscall('AMFI', 90) grants dyld insertion policy bits (0xbfULL)
-only when csblob_get_platform_binary(blob) is true and csblob_get_identity(blob)
-matches an enabled rule's exact code-signing identity.
+the executable is a platform binary matching an enabled allowlist rule in a
+system path and the target dylib exists as a regular file.
+__mac_syscall('AMFI', 90) grants dyld insertion policy bits (0xbfULL) only when
+csblob_get_platform_binary(blob) is true and csblob_get_identity(blob) matches
+an enabled rule's exact code-signing identity.
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -6898,5 +6898,238 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6944,6 +6944,244 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
  	}
  
 +	/*
@@ -181,7 +183,13 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +			}
 +		}
 +#endif /* XNU_TARGET_OS_OSX */
-+		if (want_lib != NULL &&
++		/* Platform binaries only: an ad-hoc or user-signed executable that
++		 * happens to reuse an allowlisted basename must never receive the
++		 * compatibility dylib. */
++		struct cs_blob *exec_blob = imgp->ip_vp != NULL ?
++		    csvnode_get_blob(imgp->ip_vp, (off_t)imgp->ip_arch_offset) : NULL;
++		const bool platform_binary = csblob_get_platform_binary(exec_blob) != 0;
++		if (want_lib != NULL && platform_binary &&
 +		    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))) {
 +			vnode_t dvp = NULLVP;
 +			bool is_reg = false;
@@ -264,7 +272,7 @@ diff --git a/security/mac_base.c b/security/mac_base.c
  
  /*
   * define MB_DEBUG to display run-time debugging information
-@@ -1614,5 +1616,155 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+@@ -1614,6 +1616,156 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
  	}
  
  done:
@@ -420,3 +428,4 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +	}
  	return error;
  }
+ 
