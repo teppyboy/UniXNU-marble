@@ -58,6 +58,10 @@
 "title" = "UniXNU"
 "dram_size" = "0xb00000000"
 "panic_screen" = true
+"text_fixups" = [
+  "dasd,bcc68,c00200b4,a00e00b4",
+  "dyld_shared_cache_arm64e.30,1c84f74,001545f9,002545f9",
+]
 "kernel_args" = [
   "msgbuf=1048576",
   "cpus=7",
