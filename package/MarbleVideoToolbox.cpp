@@ -28,7 +28,7 @@ static bool grantVideoToolboxSandbox(void)
         IOService *svc = OSDynamicCast(IOService, obj);
         if (svc && strcmp(svc->getMetaClass()->getClassName(),
                           "AppleVideoToolboxParavirtualizationDriver") == 0) {
-            svc->setProperty("NativeSandboxGrantProcess", "airplayd,audiomxd,avconferenced,cameracaptured,mediaplaybackd,photosfaced,videocodecd");
+            svc->setProperty("NativeSandboxGrantProcess", "*");
             granted = true;
             break;
         }
@@ -43,5 +43,5 @@ extern "C" void qcom_iris_video_publish(void)
     const bool granted = !rc ? grantVideoToolboxSandbox() : false;
     native_vtpv_stats[0] = rc ? -1 : 1;
     native_vtpv_stats[1] = granted ? 1 : 0;
-    printf("[marble-video] vtpv attach rc=%d grant=%d\n", rc, granted ? 1 : 0);
+    IOLog("[marble-video] vtpv attach rc=%d grant=%d\n", rc, granted ? 1 : 0);
 }
