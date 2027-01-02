@@ -106,6 +106,33 @@ class BoardJobs(unittest.TestCase):
         self.assertEqual(si['StandardErrorPath'], '/dev/null')
         self.assertEqual(si['StandardOutPath'], '/dev/null')
 
+    def test_missing_daemon_executables_are_disabled(self):
+        stock = stock_jobs()
+        stock['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.cellularcertd.plist'] = {
+            'Label': 'com.apple.cellularcertd',
+            'ProgramArguments': ['/usr/local/bin/cellularcertd'],
+            'KeepAlive': {'Crashed': True},
+        }
+        stock['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.cryptexd.plist'] = {
+            'Label': 'com.apple.cryptexd',
+            'ProgramArguments': ['/System/Cryptexes/App/usr/libexec/cryptexd'],
+        }
+        stock['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.assetsd.plist'] = {
+            'Label': 'com.apple.assetsd',
+            'Program': '/usr/libexec/assetsd',
+        }
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / 'usr/libexec').mkdir(parents=True)
+            (Path(root) / 'usr/libexec/assetsd').write_bytes(SIGNED)
+            with patch.object(build, 'stock_launchd', return_value=stock), \
+                    patch.object(build, 'system', Path(root)):
+                cache = build.configure_jobs(plistlib.dumps(board_jobs()))
+        jobs = cache['LaunchDaemons']
+        self.assertTrue(jobs['/System/Library/LaunchDaemons/com.apple.cellularcertd.plist']['Disabled'])
+        self.assertNotIn('Disabled', jobs['/System/Library/LaunchDaemons/com.apple.cryptexd.plist'])
+        self.assertNotIn('Disabled', jobs['/System/Library/LaunchDaemons/com.apple.assetsd.plist'])
+        self.assertEqual(build.DISABLED_JOBS, ['com.apple.cellularcertd'])
+
 
 class FirstRuntime(unittest.TestCase):
     def test_unsigned_macho_finds_only_unsigned_board_binaries(self):

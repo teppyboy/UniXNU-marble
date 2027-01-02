@@ -342,7 +342,47 @@ APPLE_AUTH_MACHO = ('appleauth-lib/libunixnu_apple_auth_store.dylib',
                     'bin/unixnu-anisetted',
                     'bin/unixnu-nacd', 'bin/unixnu-sapd')
 
+# Cryptex volumes are mounted from signed archives at boot, so their daemons
+# resolve on device even though the extracted OS volume does not carry them.
+CRYPTEX_PREFIXES = ('/System/Cryptexes/',)
+# Board services are staged by the runtime addon, not the OS volume.
+BOARD_JOB_PREFIX = 'org.unixnu.'
+DISABLED_JOBS = []
+
+
+def job_program(job):
+    return job.get('Program') or (job.get('ProgramArguments') or [None])[0]
+
+
+def job_program_present(program):
+    """Return True when a LaunchDaemon executable ships on this image."""
+    if program.startswith(CRYPTEX_PREFIXES):
+        return True
+    return (system / program.lstrip('/')).exists()
+
+
+def disable_unrunnable_jobs(jobs):
+    """Disable LaunchDaemons whose executable is absent from the image.
+
+    launchd spawns MachServices jobs through /usr/libexec/xpcproxy, which
+    exits EX_CONFIG (78) before exec when the job's program is missing. A
+    KeepAlive job is then respawned every ThrottleInterval (10 s) forever.
+    Marking the job Disabled keeps its plist but stops the crash loop and lets
+    launchd report the Mach service as unavailable.
+    """
+    for job in sorted(jobs.values(), key=lambda item: str(item.get('Label'))):
+        label = str(job.get('Label', ''))
+        program = job_program(job)
+        if not program or job.get('Disabled') or label.startswith(BOARD_JOB_PREFIX):
+            continue
+        if job_program_present(program):
+            continue
+        job['Disabled'] = True
+        DISABLED_JOBS.append(label)
+
+
 def configure_jobs(data, bluetooth=False):
+    DISABLED_JOBS.clear()
     cache = stock_launchd()
     source = plistlib.loads(data)['LaunchDaemons']
     for label in BOARD_JOBS:
@@ -373,6 +413,7 @@ def configure_jobs(data, bluetooth=False):
         for field in ('StandardErrorPath', 'StandardOutPath'):
             if si_job.get(field) == '/tmp/servicesintelligenced.log':
                 si_job[field] = '/dev/null'
+    disable_unrunnable_jobs(jobs)
     return cache
 
 
@@ -744,7 +785,8 @@ def launchd_cache(files, info, bluetooth, added, bt_overrides=None):
                     '--detached', sig_path, path], check=True)
     files['xpc/'+sig_path.name] = (0o644, sig_path.read_bytes())
     return {'cdhash': boot['verified_cdhash'](path, sig_path),
-            'detached_signature_sha256': digest(sig_path)}
+            'detached_signature_sha256': digest(sig_path),
+            'disabled_jobs': sorted(DISABLED_JOBS)}
 
 
 def runtime_finish(files, info, compiler, bluetooth, added, bt_overrides=None):
