@@ -249,7 +249,8 @@ class KernelPatchChecks(unittest.TestCase):
         patch = ROOT / 'patches/xnu-12377/apple-auth-store-inject.patch'
         self.assertTrue(patch.is_file())
         text = patch.read_text()
-        for needle in ('libunixnu_apple_auth_store.dylib', 'ios-auth-compat', 'ios-store-compat'):
+        for needle in ('libunixnu_apple_auth_store.dylib', 'ios-auth-compat', 'ios-store-compat',
+                       'in_sys_path', '"/System/"', '"/usr/"', '"/Applications/"', '"/.jbroot-"'):
             self.assertIn(needle, text)
 
     def test_fairplay_pager_patch(self):
