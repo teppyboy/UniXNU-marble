@@ -31,7 +31,7 @@ volatile uint64_t marble_wake_deadline;
 extern _Bool native_marble_touch_wake(uint32_t);
 extern void armcpu_clear_virtual_timer_pending(void);
 extern int armcpu_spi_mask(uint32_t intid, _Bool masked);
-extern void native_marble_battery_wake(void) __attribute__((weak_import));
+extern void native_marble_battery_mark_wake(void) __attribute__((weak_import));
 static uint64_t wifi_hold_until;
 static unsigned wifi_batch_enabled;
 static unsigned retained_sleep_enabled;
@@ -316,9 +316,11 @@ void native_marble_retained_sleep(void *opaque)
         native_marble_cpu_l3_sleep(0);
         const uint64_t reason=marble_system_sleep[3];
         // PMIC PON aggregate (513) and the ADSP charger-PD IPCC (261) can carry
-        // a charger plug during suspend; refresh the battery service on wake.
-        if ((reason == 513 || reason == 261) && native_marble_battery_wake)
-            native_marble_battery_wake();
+        // a charger plug during suspend. Only set a lock-free pending flag here
+        // because IRQs are disabled and secondary CPUs are parked; MarbleBattery
+        // drains it from normal work-loop context after resume.
+        if ((reason == 513 || reason == 261) && native_marble_battery_mark_wake)
+            native_marble_battery_mark_wake();
         // The command is still pending while the XNU workers are parked.
         // Op 5, argument 1 pulses a key mask. Bit 1 is the side button.
         if (!wake_command) wake_command=native_resident_pending_wake_command();

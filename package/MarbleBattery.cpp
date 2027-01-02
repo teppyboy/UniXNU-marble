@@ -261,6 +261,11 @@ extern "C" void marble_battery_clear_lost(volatile int32_t stats[16])
     stats[10] = -1; // USB type unknown
 }
 
+extern "C" void native_marble_battery_mark_wake(void) {
+    // Lock-free: safe from ml_arm_sleep() while IRQs are masked and CPUs parked.
+    __atomic_store_n(&chargerWake, 1u, __ATOMIC_RELEASE);
+}
+
 extern "C" void native_marble_battery_wake(void) {
     __atomic_store_n(&chargerWake, 1u, __ATOMIC_RELEASE);
     IOSimpleLock *lock = __atomic_load_n(&gaugeLock, __ATOMIC_ACQUIRE);
@@ -864,6 +869,7 @@ class MarbleBattery : public IOPMPowerSource {
         MarbleBattery *self = OSDynamicCast(MarbleBattery, owner);
         if (!self || !self->wasUp) return;
         // Reuse the refresh timer. Notifications must never rearm XM work.
+        __atomic_store_n(&chargerWake, 0u, __ATOMIC_RELEASE);
         marble_battmgr_monitor(&self->bm, __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE));
         marble_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);

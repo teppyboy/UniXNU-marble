@@ -49,8 +49,9 @@ for call in ('self->setExternalConnected(false);', 'self->setIsCharging(false);'
              'self->setVoltage(0);', 'self->setAmperage(0);',
              'marble_battery_clear_lost(native_battery_stats);'):
     assert call in block, call
-assert 'native_marble_battery_wake' in battery
-assert 'native_marble_battery_wake' in sleep
+assert 'native_marble_battery_mark_wake' in battery
+assert 'native_marble_battery_mark_wake' in sleep
+assert 'native_marble_battery_wake' not in sleep
 
 start = battery.index('extern "C" void marble_battery_clear_lost(volatile int32_t stats[16])')
 end = battery.index('\n}', start) + 2
@@ -74,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix='marble-battery-lost-') as tmp:
                     str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
     subprocess.run([str(path / 'test')], check=True)
 
-# 6. Hot log fields and battery wake are wired in the retained-sleep loop.
+# 6. Hot log fields and lock-free battery wake mark are wired in the retained-sleep loop.
 assert 'retained_kernel_deadline' in sleep and 'marble_wake_deadline' in sleep
-assert 'native_marble_battery_wake' in sleep
+assert 'native_marble_battery_mark_wake' in sleep
 print('PASS: capture exports, thermal/zone logs, GPU fallback parity, GLINK-loss clearing')
