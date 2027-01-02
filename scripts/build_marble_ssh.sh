@@ -25,7 +25,9 @@ build=$(cd "$1" && pwd)
 tar -xjf "$dropbear_archive" -C "$build"
 tar -xzf "$dash_archive" -C "$build"
 target=$(cd "$(dirname "$0")" && python3 -c 'from target import IOS_TARGET; print(IOS_TARGET)')
-export CC="xcrun --sdk iphoneos clang -target $target"
+sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+cc=(xcrun --sdk iphoneos clang -target "$target" -isysroot "$sdk")
+export CC="${cc[*]}"
 jobs=$(sysctl -n hw.ncpu)
 
 (
@@ -46,4 +48,18 @@ jobs=$(sysctl -n hw.ncpu)
     make -j "$jobs"
 ) > "$build/dash.log" 2>&1
 
-printf '%s\n' "$build/dropbear-2025.89/dropbear" "$build/dash-0.5.12/src/dash"
+(
+    mkdir -p "$build/ssh-shell" "$build/sftp-server"
+    "${cc[@]}" -O2 -Wall -Wextra -Werror \
+        -o "$build/ssh-shell/marble-ssh-shell" \
+        "$device/package/ssh/MarbleSshShell.c"
+    "${cc[@]}" -O2 -Wall -Wextra -Werror \
+        -o "$build/sftp-server/sftp-server" \
+        "$device/package/ssh/MarbleSftpServer.c"
+) > "$build/ssh-utils.log" 2>&1
+
+printf '%s\n' \
+    "$build/dropbear-2025.89/dropbear" \
+    "$build/dash-0.5.12/src/dash" \
+    "$build/ssh-shell/marble-ssh-shell" \
+    "$build/sftp-server/sftp-server"

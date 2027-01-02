@@ -1,13 +1,14 @@
 --- /dev/null
 +++ b/localoptions.h
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,13 @@
 +#define DROPBEAR_SVR_PASSWORD_AUTH 0
 +#define DROPBEAR_SVR_PAM_AUTH 0
 +#define DROPBEAR_SVR_LOCALTCPFWD 0
 +#define DROPBEAR_SVR_REMOTETCPFWD 0
 +#define DROPBEAR_SVR_LOCALSTREAMFWD 0
 +#define DROPBEAR_SVR_AGENTFWD 0
-+#define DROPBEAR_SFTPSERVER 0
++#define DROPBEAR_SFTPSERVER 1
++#define SFTPSERVER_PATH "/usr/libexec/sftp-server"
 +#define DROPBEAR_RSA 0
 +#define DROPBEAR_ECDSA 0
 +#define ED25519_PRIV_FILENAME "/private/var/ngpu/marble-ssh-host-ed25519"

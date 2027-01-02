@@ -1,0 +1,6 @@
+# UniXNU-marble POSIX sh/dash profile (staged at /usr/libexec/marble-ssh/profile).
+export TERM=${TERM:-xterm-256color}
+export LANG=${LANG:-en_US.UTF-8}
+PS1='# '
+alias ll='ls -la'
+alias la='ls -A'

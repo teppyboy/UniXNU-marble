@@ -1,0 +1,20 @@
+# UniXNU-marble root zsh profile (staged at /usr/libexec/marble-ssh/.zshrc).
+# PATH and jbroot discovery are done by marble-ssh-shell before exec.
+export TERM=${TERM:-xterm-256color}
+export LANG=${LANG:-en_US.UTF-8}
+
+HISTFILE=/var/root/.zsh_history
+HISTSIZE=5000
+SAVEHIST=5000
+setopt APPEND_HISTORY INC_APPEND_HISTORY HIST_IGNORE_DUPS HIST_IGNORE_SPACE 2>/dev/null
+setopt AUTO_CD INTERACTIVE_COMMENTS NO_BEEP 2>/dev/null
+
+autoload -Uz compinit && compinit -u -d /var/root/.zcompdump 2>/dev/null
+zstyle ':completion:*' menu select 2>/dev/null
+autoload -Uz colors && colors 2>/dev/null
+setopt PROMPT_SUBST 2>/dev/null
+PROMPT='%F{cyan}%m%f:%F{yellow}%~%f %# '
+
+alias ll='ls -la'
+alias la='ls -A'
+alias crashes='ls -lat /var/mobile/Library/Logs/CrashReporter/*.ips 2>/dev/null | head'

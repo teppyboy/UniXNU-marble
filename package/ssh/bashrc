@@ -1,0 +1,9 @@
+# UniXNU-marble bash fallback profile (staged at /usr/libexec/marble-ssh/bashrc).
+export TERM=${TERM:-xterm-256color}
+export LANG=${LANG:-en_US.UTF-8}
+HISTFILE=/var/root/.bash_history
+HISTSIZE=5000
+HISTFILESIZE=5000
+PS1='\h:\w \u\$ '
+alias ll='ls -la'
+alias la='ls -A'

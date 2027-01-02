@@ -36,10 +36,16 @@ def install_ssh(files, cache, hashes):
     builder = DEVICE / 'scripts/build_marble_ssh.sh'
     patch = DEVICE / 'patches/dropbear-2025.89-marble.patch'
     archives = [source / 'dropbear.tar.bz2', source / 'dash.tar.gz']
-    version = hashlib.sha256((IOS_TARGET + ''.join(map(digest, [builder, patch, *archives]))).encode()).hexdigest()
+    ssh_sources = [DEVICE / 'package/ssh' / name for name in
+                   ('MarbleSshShell.c', 'MarbleSftpServer.c',
+                    'zshrc', 'zprofile', 'profile', 'bashrc')]
+    version = hashlib.sha256((IOS_TARGET + ''.join(map(
+        digest, [builder, patch, *archives, *ssh_sources]))).encode()).hexdigest()
     build = BUILD / 'ssh' / version
     programs = {'marble-dropbear': build / 'dropbear-2025.89/dropbear',
-                'marble-ssh-shell': build / 'dash-0.5.12/src/dash'}
+                'marble-ssh-shell': build / 'ssh-shell/marble-ssh-shell',
+                'marble-ssh-dash': build / 'dash-0.5.12/src/dash',
+                'sftp-server': build / 'sftp-server/sftp-server'}
     if not all(p.is_file() for p in programs.values()):
         if build.exists():
             shutil.rmtree(build)
@@ -50,6 +56,10 @@ def install_ssh(files, cache, hashes):
             _sign_runtime_binary(path, 'org.unixnu.' + name)))
         files['bin/' + name] = (0o755, path.read_bytes())
     files['bin/marble-ssh-keys/authorized_keys'] = (0o600, (key + '\n').encode())
+    for source_name, staged_name in (('zshrc', '.zshrc'), ('zprofile', '.zprofile'),
+                                     ('profile', 'profile'), ('bashrc', 'bashrc')):
+        files['bin/marble-ssh/' + staged_name] = (
+            0o644, (DEVICE / 'package/ssh' / source_name).read_bytes())
     label = 'org.unixnu.marble.ssh'
     job = dict(Label=label, UserName='root', GroupName='wheel', RunAtLoad=True,
                KeepAlive=True, ThrottleInterval=10, ProcessType='Interactive',

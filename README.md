@@ -63,8 +63,11 @@ Add `mi-pps=1` to `board.toml` to enable Xiaomi wall-charger authentication (off
 
 When `outputs/UniXNU_marble/inputs/ssh/` contains `id_ed25519.pub`, `dropbear.tar.bz2`, and `dash.tar.gz`, the build installs key-only LAN SSH (`dropbear` on port `2222`; private keys stay on the host). No Liter8 SSH/sshrd scripts are used.
 
+`/usr/libexec/marble-ssh-shell` resolves the active rootless `/var/jb` or unique RootHide `.jbroot-*` at runtime, puts the jbroot tools on `PATH`, and starts jbroot `zsh` (then `bash`, then the bundled dash fallback) with a root profile. A minimal in-tree `sftp-server` is installed at `/usr/libexec/sftp-server`, so `sftp` and modern `scp` (SFTP mode) work alongside `ssh host <cmd>`.
+
 ```sh
 ssh -i outputs/UniXNU_marble/inputs/ssh/id_ed25519 -p 2222 root@"<device IP>"
+scp -i outputs/UniXNU_marble/inputs/ssh/id_ed25519 -P 2222 local.txt root@"<device IP>":/var/root/
 ```
 
 Use `./marble debug` to inspect live logs.
