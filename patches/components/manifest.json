@@ -92,8 +92,8 @@
     "base": "fa528145aee3073c47533d74ea260eb2818b6b63",
     "source": "shared/sources/QcaBluetooth",
     "files": 43,
-    "index_sha256": "49a19f41ccecbc6dea033058ad1ef30e402d4d2da86e5e0ae9a37fec4438db65",
-    "sha256": "ec75212ec262c54dd3e18a40ce028c035a030ecf2af3227c8195a74c103af914"
+    "index_sha256": "ae9f8c17581c5e894965dcc1ec6b021d92df76cf203f967869e556cfd60a0393",
+    "sha256": "4f1853398052c4e0dcca36072087eaa81b09bc02f7dbc3578376ec7ce2760ef6"
   },
   "QcomGeniSpi": {
     "url": "https://github.com/UniXNU/QcomGeniSpi.git",

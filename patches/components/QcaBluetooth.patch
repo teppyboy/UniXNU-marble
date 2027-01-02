@@ -68,7 +68,7 @@ index 4a2128f7c61076d3054e62499ff853ec76d02833..07729c225c3a2e8d52b256ca9ed81d8e
  }
  #endif
 diff --git a/src/qbt_core.c b/src/qbt_core.c
-index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d134788b65746 100644
+index 395718d99aa29cd376e7c077b121dced68b95e2b..a71aa3379088fd699cbe1b5975cdabe25047aae7 100644
 --- a/src/qbt_core.c
 +++ b/src/qbt_core.c
 @@ -6,7 +6,7 @@
@@ -139,7 +139,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
          if (start) q->trace_command_length = 0;
          else if (type && q->trace_command_length < sizeof(q->trace_command))
              q->trace_command[q->trace_command_length++] = p[i];
-@@ -135,16 +151,206 @@ static size_t tx_advance(struct qbt_tx_frame *f, const uint8_t *p, size_t n,
+@@ -135,16 +151,217 @@ static size_t tx_advance(struct qbt_tx_frame *f, const uint8_t *p, size_t n,
      }
      return i;
  }
@@ -284,7 +284,17 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
 +            ((phys == 1 || phys == 4) && length == 8 && q->tx[tx_index(q, 7)] == 1) ||
 +            (phys == 5 && length == 13 &&
 +             (q->tx[tx_index(q, 7)] == 1 || q->tx[tx_index(q, 12)] == 1));
++    } else if (opcode == 0x200b && length == 7) {
++        /* Legacy scan parameters carry scan type at +0 and filter policy at +6. */
++        if ((q->classic_inquiry_active || q->discoverable) &&
++            q->tx[tx_index(q, 10)] == 0 && q->tx[tx_index(q, 4)] == 0)
++            q->tx[tx_index(q, 4)] = 1;
++        q->scan_params_pending = true;
++        q->scan_pending_active = q->tx[tx_index(q, 4)] == 1;
 +    } else if (opcode == 0x2042 && length == 6 && q->scan_active &&
++               q->tx[tx_index(q, 4)] == 1 && q->tx[tx_index(q, 5)] == 1) {
++        q->tx[tx_index(q, 5)] = 0;
++    } else if (opcode == 0x200c && length == 2 && q->scan_active &&
 +               q->tx[tx_index(q, 4)] == 1 && q->tx[tx_index(q, 5)] == 1) {
 +        q->tx[tx_index(q, 5)] = 0;
 +    }
@@ -307,14 +317,15 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
 +        q->discoverable_pending = false;
 +    } else if (event[3] == 0x02 && event[4] == 0x04 && !event[5]) {
 +        q->classic_inquiry_active = false;
-+    } else if (event[3] == 0x41 && event[4] == 0x20 && q->scan_params_pending) {
++    } else if (((event[3] == 0x41 && event[4] == 0x20) ||
++                (event[3] == 0x0b && event[4] == 0x20)) && q->scan_params_pending) {
 +        if (!event[5])
 +            q->scan_active = q->scan_pending_active;
 +        q->scan_params_pending = false;
 +    } else if (event[3] == 0x05 && event[4] == 0x20 && !event[5]) {
 +        q->random_address_set = true;
 +    } else if (event[3] == 0x03 && event[4] == 0x0c && !event[5]) {
-+        q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
++        q->scan_params_pending = q->scan_pending_active = q->scan_active = q->classic_inquiry_active = false;
 +        q->discoverable_pending = q->discoverable = false;
 +        q->random_address_set = false;
 +    }
@@ -348,7 +359,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
      }
      if (q->waiting && !q->complete) {
          bool match = false;
-@@ -163,6 +369,8 @@ static void event(struct qbt *q) {
+@@ -163,6 +380,8 @@ static void event(struct qbt *q) {
      }
      if (q->service && !q->drop) {
          discovery_event(&q->stats.discovery, e, n);
@@ -357,7 +368,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
          q->forward[0] = 4; memcpy(q->forward + 1, e, n);
          q->forward_length = n + 1;
      } else q->stats.unmatched_events++;
-@@ -207,6 +415,8 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+@@ -207,6 +426,8 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
                  (q->header[2] | (unsigned)q->header[3] << 8) & (t == 5 ? 0x3fff : 0xffff);
              q->drop = q->drop || !q->service || (t == 2 &&
                  (q->header[0] | (unsigned)q->header[1] << 8) == 0x2edc);
@@ -366,7 +377,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
              if (t == 4) { memcpy(q->event, q->header, 2); q->event_length = 2; }
              else if (!q->drop) { q->forward[0] = t; memcpy(q->forward + 1, q->header, q->header_length); q->forward_length = q->header_length + 1; }
              if (!q->body && t == 4) event(q);
-@@ -226,21 +436,163 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+@@ -226,21 +447,163 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
      }
      q->stats.rx_bytes += i; (void)flush(q); return i;
  }
@@ -537,7 +548,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
      /* A control byte needs the UART clock as much as a packet does. */
      if (pending || q->control_length) {
          int e = clock_on(q);
-@@ -256,22 +608,32 @@ void qbt_step(struct qbt *q) {
+@@ -256,22 +619,32 @@ void qbt_step(struct qbt *q) {
          }
          control(q, WAKE_IND); q->retry_at = t + QBT_WAKE_RETRY; q->stats.wake_retries++;
      }
@@ -572,7 +583,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
              if (used) trace_tx(q, p, used, q->tx_frame);
              if(used)(void)tx_advance(&q->tx_frame,p,used,cmd?NULL:&q->stats.discovery);
              q->stats.tx_bytes += used;
-@@ -279,18 +641,21 @@ void qbt_step(struct qbt *q) {
+@@ -279,18 +652,21 @@ void qbt_step(struct qbt *q) {
              else { q->tx_head = (q->tx_head + (unsigned)used) % QBT_TX_CAPACITY; q->tx_length -= (unsigned)used; }
              if (used) q->idle_at = t + QBT_TX_IDLE;
          }
@@ -598,7 +609,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
                  q->stats.clock_reverts++;
                  int e = clock_on(q);
                  if (e) qbt_fail(q, e);
-@@ -304,17 +669,33 @@ uint64_t qbt_deadline(const struct qbt *q) {
+@@ -304,17 +680,33 @@ uint64_t qbt_deadline(const struct qbt *q) {
      /* Zero asks for another step at once, so it is given only while the UART takes bytes: after a refused write the
       * next attempt waits for write_retry_at. */
      if (q->control_length && !q->tx_frame.type && idle) return q->write_retry_at;
@@ -623,7 +634,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
          if(q->tx_frame.type){q->info.state=3;q->info.error=-ECANCELED;}
          q->drop = true;
 +        memset(q->page_timeouts, 0, sizeof(q->page_timeouts));
-+        q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
++        q->scan_params_pending = q->scan_pending_active = q->scan_active = q->classic_inquiry_active = false;
 +        q->discoverable_pending = q->discoverable = false;
 +        q->random_address_set = false;
          q->tx_head = q->tx_length = 0; q->forward_length = q->forward_offset = 0;
@@ -635,7 +646,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d1347
      }
  }
  void qbt_rx_wake(struct qbt *q) {
-@@ -350,7 +731,10 @@ int qbt_send_command(struct qbt *q, uint16_t op, const void *data, unsigned n) {
+@@ -350,7 +742,10 @@ int qbt_send_command(struct qbt *q, uint16_t op, const void *data, unsigned n) {
      q->command[0] = 1; q->command[1] = (uint8_t)op; q->command[2] = op >> 8; q->command[3] = (uint8_t)n;
      if (n) memcpy(q->command + 4, data, n);
      q->command_length = n + 4; q->command_offset = 0; q->stats.commands++;
@@ -1311,7 +1322,7 @@ index 0000000000000000000000000000000000000000..72de5f13852499c4314f0c608e444780
 +  return 0;
 +}
 diff --git a/tests/native_type0.c b/tests/native_type0.c
-index facd2f8e1f87d011e50525c40c7091627e93716a..1673e471f90f69940f4ebfa50aa0187c8735a8c6 100644
+index facd2f8e1f87d011e50525c40c7091627e93716a..09fb923adecba580230ab516b51fef01c1c56ceb 100644
 --- a/tests/native_type0.c
 +++ b/tests/native_type0.c
 @@ -6,7 +6,7 @@
@@ -1332,8 +1343,42 @@ index facd2f8e1f87d011e50525c40c7091627e93716a..1673e471f90f69940f4ebfa50aa0187c
      assert(observed.periodic_adv == s->periodic_adv && observed.periodic_sync == s->periodic_sync);
      assert(observed.count == s->adv_sets && s->adv_sets <= 6);
      assert(model_object[QBT_MODEL_MULTIPLE_ADV] == s->ext_adv);
+@@ -151,6 +151,33 @@ int main(int argc, char **argv)
+     publish();
+     assert(!observed.submit_calls && observed.advances == 1 && observed.status == 0);
+     assert(!state()->ext_adv && !state()->ext_scan && !state()->phy_2m);
++    assert(!observed.ext_adv && !observed.scan_hci && !observed.connection && !observed.count);
++    consistent(); ++cases;
++
++    /* WCN6855 extended scan commands present select the extended scan HCI path. */
++    reset(FULL_FEATURES, true);
++    publish();
++    assert(observed.submit_calls == 1 && observed.advances == 0);
++    response(0, 6);
++    assert(state()->ext_scan && observed.scan_hci && !observed.scan);
++    consistent(); ++cases;
++
++    /* Missing 0x2041/0x2042 keeps legacy scan commands selected. */
++    reset(FULL_FEATURES, true);
++    support(0x2041, false);
++    support(0x2042, false);
++    publish();
++    assert(observed.submit_calls == 1);
++    response(0, 6);
++    assert(!state()->ext_scan && !observed.scan_hci && !observed.scan);
++    consistent(); ++cases;
++
++    /* Advertising-set query is submitted only when extended advertising is supported. */
++    reset(FULL_FEATURES, true);
++    support(0x2035, false);
++    publish();
++    assert(!observed.submit_calls && observed.advances == 1 && !state()->ext_adv);
++    assert(!observed.ext_adv);
+     consistent(); ++cases;
+ 
+     for (unsigned kind = 0; kind < 2; ++kind) {
 diff --git a/tests/runtime.c b/tests/runtime.c
-index e771f5b8dc20227adfefb2a4f24fb3d7c45c9ec5..9cb1ce7ec843258c01184c1c5939aeec4bb745c7 100644
+index e771f5b8dc20227adfefb2a4f24fb3d7c45c9ec5..2077ff879ef5bb9e89f109b2f0cd4b7f57389a7f 100644
 --- a/tests/runtime.c
 +++ b/tests/runtime.c
 @@ -11,7 +11,7 @@ struct fixture {
@@ -1390,12 +1435,55 @@ index e771f5b8dc20227adfefb2a4f24fb3d7c45c9ec5..9cb1ce7ec843258c01184c1c5939aeec
      f->q->ops.trace_hci = NULL;
      assert(qbt_receive(f->q, status, sizeof(status)) == sizeof(status));
      assert(f->trace_rx == rx);
-@@ -355,4 +373,4 @@ static void refused_write(void){
+@@ -355,4 +373,47 @@ static void refused_write(void){
      qbt_get_stats(f->q,&stats);assert(stats.tx_refused==5);
      destroy(f);free(f);
  }
 -int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
-+int main(void){initialization();tlv_error_prompt();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
++static void send_command(struct fixture *f, const uint8_t *command, size_t length) {
++    for (size_t i = 0; i < length; i++) assert(!qbt_transmit(f->q, command + i, 1));
++    drive(f, 30);
++}
++/* Legacy 0x200b/0x200c scan state mirrors the extended 0x2041/0x2042 rewrites. */
++static void scan_state(void) {
++    struct fixture *f = calloc(1, sizeof(*f));
++    make(f, 3); assert(!boot(f)); qbt_set_service(f->q, true);
++    f->q->ops.controller_family = QBT_WCN6855;
++
++    f->q->classic_inquiry_active = true;
++    const uint8_t legacy_params[] = {1, 0x0b, 0x20, 7, 0, 0x10, 0, 0x10, 0, 0, 0};
++    send_command(f, legacy_params, sizeof(legacy_params));
++    assert(f->tx_frame[0] == 1 && f->tx_frame[1] == 0x0b && f->tx_frame[2] == 0x20);
++    assert(f->tx_frame[4] == 1);  /* passive scan upgraded for foreground discovery */
++    assert(f->q->scan_active && !f->q->scan_params_pending);
++
++    const uint8_t legacy_enable[] = {1, 0x0c, 0x20, 2, 1, 1};
++    send_command(f, legacy_enable, sizeof(legacy_enable));
++    assert(f->tx_frame[4] == 1 && f->tx_frame[5] == 0);  /* duplicate filter aged */
++
++    f->q->classic_inquiry_active = false;
++    const uint8_t passive_params[] = {1, 0x0b, 0x20, 7, 0, 0x10, 0, 0x10, 0, 0, 0};
++    send_command(f, passive_params, sizeof(passive_params));
++    assert(f->tx_frame[4] == 0);
++    assert(!f->q->scan_active && !f->q->scan_params_pending);
++    const uint8_t passive_enable[] = {1, 0x0c, 0x20, 2, 1, 1};
++    send_command(f, passive_enable, sizeof(passive_enable));
++    assert(f->tx_frame[5] == 1);  /* passive filtering preserved */
++
++    f->q->classic_inquiry_active = true;
++    const uint8_t ext_params[] = {1, 0x41, 0x20, 8, 0, 0, 1, 0, 0x10, 0, 0x10, 0};
++    send_command(f, ext_params, sizeof(ext_params));
++    assert(f->tx_frame[7] == 1);
++    assert(f->q->scan_active && !f->q->scan_params_pending);
++    const uint8_t ext_enable[] = {1, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0};
++    send_command(f, ext_enable, sizeof(ext_enable));
++    assert(f->tx_frame[4] == 1 && f->tx_frame[5] == 0);
++
++    qbt_set_service(f->q, false);
++    assert(!f->q->scan_active && !f->q->scan_params_pending && !f->q->scan_pending_active);
++    destroy(f); free(f);
++}
++int main(void){initialization();scan_state();tlv_error_prompt();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes, legacy/extended scan state and bounded discovery trace callbacks");}
 diff --git a/tools/build-bluetool.py b/tools/build-bluetool.py
 index cfd0d7f0a6875f299b5a6576548de88f524adcbb..2eccac061f4496e83d89bb62c06e9d4b00d819bc 100644
 --- a/tools/build-bluetool.py
@@ -1525,10 +1613,10 @@ index be498a70d086661792bceb48f4ad68a018c88b7d..304a7c88c13bc035793f2851444821bf
      signed=signature(daemon)
 diff --git a/tools/native_ios27_24c101.py b/tools/native_ios27_24c101.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514020fd5e4
+index 0000000000000000000000000000000000000000..23f9c7697bd5b7820173d0fac7f4cf5aa78e47e4
 --- /dev/null
 +++ b/tools/native_ios27_24c101.py
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,560 @@
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Version-locked native iOS 27.3.1 (24C101) Bluetooth routing and image metadata."""
 +import hashlib
@@ -1548,7 +1636,7 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +CAVE_END = 0x100bb0000
 +DESCRIPTORS = 0x100c31b30
 +DESCRIPTOR_COUNT = 0x118
-+SUPPORT_TABLE = 0x100cc28b4
++SUPPORT_TABLE = 0x100cc2948
 +SUPPORT_BYTES = 64
 +LE_FEATURES = 0x100cc2826
 +FACTORIES = (0x100518ae0, 0x10051a004, 0x10051a04c)
@@ -1561,12 +1649,18 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +ERRONEOUS_STATUS = 0x10033065c
 +ADDRESS_REFRESH = 0x1003ad0e8
 +ADDRESS_REFRESH_TARGET = 0x10038feac
++ADDRESS_INDEX = 0x100c4c006
++ADDRESS_ENTRIES = 0x100c4c007
 +ADV_ADDRESS_CACHED = 0x1000dec14
 +ADDRESS_FALLBACK = 0x1003ad210
 +ADDRESS_FINISH = 0x1003ad178
 +ADDRESS_RETURN = 0x1003ad18c
 +COMMAND_SUBMIT = 0x100065464
 +SET_RANDOM_ADDRESS = 0xa5
++SCAN_PARAMS_SUBMIT = 0x10008be3c
++SCAN_ENABLE_SUBMIT = 0x1000eb60c
++SCAN_ENABLE_RETURN = 0x1000eb610
++SCAN_ENABLE_NEXT = 0x1000eb79c
 +REGISTER = 0x10037d29c
 +REGISTERED_CHIP = 0x100c3363c
 +REGISTERED_CONTEXT = 0x100c40f38
@@ -1581,6 +1675,9 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +CALLBACKS = ((0x10037d410, 0x10037d434, 0x10037d4e0, 0x100c40f78),
 +             (0x10037d538, 0x10037d55c, 0x10037d5d0, 0x100c41128))
 +OPTIONAL_STEP = 0x10032f434
++OPTIONAL_SUPPORT_BIT = 0x100cc295a
++FEATURE_CALLBACKS = ((0, 0x10032fe88, 0x10032ff74, 0x10032ff84, 1),
++                     (1, 0x10032fcf0, 0x10032fe58, 0x10032fe68, 2))
 +CHAIN_NEXT = 0x1003dcf84
 +CHAIN_FAIL = 0x1003dd078
 +CHAIN_CONTEXT = 0x100c3f6f0
@@ -1621,6 +1718,12 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +    CACHE_PAST_RECV=0x100c51e60, CACHE_CODED_PHY=0x100c51f40, CACHE_PHY_2M=0x100c33df0,
 +    LEGACY_STEP=0x100a1e4da, ALL_STEP=0x100a1e46a, MODEL_MULTIPLE_ADV=0xa0,
 +    ADV_MODE=ADV_MODE, ADV_CAPACITY=ADV_CAPACITY, ID_ADV_SETS=0xd1)
++SETTER_DESTINATIONS = dict(SET_EXT_ADV=0x100c46100, SET_SPEC_ADV=0x100c460b9,
++    SET_ADV_HANDLES=0x100c411b0, SET_ENH_CONNECTION=0x100c46f7a,
++    SET_EXT_SCAN=0x100c4cca5, SET_EXT_SCAN_HCI=0x100c4cca7, SET_CODED_SCAN=0x100c4cca3,
++    SET_PERIODIC_ADV=0x100c46e30, SET_PERIODIC_SYNC=0x100c3b0b0)
++EXPECTED_SLOT_TARGETS = dict(periodic_sync='0x1004b21a0', adv_sets='0x1004d290c')
++VARIANT_STUB = 0x10000d940
 +BZERO = 0x1009176fc
 +PACIBSP = 0xd503237f
 +RET = 0xd65f03c0
@@ -1691,6 +1794,56 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +            raise ValueError('executable tail is not file-backed __TEXT')
 +        if self.stubs.get('_bzero') != BZERO:
 +            raise ValueError('bzero import differs')
++        self.validate_layout()
++
++    def validate_layout(self):
++        def require(site, actual, expected, what):
++            if actual != expected:
++                raise ValueError(f'{what} encoding differs at {site:#x}: {actual:#x} != {expected:#x}')
++        if SUPPORT_TABLE != 0x100cc2948:
++            raise ValueError('24C101 support table address differs')
++        require(0x100331ee4, self.word(0x100331ee4), adrp(0x100331ee4, 23, SUPPORT_TABLE & ~4095),
++                'supported-commands store ADRP')
++        require(0x100331ee8, self.word(0x100331ee8), add(23, 23, SUPPORT_TABLE & 4095),
++                'supported-commands store ADD')
++        require(0x100331eec, self.word(0x100331eec), 0xad010ee2, 'supported-commands upper store')
++        require(0x100331ef0, self.word(0x100331ef0), 0xad0006e0, 'supported-commands lower store')
++        for adrp_site, add_site, load_site in (
++                (0x10032e67c, 0x10032e680, 0x10032e684),
++                (0x1000655a0, 0x1000655a4, 0x1000655a8),
++                (0x1000fa520, 0x1000fa524, 0x1000fa528)):
++            require(adrp_site, self.word(adrp_site), adrp(adrp_site, 10, SUPPORT_TABLE & ~4095),
++                    'supported-commands load ADRP')
++            require(add_site, self.word(add_site), add(10, 10, SUPPORT_TABLE & 4095),
++                    'supported-commands load ADD')
++            require(load_site, self.word(load_site), 0x38696949, 'supported-commands load')
++        require(0x10031e6a0, self.word(0x10031e6a0), adrp(0x10031e6a0, 9, LE_FEATURES & ~4095),
++                'LE-features store ADRP')
++        require(0x10031e6a4, self.word(0x10031e6a4), add(9, 9, LE_FEATURES & 4095),
++                'LE-features store ADD')
++        require(0x10031e6a8, self.word(0x10031e6a8), 0xf9000928, 'LE-features upper store')
++        require(0x10031e6ac, self.word(0x10031e6ac), 0x3d800120, 'LE-features lower store')
++        require(0x10006c130, self.word(0x10006c130), 0x7104601f, 'descriptor count check')
++        require(0x10006c144, self.word(0x10006c144), adrp(0x10006c144, 9, DESCRIPTORS & ~4095),
++                'descriptor lookup ADRP')
++        require(0x10006c148, self.word(0x10006c148), add(9, 9, DESCRIPTORS & 4095),
++                'descriptor lookup ADD')
++        require(0x10006c14c, self.word(0x10006c14c), 0x8b080120, 'descriptor lookup add')
++        require(ADDRESS_REFRESH, self.word(ADDRESS_REFRESH),
++                branch(ADDRESS_REFRESH, ADDRESS_REFRESH_TARGET, True), 'address refresh call')
++        require(ADDRESS_REFRESH + 4, self.word(ADDRESS_REFRESH + 4), 0x39400268,
++                'address refresh flag load')
++        require(0x10008be38, self.word(0x10008be38), mov_w(0, 0xab), 'legacy scan params descriptor')
++        require(SCAN_PARAMS_SUBMIT, self.word(SCAN_PARAMS_SUBMIT),
++                branch(SCAN_PARAMS_SUBMIT, COMMAND_SUBMIT, True), 'legacy scan params submit')
++        require(0x1000eb5e0, self.word(0x1000eb5e0), mov_w(0, 0xd8), 'extended scan enable descriptor')
++        require(0x1000eb5e4, self.word(0x1000eb5e4), branch(0x1000eb5e4, SCAN_ENABLE_SUBMIT, False),
++                'extended scan enable submit branch')
++        require(0x1000eb608, self.word(0x1000eb608), mov_w(0, 0xac), 'legacy scan enable descriptor')
++        require(SCAN_ENABLE_SUBMIT, self.word(SCAN_ENABLE_SUBMIT),
++                branch(SCAN_ENABLE_SUBMIT, COMMAND_SUBMIT, True), 'scan enable submit')
++        require(SCAN_ENABLE_RETURN, self.word(SCAN_ENABLE_RETURN),
++                branch(SCAN_ENABLE_RETURN, SCAN_ENABLE_NEXT, False), 'scan enable return branch')
 +
 +    def chained_fixups(self):
 +        at = 32
@@ -1812,6 +1965,33 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +        self.put(ADV_ADDRESS_CACHED, [0xd503201f], [0x54000320])
 +        self.put(ADDRESS_FALLBACK, [branch(ADDRESS_FALLBACK, ADDRESS_FINISH)],
 +                 [branch(ADDRESS_FALLBACK, ADDRESS_RETURN)])
++        # A scan enable with a random own address must be queued after 0x2005
++        # Set Random Address. Submit the current per-set address first through
++        # the native command queue, then continue the original scan enable call.
++        start = self.cursor
++        skip = start + 15 * 4
++        entry = self.emit('scan_enable_guard', [
++            0xd10103ff,  # sub sp, sp, #0x40
++            0xa90207e0,  # stp x0, x1, [sp, #0x20]
++            lambda pc: adrp(pc, 8, ADDRESS_INDEX & ~4095),
++            memory(0x39400000, 9, 8, ADDRESS_INDEX & 4095, 1),
++            0xd37df12a,  # lsl x10, x9, #3
++            0xcb09014a,  # sub x10, x10, x9
++            0x91001d4a,  # add x10, x10, #7
++            0x8b0a010a,  # add x10, x8, x10
++            memory(0x39400000, 11, 10, 0, 1),
++            lambda pc: 0x34000000 | relative(pc, skip, 19) << 5 | 11,
++            0x9100054a,  # add x10, x10, #1
++            0xf90003ea,  # str x10, [sp]
++            0xaa1f03e1,  # mov x1, xzr
++            mov_w(0, SET_RANDOM_ADDRESS),
++            lambda pc: branch(pc, COMMAND_SUBMIT, True),
++            0xa94207e0,  # ldp x0, x1, [sp, #0x20]
++            0x910103ff,  # add sp, sp, #0x40
++            lambda pc: branch(pc, COMMAND_SUBMIT, True),
++            lambda pc: branch(pc, SCAN_ENABLE_RETURN)])
++        self.put(SCAN_ENABLE_SUBMIT, [branch(SCAN_ENABLE_SUBMIT, entry)],
++                 [branch(SCAN_ENABLE_SUBMIT, COMMAND_SUBMIT, True)])
 +        start = self.cursor
 +        entry = self.emit('registration', [lambda pc: cbnz(pc, 0, start + 8),
 +            lambda pc: branch(pc, REGISTER + 16), 0x51000409,
@@ -1847,6 +2027,8 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +        if byte >= SUPPORT_BYTES or mask != 8:
 +            raise ValueError('optional command support bit differs')
 +        address = SUPPORT_TABLE + byte
++        if address != OPTIONAL_SUPPORT_BIT:
++            raise ValueError('optional command support bit address differs')
 +        start = self.cursor
 +        entry = self.emit('optional_0c5b', [lambda pc: adrp(pc, 16, address),
 +            memory(0x39400000, 16, 16, address & 4095, 1),
@@ -1928,9 +2110,7 @@ index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514
 +            memory(0xf9400000, 16, 16, NATIVE_STATE & 4095, 8),
 +            0xd63f0a1f,
 +            0xa8c17bfd, 0xd65f0fff])
-+        for kind, entry, tail, epilogue, parameter in (
-+                (0, 0x10032fe88, 0x10032ff74, 0x10032ff84, 1),
-+                (1, 0x10032fcf0, 0x10032fe58, 0x10032fe68, 2)):
++        for kind, entry, tail, epilogue, parameter in FEATURE_CALLBACKS:
 +            displaced = self.word(entry + 4)
 +            if self.word(entry) != PACIBSP or displaced not in (0xd10103ff, 0xd10183ff):
 +                raise ValueError('native feature callback prologue differs')
@@ -2073,6 +2253,244 @@ index 0000000000000000000000000000000000000000..7a915f601d8eec8050cfc03314bbf788
 +    "output": res.stdout.strip(),
 +    "inputs": {s: hashlib.sha256((root / s).read_bytes()).hexdigest() for s in sources},
 +}, indent=2) + "\n")
+diff --git a/tools/test-native.py b/tools/test-native.py
+index 770b5918c19f5f5fe6f8ce3923aa42b5eb1a32d9..1f5a6cf0cd0350142e863dfa1d775478a81ff031 100644
+--- a/tools/test-native.py
++++ b/tools/test-native.py
+@@ -3,6 +3,7 @@
+ """Execute the native routing and capability patches against an external original bluetoothd."""
+ import argparse
+ import hashlib
++import importlib
+ import json
+ import struct
+ from pathlib import Path
+@@ -12,7 +13,8 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
+ from unicorn.arm64_const import (UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X8,
+     UC_ARM64_REG_X9, UC_ARM64_REG_X19, UC_ARM64_REG_X20, UC_ARM64_REG_X29,
+     UC_ARM64_REG_X30, UC_ARM64_REG_PC, UC_ARM64_REG_SP)
+-import native_ios27 as n
++n = None
++module_file = None
+ 
+ STACK = 0x20000000
+ STACK_BYTES = 0x10000
+@@ -41,6 +43,7 @@ class Machine:
+         self.indirect_calls = []
+         self.publish_calls = []
+         self.prepare_calls = []
++        self.submit_calls = []
+         self.mock_publish = STACK + 0x8000
+         self.mock_prepare = STACK + 0x8100
+         self.write(n.NATIVE_STATE, struct.pack('<QQ', self.mock_publish, self.mock_prepare))
+@@ -51,14 +54,27 @@ class Machine:
+             uc.emu_stop()
+             return
+         self.visited.append(address - self.slide)
+-        if address == self.mock_publish:
++        if address == n.COMMAND_SUBMIT + self.slide:
++            w0 = uc.reg_read(UC_ARM64_REG_X0)
++            x1 = uc.reg_read(UC_ARM64_REG_X1)
++            sp = uc.reg_read(UC_ARM64_REG_SP)
++            entry = dict(desc=w0, callback=x1)
++            if w0 == n.SET_RANDOM_ADDRESS:
++                pointer = struct.unpack('<Q', bytes(uc.mem_read(sp, 8)))[0]
++                entry['pointer'] = pointer
++                entry['address'] = bytes(uc.mem_read(pointer, 6))
++            else:
++                entry['params'] = bytes(uc.mem_read(sp, 24))
++            self.submit_calls.append(entry)
++            uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
++        elif address == self.mock_publish:
+             self.publish_calls.append(struct.unpack('<IIQ', self.read(n.NATIVE_STATE + 64, 16)))
+             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
+         elif address == self.mock_prepare:
+             self.prepare_calls.append(uc.reg_read(UC_ARM64_REG_X0))
+             uc.reg_write(UC_ARM64_REG_X0, 0xdeadbeef)
+             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
+-        elif address == 0x10000d938 + self.slide:
++        elif address == getattr(n, 'VARIANT_STUB', 0x10000d938) + self.slide:
+             uc.reg_write(UC_ARM64_REG_X0, 0)
+             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
+         elif address == n.BZERO + self.slide:
+@@ -117,8 +133,10 @@ def check(image):
+     slots = image.capability_slots()
+     assert len(slots) == 11
+     assert all(v['address_diversity'] for v in slots.values())
+-    assert slots['periodic_sync']['target'] == '0x1004a5c2c'
+-    assert slots['adv_sets']['target'] == '0x1004c6234'
++    expected_targets = getattr(n, 'EXPECTED_SLOT_TARGETS',
++                               dict(periodic_sync='0x1004a5c2c', adv_sets='0x1004c6234'))
++    for name, target in expected_targets.items():
++        assert slots[name]['target'] == target
+     cases = 0
+     for slide in (0, 0x5a000000):
+         # Check both newly accepted zero and every registration boundary. Native
+@@ -165,7 +183,7 @@ def check(image):
+             m = Machine(image, slide)
+             m.uc.reg_write(UC_ARM64_REG_X0, chip)
+             m.uc.reg_write(UC_ARM64_REG_X1, CONTEXT)
+-            m.run(n.VENDOR_INIT, (0x100377b84,))
++            m.run(n.VENDOR_INIT, (getattr(n, 'VENDOR_INIT_SITE', 0x100377b80) + 4,))
+             assert m.uc.reg_read(UC_ARM64_REG_X8) == chip - 1
+             assert m.uc.reg_read(UC_ARM64_REG_X0) == chip
+             assert not m.bzero_calls
+@@ -184,9 +202,10 @@ def check(image):
+                     assert m.uc.reg_read(UC_ARM64_REG_SP) == m.initial_sp and m.pac == 0
+                 cases += 1
+ 
++        support_byte = image.descriptor(0x0c5b)[1] >> 8
+         for byte in (0, 1, 7, 8, 0xff):
+             m = Machine(image, slide)
+-            m.write(n.SUPPORT_TABLE + 18, bytes([byte]))
++            m.write(n.SUPPORT_TABLE + support_byte, bytes([byte]))
+             m.write(n.CHAIN_CONTEXT, struct.pack('<Q', CONTEXT))
+             m.run(n.OPTIONAL_STEP, (n.OPTIONAL_STEP + 8,))
+             if byte & 8:
+@@ -197,6 +216,32 @@ def check(image):
+                 assert m.next_calls == [CONTEXT] and m.pac == 0
+             cases += 1
+ 
++        for desc in (0xac, 0xd8):
++            for has_address in (True, False):
++                m = Machine(image, slide)
++                m.write(n.ADDRESS_INDEX, bytes([0]))
++                m.write(n.ADDRESS_ENTRIES, bytes([1 if has_address else 0]) + bytes(range(1, 7)))
++                sp = m.uc.reg_read(UC_ARM64_REG_SP)
++                m.uc.mem_write(sp, bytes([0x11]) * 24)
++                m.uc.reg_write(UC_ARM64_REG_X0, desc)
++                m.uc.reg_write(UC_ARM64_REG_X1, 0x1234)
++                m.run(n.SCAN_ENABLE_SUBMIT, (n.SCAN_ENABLE_RETURN,))
++                if has_address:
++                    assert len(m.submit_calls) == 2
++                    first, second = m.submit_calls
++                    assert first['desc'] == n.SET_RANDOM_ADDRESS and first['callback'] == 0
++                    assert first['pointer'] == n.ADDRESS_ENTRIES + 1 + slide
++                    assert first['address'] == bytes(range(1, 7))
++                    assert second['desc'] == desc and second['callback'] == 0x1234
++                    assert second['params'][:24] == bytes([0x11]) * 24
++                else:
++                    assert len(m.submit_calls) == 1
++                    only = m.submit_calls[0]
++                    assert only['desc'] == desc and only['callback'] == 0x1234
++                    assert only['params'][:24] == bytes([0x11]) * 24
++                assert m.uc.reg_read(UC_ARM64_REG_SP) == m.initial_sp
++                cases += 1
++
+         for transport in (0, 1, 2, 3, 11):
+             m = Machine(image, slide)
+             table = STACK + 0x100
+@@ -209,11 +254,12 @@ def check(image):
+             assert m.uc.reg_read(UC_ARM64_REG_SP) == m.initial_sp and m.pac == 0
+             cases += 1
+ 
+-        for binding, destination in (
+-                ('SET_EXT_ADV', 0x100c313f0), ('SET_SPEC_ADV', 0x100c313a9),
+-                ('SET_ADV_HANDLES', 0x100c2c4b0), ('SET_ENH_CONNECTION', 0x100c3225a),
+-                ('SET_EXT_SCAN', 0x100c37f85), ('SET_EXT_SCAN_HCI', 0x100c37f87), ('SET_CODED_SCAN', 0x100c37f81),
+-                ('SET_PERIODIC_ADV', 0x100c32120), ('SET_PERIODIC_SYNC', 0x100c263b0)):
++        setter_destinations = getattr(n, 'SETTER_DESTINATIONS', dict(
++                SET_EXT_ADV=0x100c313f0, SET_SPEC_ADV=0x100c313a9,
++                SET_ADV_HANDLES=0x100c2c4b0, SET_ENH_CONNECTION=0x100c3225a,
++                SET_EXT_SCAN=0x100c37f85, SET_EXT_SCAN_HCI=0x100c37f87, SET_CODED_SCAN=0x100c37f81,
++                SET_PERIODIC_ADV=0x100c32120, SET_PERIODIC_SYNC=0x100c263b0))
++        for binding, destination in setter_destinations.items():
+             for value in (0, 6 if binding == 'SET_ADV_HANDLES' else 1):
+                 m = Machine(image, slide)
+                 m.write(destination, b'\xa5')
+@@ -236,7 +282,9 @@ def check(image):
+             assert n.BASE + (raw & 0xffffffff) == getter
+             cases += 1
+ 
+-        for kind, entry in enumerate((0x10032a91c, 0x10032a784)):
++        feature_callbacks = getattr(n, 'FEATURE_CALLBACKS',
++                ((0, 0x10032a91c, 0, 0, 1), (1, 0x10032a784, 0, 0, 2)))
++        for kind, entry, *_ in feature_callbacks:
+             for status, parameters in ((0, STACK + 0x100), (0x12, STACK + 0x100), (0, 0)):
+                 m = Machine(image, slide)
+                 features = (1 << 12) | (1 << 11) | (1 << 8)
+@@ -285,6 +333,8 @@ def check(image):
+     assert image.word(n.HOST_FLOW_UNSUPPORTED) == 0xd503201f
+     assert n.struct.unpack_from('<HH', image.data, image.offset(n.DESCRIPTORS + n.SET_RANDOM_ADDRESS * 24) + 2)[0] == 0x2005
+     assert image.word(n.ADDRESS_REFRESH) >> 26 == 5
++    assert image.word(n.SCAN_ENABLE_SUBMIT) >> 26 == 5
++    assert 'scan_enable_guard' in image.entries
+     assert image.word(n.ADV_ADDRESS_CACHED) == 0xd503201f
+     assert image.word(n.ADDRESS_FALLBACK) == n.branch(n.ADDRESS_FALLBACK, n.ADDRESS_FINISH)
+     cases += 1
+@@ -298,16 +348,21 @@ def check(image):
+ 
+ 
+ def main():
++    global n, module_file
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('image', type=Path)
+     parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parents[1] / 'out/native-test')
++    parser.add_argument('--os', choices=('ios27', 'ios27-24c101', 'macos27'), default='ios27')
+     args = parser.parse_args()
++    modules = {'ios27': 'native_ios27', 'ios27-24c101': 'native_ios27_24c101', 'macos27': 'native_macos27'}
++    n = importlib.import_module(modules[args.os])
++    module_file = Path(n.__file__).resolve()
+     image = n.NativeImage(args.image).vendor_routing().volatile_root_keys().h4_shutdown().capability_adapter()
+     cases = check(image)
+     with TemporaryDirectory() as directory:
+         wrong = Path(directory) / 'bluetoothd'
+         bad = bytearray(image.original)
+-        bad[0x50a9dc] ^= 1
++        bad[0x100] ^= 1
+         wrong.write_bytes(bad)
+         try:
+             n.NativeImage(wrong)
+@@ -316,7 +371,9 @@ def main():
+         else:
+             raise AssertionError('accepted a changed target')
+     args.output.mkdir(parents=True, exist_ok=True)
+-    report = dict(passed=True, cases=cases, input_sha256=hashlib.sha256(image.original).hexdigest(),
++    report = dict(passed=True, cases=cases, os=args.os,
++                  module_sha256=hashlib.sha256(module_file.read_bytes()).hexdigest(),
++                  input_sha256=hashlib.sha256(image.original).hexdigest(),
+                   simulated='actual original and patched AArch64 instructions at two ASLR slides',
+                   pointer_authentication='PAC operations modeled without target keys', hardware_verified=False)
+     (args.output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+diff --git a/tools/test-type0.py b/tools/test-type0.py
+index 3dd704ee119242eb885f58da64f926492fd605a8..4b22c375c6f36c55fe590d1e8c40a34a04ecb935 100644
+--- a/tools/test-type0.py
++++ b/tools/test-type0.py
+@@ -3,18 +3,26 @@
+ """Test the production native capability publisher against target descriptors."""
+ import argparse
+ import hashlib
++import importlib
+ import json
+ import os
+ import platform
+ from pathlib import Path
+ import subprocess
+-from native_ios27 import NativeImage, DESCRIPTORS, DESCRIPTOR_COUNT, layout_header
+ 
+ root = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument('image', type=Path)
+ parser.add_argument('--output', type=Path, default=root/'out/type0-test')
++parser.add_argument('--os', choices=('ios27', 'ios27-24c101', 'macos27'), default='ios27')
+ args = parser.parse_args()
++modules = {'ios27': 'native_ios27', 'ios27-24c101': 'native_ios27_24c101', 'macos27': 'native_macos27'}
++module = importlib.import_module(modules[args.os])
++NativeImage = module.NativeImage
++DESCRIPTORS = module.DESCRIPTORS
++DESCRIPTOR_COUNT = module.DESCRIPTOR_COUNT
++layout_header = module.layout_header
++module_file = Path(module.__file__).resolve()
+ out = args.output.resolve()
+ out.mkdir(parents=True, exist_ok=True)
+ image = NativeImage(args.image)
+@@ -35,5 +43,5 @@ if result.returncode:
+ report = dict(passed=True,sanitizers=['address','undefined'],hardware_verified=False,
+               native_sha256=hashlib.sha256(image.original).hexdigest(),command=command,
+               result=result.stdout.strip(),inputs={str(p.relative_to(root)):hashlib.sha256(p.read_bytes()).hexdigest()
+-              for p in [root/'userland/Type0.c',root/'tests/native_type0.c',root/'tools/native_ios27.py']})
++              for p in [root/'userland/Type0.c',root/'tests/native_type0.c',module_file]})
+ (out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
 diff --git a/userland/BlueTool.c b/userland/BlueTool.c
 index 8e82c6a4d5170925877e40696bd242951bd55521..82ce40a64323c607825d1898922834c964b8352c 100644
 --- a/userland/BlueTool.c
