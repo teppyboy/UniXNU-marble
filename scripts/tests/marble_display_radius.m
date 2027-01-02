@@ -101,12 +101,40 @@ static UIScreen *gTestMainScreen;
 @end
 @implementation TestStatusBar
 @end
+@interface TestStatusBarConstraint : NSObject
+@property(nonatomic, retain) id firstItem;
+@property(nonatomic, retain) id secondItem;
+@property(nonatomic) long firstAttribute;
+@property(nonatomic) long secondAttribute;
+@property(nonatomic) double constant;
+@end
+@implementation TestStatusBarConstraint
+@end
+@interface TestStatusBarView : NSObject
+@property(nonatomic, retain) NSArray *constraints;
+@end
+@implementation TestStatusBarView
+@end
+@interface TestStatusBarGuide : NSObject
+@property(nonatomic, retain) TestStatusBarView *owningView;
+@end
+@implementation TestStatusBarGuide
+@end
+@interface TestStatusBarRegion : NSObject
+@property(nonatomic, copy) NSString *identifier;
+@property(nonatomic, retain) TestStatusBarGuide *layoutGuide;
+@end
+@implementation TestStatusBarRegion
+@end
 @interface STUIStatusBarVisualProvider_DynamicSplit : NSObject
 @property(nonatomic, retain) TestStatusBar *statusBar;
+@property(nonatomic, retain) NSArray *regionsToReturn;
+- (id)setupInContainerView:(id)containerView;
 @end
 @implementation STUIStatusBarVisualProvider_DynamicSplit
 + (double)height { return 53.6667; }
 - (TestInsets)additionalEdgeInsetAdjustments { return (TestInsets){9, 8, 7, 6}; }
+- (id)setupInContainerView:(id)containerView { (void)containerView; return _regionsToReturn; }
 @end
 @interface STUIStatusBarVisualProvider_DynamicSplitSmallIsland : STUIStatusBarVisualProvider_DynamicSplit
 @end
@@ -117,12 +145,6 @@ static UIScreen *gTestMainScreen;
 @end
 @implementation STUIStatusBarVisualProvider_DynamicSplitMediumSmallIsland
 - (TestInsets)additionalEdgeInsetAdjustments { return (TestInsets){-0.3333, 0, 0, 0.3333}; }
-@end
-@interface STUIStatusBarVisualProvider_Split : NSObject
-@end
-@implementation STUIStatusBarVisualProvider_Split
-- (long)normalIconSize { return 1; }
-- (long)expandedIconSize { return 1; }
 @end
 @interface DBSDisplayZoomMode : NSObject
 @property(nonatomic) unsigned long displayZoomOption;
@@ -337,24 +359,55 @@ int main(void) {
         id view = [late new];
         assert(((double (*)(id, SEL))objc_msgSend)(view, getter) == 25.5);
         puts("PASS: late-loaded classes, traits, metrics and per-corner limits");
-        assert(installedIconSizes == 3);
+        assert(installedStatusBarSpacing == 1);
+        TestStatusBarView *sbView = [TestStatusBarView new];
+        TestStatusBarGuide *leadGuide = [TestStatusBarGuide new];
+        leadGuide.owningView = sbView;
+        TestStatusBarGuide *trailGuide = [TestStatusBarGuide new];
+        trailGuide.owningView = sbView;
+        TestStatusBarGuide *islandGuide = [TestStatusBarGuide new];
+        islandGuide.owningView = sbView;
+        TestStatusBarConstraint *cLead = [TestStatusBarConstraint new];
+        cLead.firstItem = leadGuide; cLead.secondItem = sbView; cLead.firstAttribute = 5; cLead.secondAttribute = 5; cLead.constant = 10.0;
+        TestStatusBarConstraint *cLeadVert = [TestStatusBarConstraint new];
+        cLeadVert.firstItem = leadGuide; cLeadVert.secondItem = sbView; cLeadVert.firstAttribute = 3; cLeadVert.secondAttribute = 3; cLeadVert.constant = 12.0;
+        TestStatusBarConstraint *cTrail = [TestStatusBarConstraint new];
+        cTrail.firstItem = trailGuide; cTrail.secondItem = sbView; cTrail.firstAttribute = 6; cTrail.secondAttribute = 6; cTrail.constant = -8.0;
+        TestStatusBarConstraint *cTrailRev = [TestStatusBarConstraint new];
+        cTrailRev.firstItem = sbView; cTrailRev.secondItem = trailGuide; cTrailRev.firstAttribute = 2; cTrailRev.secondAttribute = 2; cTrailRev.constant = 6.0;
+        TestStatusBarConstraint *cIsland = [TestStatusBarConstraint new];
+        cIsland.firstItem = islandGuide; cIsland.secondItem = sbView; cIsland.firstAttribute = 9; cIsland.secondAttribute = 9; cIsland.constant = 0.0;
+        sbView.constraints = @[cLead, cLeadVert, cTrail, cTrailRev, cIsland];
+        TestStatusBarRegion *rLead = [TestStatusBarRegion new];
+        rLead.identifier = @"leading"; rLead.layoutGuide = leadGuide;
+        TestStatusBarRegion *rTrail = [TestStatusBarRegion new];
+        rTrail.identifier = @"trailing"; rTrail.layoutGuide = trailGuide;
+        TestStatusBarRegion *rIsland = [TestStatusBarRegion new];
+        rIsland.identifier = @"systemAperture"; rIsland.layoutGuide = islandGuide;
+        STUIStatusBarVisualProvider_DynamicSplit *dyn = [STUIStatusBarVisualProvider_DynamicSplit new];
+        dyn.regionsToReturn = @[rLead, rTrail, rIsland];
+        [dyn setupInContainerView:sbView];
+        assert(fabs(cLead.constant - (10.0 - 41.5)) < 1e-6);
+        assert(fabs(cLeadVert.constant - 12.0) < 1e-6);
+        assert(fabs(cTrail.constant - (-8.0 + 19.3)) < 1e-6);
+        assert(fabs(cTrailRev.constant - (6.0 - 19.3)) < 1e-6);
+        assert(fabs(cIsland.constant) < 1e-6);
+        [dyn setupInContainerView:sbView];
+        assert(fabs(cLead.constant - (10.0 - 41.5)) < 1e-6);
+        assert(fabs(cTrail.constant - (-8.0 + 19.3)) < 1e-6);
+        puts("PASS: DynamicSplit status bar horizontal spacing and dedupe");
         assert(installedDisplayZoom == 15);
         DBSDisplayZoomMode *zm = [DBSDisplayZoomMode new];
         for (unsigned long opt = 0; opt <= 3; ++opt) {
             zm.displayZoomOption = opt;
             TestSize s = [zm size];
-            assert(s.width == 786.0 && s.height == 1704.0);
+            assert(s.width == 1179.0 && s.height == 2556.0);
         }
         DBSDisplayZoomConfigurationController *zoomCtrl = [DBSDisplayZoomConfigurationController new];
         assert([[zoomCtrl currentDisplayZoomMode] displayZoomOption] == 0);
         [zoomCtrl setDisplayZoomMode:zm withRelaunchURL:nil transitionWithScreenshot:YES];
         [zoomCtrl setDisplayZoomMode:zm withRelaunchURL:nil];
         assert(!zoomCtrl.setterCalled);
-        STUIStatusBarVisualProvider_Split *split = [STUIStatusBarVisualProvider_Split new];
-        screen.scale = 2.0;
-        assert([split normalIconSize] == 11 && [split expandedIconSize] == 11);
-        screen.scale = 3.0;
-        assert([split normalIconSize] == 1 && [split expandedIconSize] == 1);
         SBSystemApertureViewController *island = [SBSystemApertureViewController new];
         [island _configureVariableBlur];
         assert(island.blurViewConfigured);
@@ -364,7 +417,7 @@ int main(void) {
         assert(fabs(s.width - expectedW) < 1e-6 && fabs(s.height - expectedH) < 1e-6);
         assert([metrics _minimumScreenEdgeInset] == 4.0);
         puts("PASS: preserve variable blur view and disable backdrop via settings");
-        puts("PASS: short island (284x110 px), displayInfo exclusionArea, and iconSize=11 on 2x only");
+        puts("PASS: short island (284x110 px), displayInfo exclusionArea, and 3x DisplayZoom mode");
         puts("PASS: embedded display, external display, switcher and launch radii");
     }
 }

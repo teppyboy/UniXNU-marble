@@ -453,9 +453,108 @@ static void installDisplayZoomModes(void)
     }
 }
 
+static unsigned installedStatusBarSpacing;
+static IMP origDynamicSplitSetupInContainer;
+
+static bool isHorizontalConstraintAttr(long attr)
+{
+    // NSLayoutAttributeLeft=1, Right=2, Leading=5, Trailing=6, CenterX=9
+    return attr == 1 || attr == 2 || attr == 5 || attr == 6 || attr == 9;
+}
+
+static void shiftGuideHorizontally(id guide, id owner, double dx, const void *tag)
+{
+    if (!guide || !owner || dx == 0.0) return;
+    SEL constraintsSel = sel_registerName("constraints");
+    SEL firstItemSel = sel_registerName("firstItem");
+    SEL secondItemSel = sel_registerName("secondItem");
+    SEL firstAttrSel = sel_registerName("firstAttribute");
+    SEL secondAttrSel = sel_registerName("secondAttribute");
+    SEL constantSel = sel_registerName("constant");
+    SEL setConstantSel = sel_registerName("setConstant:");
+    if (!signature(class_getInstanceMethod(object_getClass(owner), constraintsSel), '@', 0, "")) return;
+    id list = ((id (*)(id, SEL))objc_msgSend)(owner, constraintsSel);
+    if (![list isKindOfClass:[NSArray class]]) return;
+    for (id c in (NSArray *)list) {
+        if (objc_getAssociatedObject(c, tag)) continue;
+        Class cc = object_getClass(c);
+        if (!signature(class_getInstanceMethod(cc, firstItemSel), '@', 0, "") ||
+            !signature(class_getInstanceMethod(cc, secondItemSel), '@', 0, "") ||
+            !signature(class_getInstanceMethod(cc, firstAttrSel), 'q', 0, "") ||
+            !signature(class_getInstanceMethod(cc, secondAttrSel), 'q', 0, "") ||
+            !signature(class_getInstanceMethod(cc, constantSel), 'd', 0, "") ||
+            !signature(class_getInstanceMethod(cc, setConstantSel), 'v', 1, "d")) continue;
+        id first = ((id (*)(id, SEL))objc_msgSend)(c, firstItemSel);
+        id second = ((id (*)(id, SEL))objc_msgSend)(c, secondItemSel);
+        if (first == second) continue;
+        long a1 = ((long (*)(id, SEL))objc_msgSend)(c, firstAttrSel);
+        long a2 = ((long (*)(id, SEL))objc_msgSend)(c, secondAttrSel);
+        double delta = 0.0;
+        if (first == guide && isHorizontalConstraintAttr(a1)) delta = dx;
+        else if (second == guide && isHorizontalConstraintAttr(a2)) delta = -dx;
+        else continue;
+        double cur = ((double (*)(id, SEL))objc_msgSend)(c, constantSel);
+        ((void (*)(id, SEL, double))objc_msgSend)(c, setConstantSel, cur + delta);
+        objc_setAssociatedObject(c, tag, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+// Shift DynamicSplit leading/trailing layout guides symmetrically outward to
+// ~47 px from both panel edges (matching Xiaomi rounded_corner_content_padding
+// for marble's 100 px physical OLED corner) without touching Dynamic Island
+// or calling setOffsetable:YES (which replaces layoutItem with a 0x0 view).
+static id marbleDynamicSplitSetupInContainer(id obj, SEL selector, id containerView)
+{
+    static const char kShiftedTag = 0;
+    id regions = origDynamicSplitSetupInContainer
+        ? ((id (*)(id, SEL, id))origDynamicSplitSetupInContainer)(obj, selector, containerView)
+        : nil;
+    if (!mainScreenIsZoomed() && [regions isKindOfClass:[NSArray class]]) {
+        SEL idSel = sel_registerName("identifier");
+        SEL guideSel = sel_registerName("layoutGuide");
+        SEL owningSel = sel_registerName("owningView");
+        for (id region in (NSArray *)regions) {
+            Class rc = object_getClass(region);
+            if (!signature(class_getInstanceMethod(rc, idSel), '@', 0, "") ||
+                !signature(class_getInstanceMethod(rc, guideSel), '@', 0, "")) continue;
+            id ident = ((id (*)(id, SEL))objc_msgSend)(region, idSel);
+            if (![ident isKindOfClass:[NSString class]]) continue;
+            // ios-39 on 1080px: left_margin=43px, right_margin=47px.
+            // Shifting -41.5pt (+1.5pt vs -43.0pt) / +19.3pt targets symmetric
+            // 47px / 47px (1pt = 1080/393 px).
+            double dx = 0.0;
+            if ([(NSString *)ident isEqualToString:@"leading"]) dx = -41.5;
+            else if ([(NSString *)ident isEqualToString:@"trailing"]) dx = 19.3;
+            else continue;
+            id guide = ((id (*)(id, SEL))objc_msgSend)(region, guideSel);
+            if (!guide) continue;
+            id owner = signature(class_getInstanceMethod(object_getClass(guide), owningSel), '@', 0, "")
+                ? ((id (*)(id, SEL))objc_msgSend)(guide, owningSel) : nil;
+            shiftGuideHorizontally(guide, owner ?: containerView, dx, &kShiftedTag);
+        }
+    }
+    return regions;
+}
+
+static void installStatusBarSpacing(void)
+{
+    if (installedStatusBarSpacing) return;
+    Class cls = objc_lookUpClass("STUIStatusBarVisualProvider_DynamicSplit");
+    SEL sel = sel_registerName("setupInContainerView:");
+    Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
+    if (signature(m, '@', 1, "@")) {
+        IMP cur = method_getImplementation(m);
+        if (cur != (IMP)marbleDynamicSplitSetupInContainer)
+            origDynamicSplitSetupInContainer = cur;
+        method_setImplementation(m, (IMP)marbleDynamicSplitSetupInContainer);
+        installedStatusBarSpacing = 1;
+    }
+}
+
 static void installDisplayRadii(void)
 {
     installDisplayZoomModes();
+    installStatusBarSpacing();
     const bool springBoard = !strcmp(getprogname(), "SpringBoard");
     // Some SpringBoard frameworks arrive after UIKit. Retry missing getters
     // on image load even when the original display hooks are complete.
