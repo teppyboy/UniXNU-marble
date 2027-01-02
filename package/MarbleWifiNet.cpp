@@ -831,13 +831,22 @@ int apple80211(bool set, apple80211req &rq) {
       return 0;
     }
     case kCountryCode: {
-      if (rq.req_len < 2 || rq.req_len > 4) return EINVAL;
+      if (rq.req_len < 2 || rq.req_len > 4) {
+        log(4, "wifi-net: country reject len=%u", rq.req_len);
+        return EINVAL;
+      }
       char in[4] = {}; if (copy_in(rq, in, sizeof in)) return EFAULT;
-      char cc[3]; if (!marble_wifi::normalizeCountry(in, rq.req_len, cc)) return EINVAL;
+      char cc[3]; if (!marble_wifi::normalizeCountry(in, rq.req_len, cc)) {
+        log(4, "wifi-net: country reject invalid len=%u", rq.req_len);
+        return EINVAL;
+      }
       const int error = nw_wifi_set_country(cc);
-      if (error) return error == -EINVAL ? EINVAL : ENETDOWN;
+      if (error) {
+        log(4, "wifi-net: country set %c%c failed err=%d", cc[0], cc[1], error);
+        return error == -EINVAL ? EINVAL : ENETDOWN;
+      }
       memcpy(gCountry, cc, 3);
-      log(6, "wifi-net: country set to %c%c", cc[0], cc[1]);
+      log(4, "wifi-net: country set to %c%c", cc[0], cc[1]);
       return 0;
     }
     case kLocale: case kAuthType: case kCipherKey: return 0;
@@ -883,6 +892,12 @@ int apple80211(bool set, apple80211req &rq) {
     if (!rq.req_len || rq.req_len > sizeof out.raw) return EINVAL;
     uint8_t caps[32] = {};
     nw_wifi_card_capabilities(caps, sizeof caps);
+    static bool loggedCardCaps = false;
+    if (!loggedCardCaps) {
+      loggedCardCaps = true;
+      log(4, "wifi-net: kCardCaps req_len=%u sae=%u", rq.req_len,
+          (unsigned)(rq.req_len >= 6 && (caps[5] & (1u << 3))));
+    }
     memcpy(out.raw, caps, sizeof caps);
     return answer_bytes(rq, out.raw, rq.req_len);
   }
