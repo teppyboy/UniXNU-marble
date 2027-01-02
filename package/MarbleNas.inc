@@ -7,7 +7,7 @@ struct MarbleNas {
     uint64_t epoch;
     uint32_t node,port,next,deadline;
     uint16_t txn,waiting,mcc,mnc;
-    uint8_t pcs,phase,retries;
+    uint8_t pcs,phase,retries,prefRetries;
     bool subscribed,havePlmn;
 };
 MarbleNas nas;
@@ -62,6 +62,7 @@ static void nasReply(unsigned node,unsigned port,const uint8_t *p,unsigned n) {
     if (rc==-2) return;
     nas.waiting=0; v[2]=v[2]+1;
     if (msg==0x33 || msg==0x34) {
+        nas.prefRetries=0;
         auto *pref=native_xigua_pref;
         if (msg==0x33) {
             pref[4]=rc;pref[1]=rc?-1:3;
@@ -115,7 +116,8 @@ static void nasPoll() {
         if ((int32_t)(now-nas.deadline)<0) return;
         v[15]=v[15]+1;
         if (nas.waiting==0x33 || nas.waiting==0x34) {
-            native_xigua_pref[1]=-1;native_xigua_pref[7]=ETIMEDOUT;
+            native_xigua_pref[7]=ETIMEDOUT;
+            if (++nas.prefRetries>=3) native_xigua_pref[1]=-1;
         }
         if (nas.waiting==3 && !nas.retries++) nas.phase=0;
         else nas.phase=1;
@@ -131,7 +133,12 @@ static void nasPoll() {
         if (!pref[1]) pref[1]=1;
         if (pref[1]==2) n=marble_nas_lte(nas.txn,(uint16_t)pref[3],req,sizeof req);
         else {wr16(req+1,nas.txn);req[3]=0x34;}
-        if (!n || qrtrEmit(QCOM_QRTR_DATA,kNasPort,nas.node,nas.port,req,n)) {
+        if (!n) {
+            pref[7]=EAGAIN;
+            nas.next=now+5000;
+            return;
+        }
+        if (qrtrEmit(QCOM_QRTR_DATA,kNasPort,nas.node,nas.port,req,n)) {
             pref[1]=-1;pref[7]=EIO;return;
         }
         nas.waiting=req[3];nas.deadline=now+5000;v[1]=v[1]+1;
