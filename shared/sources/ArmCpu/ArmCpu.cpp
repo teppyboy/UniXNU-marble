@@ -9,7 +9,6 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/boot.h>
-#include <arm/cpu_data_internal.h>
 #include <kern/cpu_number.h>
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
@@ -30,6 +29,14 @@ static void marbleIdleNotify(cpu_id_t, boolean_t entering, uint64_t *)
 }
 // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
 extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
+// Private declarations from osfmk/arm/cpu_data_internal.h (not in EXPORT_HDRS).
+typedef struct reset_handler_data {
+  vm_offset_t assist_reset_handler;
+  vm_offset_t cpu_data_entries;
+} reset_handler_data_t;
+static_assert (sizeof (reset_handler_data_t) == 2 * sizeof (vm_offset_t), "reset_handler_data_t size");
+extern "C" unsigned int LowResetVectorBase, LowResetVectorEnd;
+extern "C" reset_handler_data_t ResetHandlerData;
 extern "C" boot_args const_boot_args;
 extern "C" kern_return_t processor_start (processor_t);
 extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);

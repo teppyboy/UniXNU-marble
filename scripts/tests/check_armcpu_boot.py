@@ -18,7 +18,7 @@ assert 'resetEnd - resetBase' in source
 assert 'sizeof (reset_handler_data_t)' in source
 assert 'sizeof (boot_args)' in source
 assert '#include <pexpert/arm64/boot.h>' in source
-assert '#include <arm/cpu_data_internal.h>' in source
+assert 'reset_handler_data_t' in source and 'LowResetVectorEnd' in source
 assert 'armcpu_smp_fail[logicalId] = 5' in source, 'PSCI CPU_ON failure not recorded'
 assert 'armcpu_smp_fail[logicalId] = 6' in source, 'missing PSCI conduit not recorded'
 assert 'armcpuPollSecondary' in source and 'kArmCpuStartTimeoutMs' in source
