@@ -45,7 +45,8 @@ try:
    raw=find(data,key)
    if isinstance(raw,bytes) and len(raw)==count*4:report[key]=list(struct.unpack('<'+'I'*count,raw))
   raw=find(data,'Logs');count=find(data,'LogCount')
-  if isinstance(raw,bytes) and isinstance(count,int):report['logs']=[raw[(i%128)*160:(i%128+1)*160].split(b'\0')[0].decode(errors='replace') for i in range(max(0,count-128),count)]
+  capacity=find(data,'LogCapacity') if isinstance(find(data,'LogCapacity'),int) and find(data,'LogCapacity')>0 else (len(raw)//160 if isinstance(raw,bytes) and len(raw)>=160 else 256)
+  if isinstance(raw,bytes) and isinstance(count,int):report['logs']=[raw[(i%capacity)*160:(i%capacity+1)*160].split(b'\0')[0].decode(errors='replace') for i in range(max(0,count-capacity),count)]
   if 'BoardStats' not in report:report['registry_response']=data
  finally:bind('diagnostics_relay_client_free',[P])(diag)
 finally:ldfree(client);free(dev)
