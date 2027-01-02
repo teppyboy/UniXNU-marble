@@ -109,6 +109,7 @@ class LiveDevice:
     def __init__(self, kernel: Path, *, ssh_ip: str | None = None, ssh_port: int = 2222,
                  ssh_user: str = 'root', ssh_key: Path | None = None,
                  output_dir: Path | None = None, wake_attempts: int = 4,
+                 http_probe_remote: str | None = None,
                  sleep=time.sleep):
         self.kernel = Path(kernel)
         self.ssh_ip = ssh_ip
@@ -117,6 +118,7 @@ class LiveDevice:
         self.ssh_key = Path(ssh_key) if ssh_key else None
         self.output_dir = Path(output_dir) if output_dir else Path('.')
         self.wake_attempts = wake_attempts
+        self.http_probe_remote = http_probe_remote
         self.sleep = sleep
         self.channel = None
         self.ui = None
@@ -227,6 +229,21 @@ class LiveDevice:
     def http_get(self, port: int, path: str = '/', timeout: float = 8.0) -> dict:
         if not self.ssh_ip:
             raise SshUnavailable('no --ssh-ip configured')
+        if self.http_probe_remote:
+            res = self.ssh(f'{self.http_probe_remote} get 127.0.0.1 {port} {path}',
+                           timeout=max(timeout + 4.0, 12.0))
+            out = res['out']
+            if 'CONN_ERR ' in out:
+                raise ConnectionRefused(out.strip().splitlines()[-1])
+            header_sep = '\r\n\r\n' if '\r\n\r\n' in out else '\n\n'
+            if out.startswith('HTTP/') and header_sep in out:
+                head, body = out.split(header_sep, 1)
+                status_line = head.splitlines()[0]
+                parts = status_line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    body = body.split('\n--- END ', 1)[0]
+                    return {'status': int(parts[1]), 'body': body}
+            raise HttpProbeError(f'unexpected device http probe output (rc={res["rc"]}): {out[:200]}')
         local = self._free_port()
         cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=no',
                '-o', 'ExitOnForwardFailure=yes', '-N', '-p', str(self.ssh_port),
@@ -252,12 +269,16 @@ class LiveDevice:
                     return {'status': resp.status, 'body': resp.read().decode(errors='replace')}
             except urllib.error.HTTPError as error:
                 return {'status': error.code, 'body': error.read().decode(errors='replace')}
-            except (ConnectionRefusedError, ConnectionResetError, http.client.RemoteDisconnected) as error:
+            except ConnectionRefusedError as error:
                 raise ConnectionRefused(str(error)) from error
+            except (ConnectionResetError, http.client.RemoteDisconnected) as error:
+                err_txt = ''
+                if proc.stderr is not None and proc.poll() is not None:
+                    err_txt = proc.stderr.read().decode(errors='replace').strip()
+                raise HttpProbeError(f'ssh tunnel reset (forwarding disabled?): {error} {err_txt}'.strip()) from error
             except urllib.error.URLError as error:
                 reason = error.reason
-                if isinstance(reason, (ConnectionRefusedError, ConnectionResetError,
-                                       http.client.RemoteDisconnected)):
+                if isinstance(reason, ConnectionRefusedError):
                     raise ConnectionRefused(str(reason)) from reason
                 raise HttpProbeError(str(error)) from error
         finally:
@@ -410,7 +431,7 @@ class FeatureMatrix:
         audio = self.tel('marble_audio_stats')
         evidence = {'stage': audio[0], 'error': audio[1], 'commands': audio[30],
                     'output_started': audio[48], 'output_stopped': audio[49],
-                    'write_errors': audio[51]}
+                    'write_completions': audio[51]}
         ok = audio[0] == AUDIO_OUTPUT_STARTED and audio[1] == 0 and audio[48] > 0
         return Result('speaker', PASS if ok else FAIL, evidence)
 
@@ -587,7 +608,8 @@ class FeatureMatrix:
 
     def check_apns_identity(self) -> Result:
         result = self.device.ssh(
-            "stat -f '%z %Sp' /private/var/db/unixnu-auth/apns_identity.p12 2>&1")
+            "(stat -c '%s %A' /private/var/db/unixnu-auth/apns_identity.p12 2>/dev/null || "
+            "stat -f '%z %Sp' /private/var/db/unixnu-auth/apns_identity.p12) 2>&1")
         out = result['out'].strip()
         match = re.match(r'(\d+)\s+(\S+)', out)
         size = int(match.group(1)) if match else 0
@@ -659,13 +681,16 @@ def main() -> int:
     parser.add_argument('--ssh-port', type=int, default=2222)
     parser.add_argument('--ssh-user', default='root')
     parser.add_argument('--ssh-key', type=Path)
+    parser.add_argument('--http-probe-remote',
+                        help='Remote on-device HTTP probe binary (e.g. marble_http_bench)')
     parser.add_argument('--output-dir', type=Path, default=Path('live-feature-matrix'))
     parser.add_argument('--label', default='device')
     parser.add_argument('--no-screenshots', action='store_true')
     args = parser.parse_args()
     device = LiveDevice(args.kernel, ssh_ip=args.ssh_ip, ssh_port=args.ssh_port,
                         ssh_user=args.ssh_user, ssh_key=args.ssh_key,
-                        output_dir=args.output_dir)
+                        output_dir=args.output_dir,
+                        http_probe_remote=args.http_probe_remote)
     device.connect()
     try:
         matrix = FeatureMatrix(device, args.output_dir, take_screenshots=not args.no_screenshots)

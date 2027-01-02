@@ -147,7 +147,7 @@ def happy_ssh_responses():
         'echo marble-ssh-ok': {'rc': 0, 'out': 'marble-ssh-ok\n'},
         'ps -axo pid,comm': {'rc': 0, 'out': '  1 /sbin/launchd\n 400 /System/Library/Frameworks/'
                                                  'WebKit.framework/XPCServices/com.apple.WebKit.Networking.xpc/com.apple.WebKit.Networking\n'},
-        "stat -f '%z %Sp'": {'rc': 0, 'out': '2048 -rw-------\n'},
+        "stat -c '%s %A'": {'rc': 0, 'out': '2048 -rw-------\n'},
         'ls -l /dev/unixnu_fp': {'rc': 0, 'out': 'crw------- 1 root wheel 0 Jan 1 00:00 /dev/unixnu_fp\n'
                                                   'enabled=1 pages_decrypted=0 hit_attach=0\n'},
         'UniXNUAppSync.dylib': {'rc': 0, 'out': '-rwxr-xr-x 1 root wheel 100 /usr/lib/UniXNUAppSync.dylib\n'
@@ -201,6 +201,7 @@ class LiveFeatureMatrixTests(unittest.TestCase):
         self.assertEqual(results['gpu'].evidence['submit_rejections'], 0)
         self.assertEqual(results['power_thermal'].evidence['power_w'], -0.836)
         self.assertEqual(results['xpcproxy_4e00'].evidence['xpcproxy_4e00'], 0)
+        self.assertIn('write_completions', results['speaker'].evidence)
 
     def test_panel_parked_auto_wake_retries_side_button(self):
         device = make_device()
@@ -354,6 +355,21 @@ class LiveFeatureMatrixTests(unittest.TestCase):
         text = lfm.format_report([lfm.Result('gpu', lfm.PASS), lfm.Result('wifi', lfm.FAIL)])
         self.assertIn('gpu                  PASS', text)
         self.assertIn('wifi                 FAIL', text)
+
+    def test_remote_http_probe_parsing_and_conn_err(self):
+        device = lfm.LiveDevice(Path('/nonexistent/kernel.macho'),
+                                ssh_ip='192.0.2.1',
+                                http_probe_remote='/tmp/marble_http_bench')
+        responses = [
+            {'rc': 0, 'out': 'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n'
+                             '{"ok":true}\n--- END 127.0.0.1:6969/health bytes=99 ---\n'},
+            {'rc': 1, 'out': 'CONN_ERR 127.0.0.1:16970/\n'},
+        ]
+        device.ssh = lambda cmd, timeout=30.0: responses.pop(0)
+        self.assertEqual(device.http_get(6969, '/health'),
+                         {'status': 200, 'body': '{"ok":true}'})
+        with self.assertRaises(lfm.ConnectionRefused):
+            device.http_get(16970, '/')
 
 
 if __name__ == '__main__':
