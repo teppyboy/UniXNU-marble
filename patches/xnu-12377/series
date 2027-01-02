@@ -40,3 +40,5 @@ marble-jetsam-floor.patch
 marble-owner-dataprotect.patch
 # fix(xnu): implement bindfs_vget for LaunchServices file-ID resolution on bind mounts
 marble-bindfs-vget.patch
+# fix(xnu): wire native_marble_poster_signature_query into mac_proc_check_get_cs_info
+marble-poster-cs-info.patch

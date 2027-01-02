@@ -1,0 +1,20 @@
+Wire native_marble_poster_signature_query (package/runtime/MarbleExecutableDirectory27.c)
+into mac_proc_check_get_cs_info so PosterBoard and its registered poster providers
+can perform read-only code-signature queries (status, identity, entitlements) on
+same-UID platform binaries such as SpringBoard and iconservicesagent under 24B119
+Sandbox.kext.
+
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -741,6 +741,10 @@
+ 	if (!mac_proc_check_enforce(curp)) {
+ 		return 0;
+ 	}
++	extern int native_marble_poster_signature_query(proc_t, proc_t, unsigned);
++	if (native_marble_poster_signature_query(curp, target, op)) {
++		return 0;
++	}
+ 
+ 	MAC_CHECK(proc_check_get_cs_info, current_cached_proc_cred(curp),
+ 	    target, op);
