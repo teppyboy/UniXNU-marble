@@ -6,6 +6,15 @@ actually take effect (matching xnu-11417 arm64e.patch).
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
+@@ -6202,7 +6202,7 @@
+  */
+ #include <pexpert/device_tree.h>
+ #define CS_TEXT_FIXUP_MAX 32
+-#define CS_TEXT_FIXUP_BYTES 16
++#define CS_TEXT_FIXUP_BYTES 32
+ struct cs_text_fixup {
+ 	char            name[64];
+ 	uint64_t        offset;
 @@ -6289,9 +6289,22 @@ cs_text_fixup_parse(const char *arg, struct cs_text_fixup *f)
  	return true;
  }
