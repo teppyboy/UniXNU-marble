@@ -459,6 +459,7 @@ def resign_addon_binaries(files, info, pagesize):
     rebuilt_skip = {
         bundle_prefix + 'NativeAdrenoMetal',
         bundle_prefix + 'MarblePhoneUI.dylib',
+        bundle_prefix + 'MarbleRootHideHook.dylib',
         bundle_prefix + 'MarblePowerThreads.dylib',
     }
     retired = set()
@@ -583,6 +584,8 @@ def trust_records(info, added):
     """Hash type 2 records of every binary this build signed."""
     hashes = {bytes.fromhex(value) for value in (info['power_threads_cdhash'], info['phone_ui_cdhash'],
                                                  info['cdhash'], info['launchd_signature']['cdhash'])}
+    if info.get('roothide_hook_cdhash'):
+        hashes.add(bytes.fromhex(info['roothide_hook_cdhash']))
     return {value + bytes([2, 0, 0, 0]) for value in hashes | added}
 
 
@@ -704,6 +707,7 @@ def stock_hal(files, bluetooth=False):
 def native_metal_bundle(files, compiler, sign):
     """Build the NativeMetal bundle into `files` and return its build identity."""
     from build_phone_ui import build_phone_ui_dylib
+    from build_root_hide_hook import build_roothide_hook_dylib
     from marble_native_metal import NM_REPO, build_plugin
     bundle = 'addons/NativeAdrenoMetal.bundle/'
     nm_bundle = build_plugin(BUILD/'metal')
@@ -726,6 +730,8 @@ def native_metal_bundle(files, compiler, sign):
     shutil.copyfile(seed, nm_bundle/'air-cache.nmpack')
     sdk = subprocess.check_output(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
     ui_hash = sign(build_phone_ui_dylib(runtime, nm_bundle, sdk), 'org.unixnu.marble.phone-ui')
+    hook_hash = sign(build_roothide_hook_dylib(runtime, nm_bundle, sdk),
+                     'org.unixnu.marble.roothide-hook')
     subprocess.run(['xcrun', 'install_name_tool', '-change',
                     '/System/Library/Frameworks/Foundation.framework/Foundation',
                     '@loader_path/MarblePhoneUI.dylib', nm_bundle/'NativeAdrenoMetal'], check=True)
@@ -737,7 +743,7 @@ def native_metal_bundle(files, compiler, sign):
     nm_rev = subprocess.check_output(['git', '-C', NM_REPO, 'rev-parse', '--short', 'HEAD'], text=True).strip()
     record = {'build': SYSTEM['build'], 'driver': 'NativeAdrenoMetalV2',
               'native_metal_commit': nm_rev, 'abi': 'submit-manifest', 'zero_vulkan': True,
-              'phone_ui_cdhash': ui_hash}
+              'phone_ui_cdhash': ui_hash, 'roothide_hook_cdhash': hook_hash}
     save(nm_bundle/'gpu-build.json', record)
     nm_cdhash = sign(nm_bundle, 'org.blu-sharky.NativeAdrenoMetal')
     for path in sorted(nm_bundle.rglob('*')):
@@ -747,8 +753,8 @@ def native_metal_bundle(files, compiler, sign):
             files[bundle + rel] = (mode, path.read_bytes())
     files['addons/NativeAdrenoMetal.publish'] = (0o644, b'1\n')
     return {'seed_sha256': digest(nm_bundle/'air-cache.nmpack'), 'cdhash': nm_cdhash,
-            'phone_ui_cdhash': ui_hash, 'power_threads_cdhash': identity,
-            'native_metal_commit': nm_rev}
+            'phone_ui_cdhash': ui_hash, 'roothide_hook_cdhash': hook_hash,
+            'power_threads_cdhash': identity, 'native_metal_commit': nm_rev}
 
 
 def launchd_cache(files, info, bluetooth, added, bt_overrides=None):
@@ -857,6 +863,8 @@ def runtime_build(compiler, bluetooth=False):
     owner_retired = {bytes.fromhex(info['launchd_signature']['cdhash']),
                      bytes.fromhex(info['phone_ui_cdhash']),
                      bytes.fromhex(info['cdhash'])}
+    if info.get('roothide_hook_cdhash'):
+        owner_retired.add(bytes.fromhex(info['roothide_hook_cdhash']))
     retired = owner_retired | resigned_retired
     runtime_finish(files, info, compiler, bluetooth, resigned_added, bt_overrides)
     tc = base/'owner.trustcache'
