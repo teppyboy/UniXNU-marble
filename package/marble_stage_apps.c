@@ -188,6 +188,11 @@ static bool mkdir_parents(const char *path, uid_t uid, gid_t gid) {
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
+            struct stat st;
+            if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) {
+                *p = '/';
+                continue;
+            }
             if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
             (void)lchown(tmp, uid, gid);
             *p = '/';
