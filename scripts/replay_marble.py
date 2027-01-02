@@ -21,10 +21,10 @@ def startup_patches():
 
 
 def board_patches():
-    """Board changes the linked kernel carries beyond the upstream series.
+    """Board changes the linked kernel carries beyond the upstream and board series.
 
-    webkit-gpu-page-size stays out: it skips a MACF check. The TrustCache and firehose
-    headers come from the pinned Apple sources that build_xnu_objects.sh extracts.
+    The TrustCache and firehose headers come from the pinned Apple sources that
+    build_xnu_objects.sh extracts.
     """
     return [
         'patches/xnu-11417/release-msgbuf-size.patch',
