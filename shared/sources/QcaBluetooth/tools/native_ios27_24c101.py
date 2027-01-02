@@ -17,7 +17,7 @@ CAVE = 0x100badb40
 CAVE_END = 0x100bb0000
 DESCRIPTORS = 0x100c31b30
 DESCRIPTOR_COUNT = 0x118
-SUPPORT_TABLE = 0x100cc28b4
+SUPPORT_TABLE = 0x100cc2948
 SUPPORT_BYTES = 64
 LE_FEATURES = 0x100cc2826
 FACTORIES = (0x100518ae0, 0x10051a004, 0x10051a04c)
@@ -30,12 +30,18 @@ HOST_FLOW_UNSUPPORTED = 0x1003305a0
 ERRONEOUS_STATUS = 0x10033065c
 ADDRESS_REFRESH = 0x1003ad0e8
 ADDRESS_REFRESH_TARGET = 0x10038feac
+ADDRESS_INDEX = 0x100c4c006
+ADDRESS_ENTRIES = 0x100c4c007
 ADV_ADDRESS_CACHED = 0x1000dec14
 ADDRESS_FALLBACK = 0x1003ad210
 ADDRESS_FINISH = 0x1003ad178
 ADDRESS_RETURN = 0x1003ad18c
 COMMAND_SUBMIT = 0x100065464
 SET_RANDOM_ADDRESS = 0xa5
+SCAN_PARAMS_SUBMIT = 0x10008be3c
+SCAN_ENABLE_SUBMIT = 0x1000eb60c
+SCAN_ENABLE_RETURN = 0x1000eb610
+SCAN_ENABLE_NEXT = 0x1000eb79c
 REGISTER = 0x10037d29c
 REGISTERED_CHIP = 0x100c3363c
 REGISTERED_CONTEXT = 0x100c40f38
@@ -50,6 +56,9 @@ VENDOR_OPCODES = 0x100c40f30
 CALLBACKS = ((0x10037d410, 0x10037d434, 0x10037d4e0, 0x100c40f78),
              (0x10037d538, 0x10037d55c, 0x10037d5d0, 0x100c41128))
 OPTIONAL_STEP = 0x10032f434
+OPTIONAL_SUPPORT_BIT = 0x100cc295a
+FEATURE_CALLBACKS = ((0, 0x10032fe88, 0x10032ff74, 0x10032ff84, 1),
+                     (1, 0x10032fcf0, 0x10032fe58, 0x10032fe68, 2))
 CHAIN_NEXT = 0x1003dcf84
 CHAIN_FAIL = 0x1003dd078
 CHAIN_CONTEXT = 0x100c3f6f0
@@ -90,6 +99,12 @@ NATIVE_BINDINGS = dict(STATE=NATIVE_STATE, STATE_BYTES=NATIVE_STATE_BYTES,
     CACHE_PAST_RECV=0x100c51e60, CACHE_CODED_PHY=0x100c51f40, CACHE_PHY_2M=0x100c33df0,
     LEGACY_STEP=0x100a1e4da, ALL_STEP=0x100a1e46a, MODEL_MULTIPLE_ADV=0xa0,
     ADV_MODE=ADV_MODE, ADV_CAPACITY=ADV_CAPACITY, ID_ADV_SETS=0xd1)
+SETTER_DESTINATIONS = dict(SET_EXT_ADV=0x100c46100, SET_SPEC_ADV=0x100c460b9,
+    SET_ADV_HANDLES=0x100c411b0, SET_ENH_CONNECTION=0x100c46f7a,
+    SET_EXT_SCAN=0x100c4cca5, SET_EXT_SCAN_HCI=0x100c4cca7, SET_CODED_SCAN=0x100c4cca3,
+    SET_PERIODIC_ADV=0x100c46e30, SET_PERIODIC_SYNC=0x100c3b0b0)
+EXPECTED_SLOT_TARGETS = dict(periodic_sync='0x1004b21a0', adv_sets='0x1004d290c')
+VARIANT_STUB = 0x10000d940
 BZERO = 0x1009176fc
 PACIBSP = 0xd503237f
 RET = 0xd65f03c0
@@ -160,6 +175,56 @@ class NativeImage(_inspect.Image):
             raise ValueError('executable tail is not file-backed __TEXT')
         if self.stubs.get('_bzero') != BZERO:
             raise ValueError('bzero import differs')
+        self.validate_layout()
+
+    def validate_layout(self):
+        def require(site, actual, expected, what):
+            if actual != expected:
+                raise ValueError(f'{what} encoding differs at {site:#x}: {actual:#x} != {expected:#x}')
+        if SUPPORT_TABLE != 0x100cc2948:
+            raise ValueError('24C101 support table address differs')
+        require(0x100331ee4, self.word(0x100331ee4), adrp(0x100331ee4, 23, SUPPORT_TABLE & ~4095),
+                'supported-commands store ADRP')
+        require(0x100331ee8, self.word(0x100331ee8), add(23, 23, SUPPORT_TABLE & 4095),
+                'supported-commands store ADD')
+        require(0x100331eec, self.word(0x100331eec), 0xad010ee2, 'supported-commands upper store')
+        require(0x100331ef0, self.word(0x100331ef0), 0xad0006e0, 'supported-commands lower store')
+        for adrp_site, add_site, load_site in (
+                (0x10032e67c, 0x10032e680, 0x10032e684),
+                (0x1000655a0, 0x1000655a4, 0x1000655a8),
+                (0x1000fa520, 0x1000fa524, 0x1000fa528)):
+            require(adrp_site, self.word(adrp_site), adrp(adrp_site, 10, SUPPORT_TABLE & ~4095),
+                    'supported-commands load ADRP')
+            require(add_site, self.word(add_site), add(10, 10, SUPPORT_TABLE & 4095),
+                    'supported-commands load ADD')
+            require(load_site, self.word(load_site), 0x38696949, 'supported-commands load')
+        require(0x10031e6a0, self.word(0x10031e6a0), adrp(0x10031e6a0, 9, LE_FEATURES & ~4095),
+                'LE-features store ADRP')
+        require(0x10031e6a4, self.word(0x10031e6a4), add(9, 9, LE_FEATURES & 4095),
+                'LE-features store ADD')
+        require(0x10031e6a8, self.word(0x10031e6a8), 0xf9000928, 'LE-features upper store')
+        require(0x10031e6ac, self.word(0x10031e6ac), 0x3d800120, 'LE-features lower store')
+        require(0x10006c130, self.word(0x10006c130), 0x7104601f, 'descriptor count check')
+        require(0x10006c144, self.word(0x10006c144), adrp(0x10006c144, 9, DESCRIPTORS & ~4095),
+                'descriptor lookup ADRP')
+        require(0x10006c148, self.word(0x10006c148), add(9, 9, DESCRIPTORS & 4095),
+                'descriptor lookup ADD')
+        require(0x10006c14c, self.word(0x10006c14c), 0x8b080120, 'descriptor lookup add')
+        require(ADDRESS_REFRESH, self.word(ADDRESS_REFRESH),
+                branch(ADDRESS_REFRESH, ADDRESS_REFRESH_TARGET, True), 'address refresh call')
+        require(ADDRESS_REFRESH + 4, self.word(ADDRESS_REFRESH + 4), 0x39400268,
+                'address refresh flag load')
+        require(0x10008be38, self.word(0x10008be38), mov_w(0, 0xab), 'legacy scan params descriptor')
+        require(SCAN_PARAMS_SUBMIT, self.word(SCAN_PARAMS_SUBMIT),
+                branch(SCAN_PARAMS_SUBMIT, COMMAND_SUBMIT, True), 'legacy scan params submit')
+        require(0x1000eb5e0, self.word(0x1000eb5e0), mov_w(0, 0xd8), 'extended scan enable descriptor')
+        require(0x1000eb5e4, self.word(0x1000eb5e4), branch(0x1000eb5e4, SCAN_ENABLE_SUBMIT, False),
+                'extended scan enable submit branch')
+        require(0x1000eb608, self.word(0x1000eb608), mov_w(0, 0xac), 'legacy scan enable descriptor')
+        require(SCAN_ENABLE_SUBMIT, self.word(SCAN_ENABLE_SUBMIT),
+                branch(SCAN_ENABLE_SUBMIT, COMMAND_SUBMIT, True), 'scan enable submit')
+        require(SCAN_ENABLE_RETURN, self.word(SCAN_ENABLE_RETURN),
+                branch(SCAN_ENABLE_RETURN, SCAN_ENABLE_NEXT, False), 'scan enable return branch')
 
     def chained_fixups(self):
         at = 32
@@ -281,6 +346,33 @@ class NativeImage(_inspect.Image):
         self.put(ADV_ADDRESS_CACHED, [0xd503201f], [0x54000320])
         self.put(ADDRESS_FALLBACK, [branch(ADDRESS_FALLBACK, ADDRESS_FINISH)],
                  [branch(ADDRESS_FALLBACK, ADDRESS_RETURN)])
+        # A scan enable with a random own address must be queued after 0x2005
+        # Set Random Address. Submit the current per-set address first through
+        # the native command queue, then continue the original scan enable call.
+        start = self.cursor
+        skip = start + 15 * 4
+        entry = self.emit('scan_enable_guard', [
+            0xd10103ff,  # sub sp, sp, #0x40
+            0xa90207e0,  # stp x0, x1, [sp, #0x20]
+            lambda pc: adrp(pc, 8, ADDRESS_INDEX & ~4095),
+            memory(0x39400000, 9, 8, ADDRESS_INDEX & 4095, 1),
+            0xd37df12a,  # lsl x10, x9, #3
+            0xcb09014a,  # sub x10, x10, x9
+            0x91001d4a,  # add x10, x10, #7
+            0x8b0a010a,  # add x10, x8, x10
+            memory(0x39400000, 11, 10, 0, 1),
+            lambda pc: 0x34000000 | relative(pc, skip, 19) << 5 | 11,
+            0x9100054a,  # add x10, x10, #1
+            0xf90003ea,  # str x10, [sp]
+            0xaa1f03e1,  # mov x1, xzr
+            mov_w(0, SET_RANDOM_ADDRESS),
+            lambda pc: branch(pc, COMMAND_SUBMIT, True),
+            0xa94207e0,  # ldp x0, x1, [sp, #0x20]
+            0x910103ff,  # add sp, sp, #0x40
+            lambda pc: branch(pc, COMMAND_SUBMIT, True),
+            lambda pc: branch(pc, SCAN_ENABLE_RETURN)])
+        self.put(SCAN_ENABLE_SUBMIT, [branch(SCAN_ENABLE_SUBMIT, entry)],
+                 [branch(SCAN_ENABLE_SUBMIT, COMMAND_SUBMIT, True)])
         start = self.cursor
         entry = self.emit('registration', [lambda pc: cbnz(pc, 0, start + 8),
             lambda pc: branch(pc, REGISTER + 16), 0x51000409,
@@ -316,6 +408,8 @@ class NativeImage(_inspect.Image):
         if byte >= SUPPORT_BYTES or mask != 8:
             raise ValueError('optional command support bit differs')
         address = SUPPORT_TABLE + byte
+        if address != OPTIONAL_SUPPORT_BIT:
+            raise ValueError('optional command support bit address differs')
         start = self.cursor
         entry = self.emit('optional_0c5b', [lambda pc: adrp(pc, 16, address),
             memory(0x39400000, 16, 16, address & 4095, 1),
@@ -397,9 +491,7 @@ class NativeImage(_inspect.Image):
             memory(0xf9400000, 16, 16, NATIVE_STATE & 4095, 8),
             0xd63f0a1f,
             0xa8c17bfd, 0xd65f0fff])
-        for kind, entry, tail, epilogue, parameter in (
-                (0, 0x10032fe88, 0x10032ff74, 0x10032ff84, 1),
-                (1, 0x10032fcf0, 0x10032fe58, 0x10032fe68, 2)):
+        for kind, entry, tail, epilogue, parameter in FEATURE_CALLBACKS:
             displaced = self.word(entry + 4)
             if self.word(entry) != PACIBSP or displaced not in (0xd10103ff, 0xd10183ff):
                 raise ValueError('native feature callback prologue differs')
