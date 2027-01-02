@@ -193,19 +193,34 @@ boolean_t native_marble_roothide_hidden_proc_path(const char *path, boolean_t ma
     return native_marble_roothide_hidden_path(path, marked);
 }
 
-static bool rh_path_under_jbroot(const char *path)
+static bool rh_jbroot_info(const char *path, const char **inner, bool *appgroup)
 {
-    if (!path || path[0] != '/')
+    if (!path || path[0] != '/' || rh_path_has_traversal(path))
         return false;
     const char *canonical = rh_canonical_path(path);
     const char *rest = NULL;
+    bool ag = false;
     if (strncmp(canonical, "/var/containers/Bundle/Application/", 35) == 0)
         rest = canonical + 35;
-    else if (strncmp(canonical, "/var/mobile/Containers/Shared/AppGroup/", 39) == 0)
+    else if (strncmp(canonical, "/var/mobile/Containers/Shared/AppGroup/", 39) == 0) {
         rest = canonical + 39;
-    else
+        ag = true;
+    } else
         return false;
-    return marble_roothide_valid_name(rest, NULL);
+    if (!marble_roothide_valid_name(rest, NULL))
+        return false;
+    if (rest[MARBLE_JBROOT_NAME_LEN] != '\0' && rest[MARBLE_JBROOT_NAME_LEN] != '/')
+        return false;
+    if (inner)
+        *inner = rest + MARBLE_JBROOT_NAME_LEN;
+    if (appgroup)
+        *appgroup = ag;
+    return true;
+}
+
+static bool rh_path_under_jbroot(const char *path)
+{
+    return rh_jbroot_info(path, NULL, NULL);
 }
 
 /* Exec-time allowlist: RootHide code under a valid jbroot plus the known
@@ -342,7 +357,7 @@ boolean_t native_marble_roothide_inject_denied(const char *progname)
         "GSSCred", "lskdd", "fairplaydeviceidentityd", "adid", "absd",
         "dropbear", "marble-dropbear", "sshd", "irisind", "irisin-install",
         "marble-ssh-shell", "marble-ssh-dash", "sftp-server",
-        "marble-jbroot-setup",
+        "irisin-cli", "AudioConverterService", "marble-jbroot-setup",
     };
     if (!progname || !progname[0])
         return TRUE;
@@ -351,4 +366,138 @@ boolean_t native_marble_roothide_inject_denied(const char *progname)
             return TRUE;
     }
     return FALSE;
+}
+
+/* Targeted RootHide tweak-injection predicate. True only for enabled boots,
+ * non-denied targets, traversal-free paths, and either a bounded daemon
+ * basename under a system root or a main executable of a user .app bundle
+ * under Bundle/Application. Marker/dylib existence is checked by the caller. */
+boolean_t native_marble_roothide_should_inject(const char *path, const char *progname)
+{
+    if (!native_marble_roothide_enabled())
+        return FALSE;
+    if (!path || path[0] != '/' || !progname || !progname[0])
+        return FALSE;
+    if (rh_path_has_traversal(path))
+        return FALSE;
+    if (native_marble_roothide_inject_denied(progname))
+        return FALSE;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!base[0] || strcmp(base, progname) != 0)
+        return FALSE;
+
+    static const char *const kSystemRoots[] = {
+        "/System/", "/usr/", "/bin/", "/sbin/", "/Applications/",
+        "/private/var/staged_system_apps/", "/var/staged_system_apps/",
+    };
+    bool system_path = false;
+    for (size_t i = 0; i < sizeof(kSystemRoots) / sizeof(kSystemRoots[0]); ++i) {
+        if (strncmp(path, kSystemRoots[i], strlen(kSystemRoots[i])) == 0) {
+            system_path = true;
+            break;
+        }
+    }
+    if (system_path) {
+        static const char *const kAllowed[] = {
+            "SpringBoard", "lsd", "cfprefsd", "backboardd", "Preferences",
+            "PosterBoard", "Photos", "Spotlight", "InputUI", "MobileSlideShow",
+        };
+        for (size_t i = 0; i < sizeof(kAllowed) / sizeof(kAllowed[0]); ++i) {
+            if (strcmp(progname, kAllowed[i]) == 0)
+                return TRUE;
+        }
+    }
+
+    const char *canonical = rh_canonical_path(path);
+    const char *rest = NULL;
+    if (strncmp(canonical, "/var/containers/Bundle/Application/", 35) == 0)
+        rest = canonical + 35;
+    if (rest && rest[0]) {
+        const char *scan = rest;
+        while ((scan = strstr(scan, ".app/")) != NULL) {
+            const char *exe = scan + 5;
+            if (exe[0] && !strchr(exe, '/'))
+                return TRUE;
+            scan = exe;
+        }
+    }
+    return FALSE;
+}
+
+/* Validate that jbroot is exactly a randomized container under
+ * Bundle/Application or AppGroup so <jbroot>/.marble-roothide is well formed. */
+boolean_t native_marble_roothide_marker_path_valid(const char *jbroot)
+{
+    if (!jbroot || !jbroot[0])
+        return FALSE;
+    const char *inner = NULL;
+    if (!rh_jbroot_info(jbroot, &inner, NULL))
+        return FALSE;
+    return (inner && inner[0] == '\0') ? TRUE : FALSE;
+}
+
+/* Marked-injected process sandbox bypass for RootHide paths: read/exec under
+ * any valid jbroot; write only under the secondary AppGroup container's var
+ * subtree. Traversal is rejected by rh_jbroot_info. */
+boolean_t native_marble_roothide_allow_path(const char *path, boolean_t write_ok)
+{
+    if (!native_marble_roothide_enabled())
+        return FALSE;
+    const char *inner = NULL;
+    bool appgroup = false;
+    if (!rh_jbroot_info(path, &inner, &appgroup))
+        return FALSE;
+    if (!write_ok)
+        return TRUE;
+    if (!appgroup || !inner || inner[0] != '/')
+        return FALSE;
+    return (strncmp(inner, "/var", 4) == 0 &&
+            (inner[4] == '\0' || inner[4] == '/')) ? TRUE : FALSE;
+}
+
+/* Parse /private/var/db/marble/jbrand: exactly 16 uppercase hex digits plus
+ * optional trailing whitespace; XOR checksum of bytes 1..7 must equal byte 0. */
+bool marble_roothide_parse_jbrand(const char *text, size_t len, uint64_t *out_brand)
+{
+    if (!text || len < 16u)
+        return false;
+    uint64_t val = 0;
+    for (unsigned i = 0; i < 16u; ++i) {
+        uint8_t nib = 0;
+        if (!rh_hex_nibble(text[i], &nib))
+            return false;
+        val = (val << 4) | nib;
+    }
+    if (val == 0)
+        return false;
+    for (size_t i = 16u; i < len; ++i) {
+        char c = text[i];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            return false;
+    }
+    uint8_t csum = (uint8_t)(((val >> 8) ^ (val >> 16) ^ (val >> 24) ^
+                              (val >> 32) ^ (val >> 40) ^ (val >> 48) ^
+                              (val >> 56)) & 0xffu);
+    if ((uint8_t)(val & 0xffu) != csum)
+        return false;
+    if (out_brand)
+        *out_brand = val;
+    return true;
+}
+
+/* Format a brand as .jbroot-<16 uppercase hex>; returns the name length or 0
+ * when the buffer cannot hold the name and terminator. */
+size_t marble_roothide_format_jbroot(uint64_t brand, char *out, size_t cap)
+{
+    if (!out || cap < MARBLE_JBROOT_NAME_LEN + 1)
+        return 0;
+    static const char kHex[] = "0123456789ABCDEF";
+    memcpy(out, MARBLE_JBROOT_PREFIX, MARBLE_JBROOT_PREFIX_LEN);
+    for (unsigned i = 0; i < 16u; ++i) {
+        unsigned shift = (15u - i) * 4u;
+        out[MARBLE_JBROOT_PREFIX_LEN + i] = kHex[(brand >> shift) & 0xfu];
+    }
+    out[MARBLE_JBROOT_NAME_LEN] = '\0';
+    return MARBLE_JBROOT_NAME_LEN;
 }

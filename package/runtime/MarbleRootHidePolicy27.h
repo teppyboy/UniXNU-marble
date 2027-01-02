@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifndef MARBLE_ROOTHIDE_HOST_TEST
+#ifdef MARBLE_ROOTHIDE_HOST_TEST
 typedef int boolean_t;
 #endif
 
@@ -22,5 +22,10 @@ boolean_t native_marble_roothide_exec_allowlisted(const char *path, const char *
 boolean_t native_marble_roothide_env_injected(const char *env, size_t len);
 size_t native_marble_roothide_filter_bootargs(const char *in, char *out, size_t cap);
 boolean_t native_marble_roothide_inject_denied(const char *progname);
+boolean_t native_marble_roothide_should_inject(const char *path, const char *progname);
+boolean_t native_marble_roothide_marker_path_valid(const char *jbroot);
+boolean_t native_marble_roothide_allow_path(const char *path, boolean_t write_ok);
+bool marble_roothide_parse_jbrand(const char *text, size_t len, uint64_t *out_brand);
+size_t marble_roothide_format_jbroot(uint64_t brand, char *out, size_t cap);
 
 #endif
