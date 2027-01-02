@@ -101,6 +101,9 @@
   "marble-power=1",
   "marble-wlan-batch=1",
   "marble-sleep=1",
+  "marble-roothide=1",
+  "appsync=1",
+  "marble-camera=1",
 ]
 
 ["payload"."adt"]

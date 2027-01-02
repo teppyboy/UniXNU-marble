@@ -741,6 +741,8 @@ def pack(kernel, runtime_dir, destination, *, bluetooth=False):
               'data_reference_purpose': 'preserved installation UUID and geometry; target OS performs on-device migration',
               'owner_trust_cache_sha256': digest(owner), 'dsp_sha256': digest(dsp),
               'adt_sha256': digest(payloads / 'kernel.macho.adt'),
+              'unixnu_efi_sha256': digest(stage / 'UniXNU.efi'),
+              'darwinboot_efi_sha256': digest(payloads / 'DarwinBoot.efi'),
               'hardware_dtb': str(hardware), 'hardware_dtb_sha256': digest(hardware),
               'hardware_sources': {str(path): digest(path) for path in
                                    [hardware_source(spec['source']), DEVICE/'dts/marble.dts', roots['soc'] / 'dts/sm7475.dtsi']}, 'runtime_report': str(runtime_dir / 'report.json'),
