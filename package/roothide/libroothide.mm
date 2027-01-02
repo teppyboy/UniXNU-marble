@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
@@ -15,11 +16,66 @@
 
 #include "l8_jbroot.h"
 
+#ifndef MARBLE_JBROOT_FILE
+#define MARBLE_JBROOT_FILE "/private/var/db/marble/jbrand"
+#endif
+
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static char g_jbroot_prefix[PATH_MAX];
 static uint64_t g_jbrand_value = 0;
 
+// BEGIN marble_jbrand_parser
+/* Parse a persisted /private/var/db/marble/jbrand file: exactly 16 uppercase
+ * hex digits (optional trailing CR/LF), nonzero, low byte = XOR of bytes 1..7. */
+static int marble_jbrand_parse_text(const char *buf, size_t len, uint64_t *out) {
+    if (!buf || !out) return -1;
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+        len--;
+    }
+    if (len != 16) return -1;
+    uint64_t val = 0;
+    for (size_t i = 0; i < 16; i++) {
+        char c = buf[i];
+        uint64_t nibble;
+        if (c >= '0' && c <= '9') {
+            nibble = (uint64_t)(c - '0');
+        } else if (c >= 'A' && c <= 'F') {
+            nibble = (uint64_t)(c - 'A' + 10);
+        } else {
+            return -1;
+        }
+        val = (val << 4) | nibble;
+    }
+    if (val == 0) return -1;
+    uint8_t csum = (uint8_t)(((val >> 8) ^ (val >> 16) ^ (val >> 24) ^
+                              (val >> 32) ^ (val >> 40) ^ (val >> 48) ^
+                              (val >> 56)) & 0xFFu);
+    if ((uint8_t)(val & 0xFFu) != csum) return -1;
+    *out = val;
+    return 0;
+}
+
+static int marble_jbrand_read_file(const char *path, uint64_t *out) {
+    if (!path || !out) return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return -1;
+    return marble_jbrand_parse_text(buf, (size_t)n, out);
+}
+// END marble_jbrand_parser
+
 static void init_jbroot_state(void) {
+    uint64_t persisted = 0;
+    if (marble_jbrand_read_file(MARBLE_JBROOT_FILE, &persisted) == 0) {
+        snprintf(g_jbroot_prefix, sizeof(g_jbroot_prefix),
+                 "/private/var/containers/Bundle/Application/.jbroot-%016llX",
+                 (unsigned long long)persisted);
+        g_jbrand_value = persisted;
+        return;
+    }
     char found[PATH_MAX];
     int is_rh = 0;
     if (l8_jbroot_from_dso((const void *)&init_jbroot_state, found, sizeof(found), &is_rh) == 0 && is_rh) {
