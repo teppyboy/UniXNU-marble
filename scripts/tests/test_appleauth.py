@@ -419,6 +419,42 @@ static NSString *const kSapUserAgent = @"AppStore/3.0 iOS/27.0.1 model/iPhone18,
         self.assertIn('enroll_payload_missing', text)
         self.assertIn('unixnu-enroll-debug=1', text)
 
+    def test_anisetted_sap_and_local_guard_patch(self):
+        self.assertIn('src/sap/certificate.cpp', store.APPLE_AUTH_CORE_SOURCES)
+        self.assertIn('src/sap/session.cpp', store.APPLE_AUTH_CORE_SOURCES)
+        fixture = """struct AnisetteState {
+    case 400: return "Bad Request";
+static bool
+recv_http_request(int cfd, std::string &method_out, std::string &path_out,
+    size_t content_len = 0u;
+    if (!fuxi_ani_parse_content_length((const char *)raw.data(), hdr_end, &content_len, &err_status_out)) {
+                send_http_json(cfd, err_st, http_reason(err_st),
+                               err_st == 413 ? "{\\"error\\":\\"payload_too_large\\"}" : "{\\"error\\":\\"bad_request\\"}");
+static FairPlayAutoEnroll g_fpenroll;
+            if (sig.empty()) {
+                if (absinthe_forward_http("POST", "/mescal-sign", req_body.data(), req_body.size(),
+                                          3000, 15, true, sig, &err)) {
+                    src = "relay";
+                }
+            }
+                 "\\"gsa_hits\\":%llu,\\"store_hits\\":%llu,\\"kbsync_hits\\":%llu,"
+                 (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'anisetted.mm'
+            src.write_text(fixture)
+            out = store.patch_anisetted_sap_and_guard(src, root / 'out.mm')
+            text = out.read_text()
+            self.assertIn('case 403: return "Forbidden";', text)
+            self.assertIn('marble_local_client_request_ok', text)
+            self.assertIn('sec-fetch-site', text)
+            self.assertIn('apple_auth::SapSession', text)
+            self.assertIn('apple_auth::SapPlatform::macos', text)
+            self.assertIn('apple-auth-sap', text)
+            self.assertIn('\\"sap_ready\\":%s', text)
+            self.assertNotIn('memrchr', text)
+
     def test_nacd_patch_port_and_identity(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

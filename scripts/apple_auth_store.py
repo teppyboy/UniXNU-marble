@@ -41,6 +41,8 @@ APPLE_AUTH_CORE_SOURCES = [
     'src/adi/provisioning/mixer.cpp',
     'src/adi/provisioning/seed.cpp',
     'src/crypto/crypto.cpp',
+    'src/sap/certificate.cpp',
+    'src/sap/session.cpp',
     'src/store/core.cpp',
 ]
 
@@ -381,6 +383,257 @@ fuxi_token_matches(const char *provided, const char *expected)
     return dest
 
 
+def patch_anisetted_sap_and_guard(src: Path, dest: Path) -> Path:
+    """Add loopback cross-origin guard and native apple-auth SAP-200 signing."""
+    text = src.read_text(encoding='utf-8')
+    text = _replace_anchor(
+        text,
+        """struct AnisetteState {""",
+        """static bool marble_sap_ready(void);
+
+struct AnisetteState {""",
+        'native SAP ready forward decl',
+    )
+    text = _replace_anchor(
+        text,
+        """    case 400: return "Bad Request";""",
+        """    case 400: return "Bad Request";
+    case 403: return "Forbidden";""",
+        'http_reason 403',
+    )
+    text = _replace_anchor(
+        text,
+        """static bool
+recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
+        """static bool
+marble_ascii_ieq(const char *a, size_t alen, const char *b)
+{
+    size_t blen = strlen(b);
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; ++i) {
+        unsigned char x = (unsigned char)a[i];
+        unsigned char y = (unsigned char)b[i];
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x - 'A' + 'a');
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y - 'A' + 'a');
+        if (x != y) return false;
+    }
+    return true;
+}
+
+static bool
+marble_is_loopback_host(const char *val, size_t len)
+{
+    size_t host_len = len;
+    if (len > 0u && val[0] == '[') {
+        const char *rb = (const char *)memchr(val, ']', len);
+        if (!rb) return false;
+        size_t inner = (size_t)(rb - val - 1);
+        return inner == 3u && memcmp(val + 1, "::1", 3u) == 0;
+    }
+    for (size_t i = len; i > 0u; --i) {
+        if (val[i - 1u] == ':') {
+            host_len = i - 1u;
+            break;
+        }
+    }
+    return (host_len == 9u && memcmp(val, "127.0.0.1", 9u) == 0) ||
+           marble_ascii_ieq(val, host_len, "localhost");
+}
+
+static bool
+marble_local_client_request_ok(const char *raw, size_t hdr_end)
+{
+    const char *p = (const char *)memmem(raw, hdr_end, "\\r\\n", 2u);
+    while (p && (size_t)(p - raw) + 2u < hdr_end) {
+        p += 2u;
+        size_t rem = hdr_end - (size_t)(p - raw);
+        const char *eol = (const char *)memmem(p, rem, "\\r\\n", 2u);
+        size_t llen = eol ? (size_t)(eol - p) : rem;
+        if (llen == 0u) break;
+        const char *colon = (const char *)memchr(p, ':', llen);
+        if (colon) {
+            size_t nlen = (size_t)(colon - p);
+            const char *v = colon + 1;
+            size_t vlen = llen - nlen - 1u;
+            while (vlen > 0u && (*v == ' ' || *v == '\\t')) { ++v; --vlen; }
+            while (vlen > 0u && (v[vlen - 1u] == ' ' || v[vlen - 1u] == '\\t')) { --vlen; }
+            if (marble_ascii_ieq(p, nlen, "origin")) return false;
+            if (marble_ascii_ieq(p, nlen, "sec-fetch-site") &&
+                !marble_ascii_ieq(v, vlen, "none")) return false;
+            if (marble_ascii_ieq(p, nlen, "host") &&
+                !marble_is_loopback_host(v, vlen)) return false;
+        }
+        p = eol;
+    }
+    return true;
+}
+
+static bool
+recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
+        'local request guard helper',
+    )
+    text = _replace_anchor(
+        text,
+        """    size_t content_len = 0u;
+    if (!fuxi_ani_parse_content_length((const char *)raw.data(), hdr_end, &content_len, &err_status_out)) {""",
+        """    if (!marble_local_client_request_ok((const char *)raw.data(), hdr_end)) {
+        err_status_out = 403;
+        return false;
+    }
+
+    size_t content_len = 0u;
+    if (!fuxi_ani_parse_content_length((const char *)raw.data(), hdr_end, &content_len, &err_status_out)) {""",
+        'local request guard call',
+    )
+    text = _replace_anchor(
+        text,
+        """                send_http_json(cfd, err_st, http_reason(err_st),
+                               err_st == 413 ? "{\\"error\\":\\"payload_too_large\\"}" : "{\\"error\\":\\"bad_request\\"}");""",
+        """                send_http_json(cfd, err_st, http_reason(err_st),
+                               err_st == 403 ? "{\\"error\\":\\"forbidden\\"}" :
+                               err_st == 413 ? "{\\"error\\":\\"payload_too_large\\"}" : "{\\"error\\":\\"bad_request\\"}");""",
+        'local request guard 403 body',
+    )
+    text = _replace_anchor(
+        text,
+        """static FairPlayAutoEnroll g_fpenroll;""",
+        """struct NativeSapSigner {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::unique_ptr<apple_auth::SapSession> session;
+    uint64_t signs = 0;
+
+    static NSDictionary *parse_plist(NSData *data) {
+        if (!data.length) return nil;
+        id obj = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:nil];
+        return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+    }
+
+    static NSData *plist_data_field(NSDictionary *dict, NSString *key) {
+        id val = dict[key];
+        if ([val isKindOfClass:[NSData class]]) return (NSData *)val;
+        if ([val isKindOfClass:[NSString class]]) {
+            return [[NSData alloc] initWithBase64EncodedString:(NSString *)val options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        }
+        return nil;
+    }
+
+    bool ready(void) {
+        pthread_mutex_lock(&mu);
+        bool ok = (session != nullptr && session->ready());
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+
+    bool ensure_locked(void) {
+        if (session && session->ready()) return true;
+        long st = 0;
+        NSDictionary *hdrs = @{@"User-Agent": @FUXI_ANI_STORE_USER_AGENT};
+        NSData *bag_data = https_apple_request(@"GET", @"https://init.itunes.apple.com/bag.xml?ix=6", hdrs, nil, &st);
+        if (!bag_data || st != 200) return false;
+        NSDictionary *bag = parse_plist(bag_data);
+        NSString *cert_url = [bag[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]] ? bag[@"sign-sap-setup-cert"] : nil;
+        NSString *setup_url = [bag[@"sign-sap-setup"] isKindOfClass:[NSString class]] ? bag[@"sign-sap-setup"] : nil;
+        if (!cert_url.length || !setup_url.length) return false;
+        NSData *cert_resp = https_apple_request(@"GET", cert_url, hdrs, nil, &st);
+        if (!cert_resp || st != 200) return false;
+        NSData *cert = plist_data_field(parse_plist(cert_resp), @"sign-sap-setup-cert");
+        if (!cert.length) return false;
+        try {
+            auto pending = std::make_unique<apple_auth::SapSession>(
+                apple_auth::ByteView((const uint8_t *)cert.bytes, cert.length),
+                apple_auth::SapPlatform::macos);
+            auto req = pending->request();
+            NSData *req_data = [NSData dataWithBytes:req.data() length:req.size()];
+            NSData *body = [NSPropertyListSerialization dataWithPropertyList:@{@"sign-sap-setup-buffer": req_data}
+                                                                      format:NSPropertyListXMLFormat_v1_0
+                                                                     options:0 error:nil];
+            if (!body.length) return false;
+            NSDictionary *shdrs = @{
+                @"User-Agent": @FUXI_ANI_STORE_USER_AGENT,
+                @"Content-Type": @"application/x-plist",
+            };
+            NSData *reply_resp = https_apple_request(@"POST", setup_url, shdrs, body, &st);
+            if (!reply_resp || st != 200) return false;
+            NSData *reply = plist_data_field(parse_plist(reply_resp), @"sign-sap-setup-buffer");
+            if (!reply.length) return false;
+            pending->finish(apple_auth::ByteView((const uint8_t *)reply.bytes, reply.length));
+            if (!pending->ready()) return false;
+            session = std::move(pending);
+            os_log_error(g_log, "unixnu-anisetted: native apple-auth SAP-200 session ready");
+            return true;
+        } catch (const std::exception &e) {
+            os_log_error(g_log, "unixnu-anisetted: native SAP setup failed: %{public}s", e.what());
+            session.reset();
+            return false;
+        }
+    }
+
+    bool sign(const std::vector<uint8_t> &input, std::vector<uint8_t> &out) {
+        out.clear();
+        pthread_mutex_lock(&mu);
+        bool ok = false;
+        for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
+            if (!ensure_locked()) break;
+            try {
+                auto sig = session->sign(apple_auth::ByteView(input.data(), input.size()));
+                if (!sig.empty()) {
+                    out.assign(sig.begin(), sig.end());
+                    ++signs;
+                    ok = true;
+                }
+            } catch (const std::exception &e) {
+                os_log_error(g_log, "unixnu-anisetted: native SAP sign reset: %{public}s", e.what());
+                session.reset();
+            }
+        }
+        pthread_mutex_unlock(&mu);
+        return ok;
+    }
+};
+
+static NativeSapSigner g_marble_sap;
+static bool marble_sap_ready(void) { return g_marble_sap.ready(); }
+static FairPlayAutoEnroll g_fpenroll;""",
+        'native SAP signer struct',
+    )
+    text = _replace_anchor(
+        text,
+        """            if (sig.empty()) {
+                if (absinthe_forward_http("POST", "/mescal-sign", req_body.data(), req_body.size(),
+                                          3000, 15, true, sig, &err)) {
+                    src = "relay";
+                }
+            }""",
+        """            if (sig.empty() && g_marble_sap.sign(req_body, sig)) {
+                src = "apple-auth-sap";
+            }
+            if (sig.empty()) {
+                if (absinthe_forward_http("POST", "/mescal-sign", req_body.data(), req_body.size(),
+                                          3000, 15, true, sig, &err)) {
+                    src = "relay";
+                }
+            }""",
+        'mescal-sign native SAP fallback',
+    )
+    text = _replace_anchor(
+        text,
+        """                 "\\"gsa_hits\\":%llu,\\"store_hits\\":%llu,\\"kbsync_hits\\":%llu,""",
+        """                 "\\"sap_ready\\":%s,\\"gsa_hits\\":%llu,\\"store_hits\\":%llu,\\"kbsync_hits\\":%llu,""",
+        'health sap_ready format',
+    )
+    text = _replace_anchor(
+        text,
+        """                 (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,""",
+        """                 marble_sap_ready() ? "true" : "false",
+                 (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,""",
+        'health sap_ready arg',
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding='utf-8')
+    return dest
+    return dest
+
+
 def _patch_compat_passd_store(src: Path, work_src: Path) -> Path:
     """Fix FinanceKit CoreData redirect so currentQueryGeneration works on a real SQLite store."""
     text = src.read_text(encoding='utf-8')
@@ -526,11 +779,13 @@ def build_mbedcrypto(work: Path, sdk: str, target: str, out_lib: Path, out_inc: 
         '-DMBEDTLS_FATAL_WARNINGS=OFF',
     ])
     env = dict(os.environ, CMAKE_BUILD_PARALLEL_LEVEL='1')
-    run(['cmake', '--build', str(build_dir), '--target', 'mbedcrypto', '--parallel', '1'], env=env)
+    run(['cmake', '--build', str(build_dir), '--target', 'mbedcrypto', 'mbedx509', '--parallel', '1'], env=env)
     built_lib = build_dir / 'library/libmbedcrypto.a'
-    if not built_lib.is_file():
-        raise SystemExit(f'Missing built libmbedcrypto.a at {built_lib}')
+    built_x509 = build_dir / 'library/libmbedx509.a'
+    if not built_lib.is_file() or not built_x509.is_file():
+        raise SystemExit(f'Missing built mbedtls libs at {built_lib} / {built_x509}')
     shutil.copy2(built_lib, out_lib)
+    shutil.copy2(built_x509, out_lib.with_name('libmbedx509.a'))
     if out_inc.exists():
         shutil.rmtree(out_inc, ignore_errors=True)
     shutil.copytree(mbed_dir / 'include', out_inc)
@@ -589,16 +844,23 @@ def build_apple_auth(src_root: Path, work: Path, sdk: str, target: str, mbed_inc
 def build_anisetted(src_root: Path, work: Path, sdk: str, target: str, out: Path):
     ani_dir = src_root / 'anisetted'
     mbed_lib = work / 'libmbedcrypto.a'
+    mbedx509_lib = work / 'libmbedx509.a'
     aa_lib = work / 'libapple_auth_adi.a'
     mbed_inc = work / 'mbed-include'
     aa_inc = work / 'aa-include'
-    if not (mbed_lib.is_file() and aa_lib.is_file()
+    sap_stamp = work / 'apple-auth-sap.stamp'
+    if not (mbed_lib.is_file() and mbedx509_lib.is_file() and aa_lib.is_file() and sap_stamp.is_file()
             and (mbed_inc / 'mbedtls/md.h').is_file()
             and (aa_inc / 'apple_auth/core.hpp').is_file()):
         build_mbedcrypto(work, sdk, target, mbed_lib, mbed_inc)
         build_apple_auth(src_root, work, sdk, target, mbed_inc, aa_lib, aa_inc)
+        sap_stamp.write_text('sap\n', encoding='utf-8')
     ani_src = patch_anisetted_source(
         ani_dir / 'unixnu_anisetted.mm',
+        work / 'patched' / 'unixnu_anisetted.step1.mm',
+    )
+    ani_src = patch_anisetted_sap_and_guard(
+        ani_src,
         work / 'patched' / 'unixnu_anisetted.mm',
     )
     fpdec_obj = work / 'fpdec.o'
@@ -637,7 +899,7 @@ def build_anisetted(src_root: Path, work: Path, sdk: str, target: str, out: Path
         f'-I{aa_inc}',
         f'-I{mbed_inc}',
         str(ani_src), str(fpdec_obj), str(enroll_obj),
-        str(aa_lib), str(mbed_lib),
+        str(aa_lib), str(mbedx509_lib), str(mbed_lib),
         '-framework', 'Foundation',
         '-framework', 'Security',
         '-o', str(exe),
