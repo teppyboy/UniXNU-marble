@@ -351,7 +351,7 @@ assert start_fn.index('native_marble_gpu_quiesce_inherited();') < start_fn.index
     'native_marble_root_start must quiesce the inherited GMU before loading the storage family'
 assert 'extern "C" void native_marble_gpu_quiesce_inherited(void)' in (repo / 'package/MarbleGpu.cpp').read_text(), \
     'MarbleGpu.cpp no longer defines native_marble_gpu_quiesce_inherited'
-assert start_fn.index('publishData(dataBytes, provider);') < start_fn.index('for (unsigned i = 0; i < table->DiskCount; ++i)'), \
+assert start_fn.index('publishData(dataBytes, provider);') < start_fn.index('cacheDisk->configure(table->Disks[0], 1);'), \
     'Data must publish before root disks so MobileGestalt NANDSize reads disk0 as 64 GiB Data'
 for required in ('marble_ufs_stats_text', 'marble_storage_stats_text'):
     assert required in rt_src, f'missing in MarbleRuntime18.cpp: {required}'
@@ -411,6 +411,14 @@ static void vfs_setmntsystemdata(mount_t m) { m->mnt_kern_flag |= 1; }
 static int vfs_busy(mount_t m, int n) { (void)m; (void)n; return busy_error; }
 static void vfs_unbusy(mount_t m) { (void)m; }
 static int vfs_getattr(mount_t, struct vfs_attr *, vfs_context_t);
+static void IOLog(const char *fmt, ...) { (void)fmt; }
+static int vnode_lookup(const char *path, int flags, vnode_t *out, vfs_context_t ctx) {
+    (void)path; (void)flags; (void)out; (void)ctx; return 2;
+}
+static vfs_context_t vfs_context_current(void) { return NULL; }
+static void vnode_put(vnode_t v) { (void)v; }
+static void vnode_rele(vnode_t v) { (void)v; }
+static int vnode_getwithref(vnode_t v) { (void)v; return 1; }
 void native_marble_storage_register_data(mount_t);
 void native_marble_storage_getattr(mount_t, struct vfs_attr *, vfs_context_t);
 ''' + cap_body + '''
@@ -422,6 +430,9 @@ static int vfs_getattr(mount_t m, struct vfs_attr *a, vfs_context_t c) {
     return 0;
 }
 int main(void) {
+    // Staged-app probes stay quiet when no Info.plist resolves on the host.
+    assert(stagedAppsPopulated() == 0);
+    releaseStagedAppsRoot(NULL);
     const uint64_t gib = 1024ULL * 1024ULL * 1024ULL;
     const uint64_t os_used_blocks = 7ULL * gib / 4096ULL;
     const uint64_t data_blocks = 64ULL * gib / 4096ULL;
