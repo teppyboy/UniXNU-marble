@@ -83,6 +83,10 @@ extern "C" {
 #include "MarbleAdsp.h"
 #include "audio/ShengGpr.h"
 #include "audio/ShengAudioReach.h"
+// [0]=stage (16=started), [1]=last error, [30]=cmds, [32]=last cmd status,
+// [48]=starts, [49]=stops, [50]=submitted, [51]=WRITE_DONE completions,
+// [52]=zero-fill periods, [53]=route starts, [54]=feed calls, [55]=feed frames,
+// [57]=last WRITE_DONE status (0=ok), [58]=IOAudio2 speaker published.
 volatile uint32_t marble_audio_stats[64];
 volatile uint32_t marble_aw_rx[12];
 volatile uint32_t marble_aw_vi[16];
@@ -749,7 +753,9 @@ void stopOutput() {
     unsigned bytes = ar_prm_clock(packet, sizeof(packet), 0x3001, ++token, 0x204, 0);
     command(packet, bytes, AR_OP_PRM_RELEASE);
     ++marble_audio_stats[49];
-    IOLog("MarbleAudio: output stopped %u wanted=%d up=%d\n", marble_audio_stats[49], wanted, up);
+    IOLog("MarbleAudio: output stopped %u wanted=%d up=%d submitted=%u completed=%u zero_fill=%u status=%u\n",
+          marble_audio_stats[49], wanted, up, marble_audio_stats[50],
+          marble_audio_stats[51], marble_audio_stats[52], marble_audio_stats[57]);
 }
 void submitPeriods() {
     constexpr unsigned kRampFrames = kPeriodFrames;
