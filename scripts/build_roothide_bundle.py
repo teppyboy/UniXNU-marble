@@ -40,6 +40,7 @@ REPO = Path(__file__).resolve().parents[1]
 PAGE_SIZE = 16384
 ELLEKIT_SHA256 = '741d3ffd332290c12b06a28f12e79443132203876d5539c7dd92ad18ab6a14d3'
 IRISIN_SHA256 = 'fc2ab90a57c713dae973bad016fd172b03c3637b37f3f70c309aefad24451740'
+ROOTHIDE_MANAGER_SHA256 = '51c2b92260921908bd281bc06285196a2ae73e4d51258fe5f2db10dd5d21dca7'
 ROOTHIDE_BOOTSTRAP_URL = 'https://stripe.owngoal.dev/bootstraps/1900/bootstrap-iphoneos-arm64e.tar.zst'
 ROOTHIDE_BOOTSTRAP_SHA256 = '217da066280cd2d0d1350fb4aeeea1e117f195e25ef8bf6154c4c20f03febe24'
 ROOTHIDE_REQUIRED = (
@@ -680,8 +681,13 @@ def main():
 
     ellekit_deb = (args.inputs / 'ellekit_1.2-3_iphoneos-arm64e.deb').resolve()
     irisin_deb = (args.inputs / 'wiki.qaq.irisin_5.1.11_iphoneos-arm64e.deb').resolve()
+    manager_deb = (args.inputs / 'roothideapp.deb').resolve()
     assert sha256_file(ellekit_deb) == ELLEKIT_SHA256, 'ellekit sha mismatch'
     assert sha256_file(irisin_deb) == IRISIN_SHA256, 'irisin sha mismatch'
+    if manager_deb.is_file():
+        assert sha256_file(manager_deb) == ROOTHIDE_MANAGER_SHA256, 'roothide manager sha mismatch'
+    else:
+        manager_deb = None
 
     out = args.out.resolve()
     if out.exists():
@@ -749,9 +755,12 @@ def main():
         if missing_bootstrap:
             raise RuntimeError(f'RootHide bootstrap missing required paths: {missing_bootstrap}')
 
-        # Overlay ElleKit RootHide 1.2-3 and Irisin 5.1.11.
+        # Overlay ElleKit RootHide 1.2-3, Irisin 5.1.11, and optional RootHide Manager 1.4.0.
         extract_deb(ellekit_deb, prim)
         extract_deb(irisin_deb, prim)
+        manager_app = prim / 'Applications/RootHide.app'
+        if manager_deb is not None:
+            extract_deb(manager_deb, prim)
         normalize_passwd_files(prim)
         generate_passwd_dbs(prim)
 
@@ -931,6 +940,10 @@ def main():
         # re-seal the bundle after signing every Mach-O at 16 KiB pages.
         rewrite_irisin_app_jbroot_refs(prim, irisin_app)
         remove_irisin_jbroot_links(irisin_app)
+        has_manager_app = manager_deb is not None and manager_app.is_dir()
+        if has_manager_app:
+            rewrite_irisin_app_jbroot_refs(prim, manager_app)
+            remove_irisin_jbroot_links(manager_app)
 
         # Re-sign every payload Mach-O at 16 KiB pages (RootHide bootstrap binaries
         # are 4 KiB-signed upstream; codesign metadata is otherwise stale after rpath rewrites).
@@ -954,6 +967,13 @@ def main():
         cdhashes['Applications/irisin.app'] = bundle_cdh
         cdhashes['Applications/irisin.app/irisin'] = next(iter(iris_arch.values()))
         cdhashes_by_arch['Applications/irisin.app/irisin'] = iris_arch
+        if has_manager_app:
+            mgr_bundle_cdh = sign_bundle_16k(manager_app)
+            mgr_exe = manager_app / 'RootHide'
+            mgr_arch = slice_cdhashes(mgr_exe)
+            cdhashes['Applications/RootHide.app'] = mgr_bundle_cdh
+            cdhashes['Applications/RootHide.app/RootHide'] = next(iter(mgr_arch.values()))
+            cdhashes_by_arch['Applications/RootHide.app/RootHide'] = mgr_arch
 
         # Fail closed if any rootless /var/jb symlink leaked into either container.
         leaked_links = []

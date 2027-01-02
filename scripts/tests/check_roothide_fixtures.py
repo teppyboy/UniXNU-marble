@@ -324,7 +324,8 @@ def check_ipa(out: Path, tmp: Path):
     check(r.returncode == 0, 'ipa bundle codesign verify --deep', r.stderr.strip())
     cdhash, detail = check_signed_common('ipa executable', exe, BUNDLE_ID)
     check(cdhash == report['executable_cdhash'], 'ipa report cdhash matches', f'{cdhash} != {report.get("executable_cdhash")}')
-    check(report.get('entitlements') in ({}, None), 'ipa report lists no entitlements', str(report.get('entitlements')))
+    want_ent = {'application-identifier': BUNDLE_ID}
+    check(report.get('entitlements') == want_ent, 'ipa report lists only application-identifier', str(report.get('entitlements')))
 
 
 def check_tweak(out: Path):

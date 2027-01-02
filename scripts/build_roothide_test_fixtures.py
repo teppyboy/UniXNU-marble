@@ -184,9 +184,13 @@ def main():
         exe.chmod(0o755)
         build_info_plist(plist, args.identifier, args.app_name)
 
+        ent_file = work / 'entitlements.plist'
+        ent_file.write_bytes(plistlib.dumps(
+            {'application-identifier': args.identifier}, fmt=plistlib.FMT_XML))
         sign_base = ['codesign', '--force', '--sign', '-',
                      '--pagesize', str(PAGE_SIZE),
                      '--digest-algorithm', 'sha256',
+                     '--entitlements', str(ent_file),
                      '--identifier', args.identifier]
         run(sign_base + [str(exe)])
         run(sign_base + [str(app_dir)])
@@ -219,13 +223,14 @@ def main():
         if parsed.get('CFBundleIdentifier') != args.identifier:
             die('Info.plist CFBundleIdentifier mismatch')
 
-        # Verify no entitlements (non-platform user app).
+        # Verify only the required application-identifier entitlement (non-platform user app).
+        expected_ent = {'application-identifier': args.identifier}
         ent = parse_entitlements(exe)
-        if ent:
-            die(f'executable unexpectedly carries entitlements: {ent}')
+        if ent != expected_ent:
+            die(f'unexpected executable entitlements: {ent!r} (want {expected_ent!r})')
         ent_bundle = parse_entitlements(app_dir)
-        if ent_bundle:
-            die(f'bundle unexpectedly carries entitlements: {ent_bundle}')
+        if ent_bundle != expected_ent:
+            die(f'unexpected bundle entitlements: {ent_bundle!r} (want {expected_ent!r})')
 
         ipa = out_dir / 'marble-roothide-probe.ipa'
         # Zip the complete signed bundle, including the bundle seal that
@@ -264,7 +269,7 @@ def main():
             'identifier': args.identifier,
             'page_size': page_size,
             'arch': arch_out,
-            'entitlements': {},
+            'entitlements': ent,
             'target': TARGET,
         }
         report_path = out_dir / 'ipa-report.json'
