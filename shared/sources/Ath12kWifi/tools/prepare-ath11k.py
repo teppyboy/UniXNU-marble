@@ -30,6 +30,11 @@ for path in sorted(source.glob('*.[ch]')):
                             'queue_delayed_work(ar->ab->workqueue, &ar->channel_update_work, 0)')
         old = function(text, 'ath11k_regd_update_chan_list_work')
         text = text.replace(old, (root / 'tools/patches/ath11k-regd-deferred.c').read_text())
+        bw_old = '\tif (bw >= 80 && bw < 160)\n\t\tbw = 80;\n\telse if (bw >= 40 && bw < 80)\n\t\tbw = 40;\n\telse if (bw >= 20 && bw < 40)\n\t\tbw = 20;\n\telse\n\t\tbw = 0;'
+        bw_new = '\tif (bw >= 160)\n\t\tbw = 160;\n\telse if (bw >= 80)\n\t\tbw = 80;\n\telse if (bw >= 40)\n\t\tbw = 40;\n\telse if (bw >= 20)\n\t\tbw = 20;\n\telse\n\t\tbw = 0;'
+        if text.count(bw_old) != 1:
+            raise SystemExit('ath11k reg.c bandwidth clamp differs')
+        text = text.replace(bw_old, bw_new)
     elif path.name == 'mac.c':
         # mac80211 calls flush while its wiphy mutex is held. The cooperative
         # executor defers ordinary work under mutexes; explicitly flush the

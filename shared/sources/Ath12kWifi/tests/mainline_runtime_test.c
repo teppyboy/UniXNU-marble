@@ -159,6 +159,9 @@ static void join_channel_hint(void) {
   memcpy(bsses[0].bssid, first, ETH_ALEN); bsses[0].signal_dbm = -60; bsses[0].freq_mhz = 2412;
   memcpy(bsses[1].bssid, second, ETH_ALEN); bsses[1].signal_dbm = -40; bsses[1].freq_mhz = 5180;
   assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0) && ui.frequency == 5180);
+  /* Slightly stronger 2.4 GHz beacon still yields to 5 GHz (+20 dBm bias). */
+  bsses[0].signal_dbm = -45; bsses[1].signal_dbm = -60;
+  assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0) && ui.frequency == 5180);
   u8 bytes[64]; struct nw_control_builder builder; struct nw_control_view view;
   assert(!nw_control_begin(&builder, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_SET_PORT, 1, 1, 1, 0));
   assert(!nw_control_decode(bytes, builder.length, &view)); event(NW_CONTROL_SET_PORT, 1, &view);

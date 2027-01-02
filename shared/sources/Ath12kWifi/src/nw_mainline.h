@@ -2,7 +2,9 @@
 #ifndef NW_MAINLINE_H
 #define NW_MAINLINE_H
 struct ieee80211_hw;
+struct wiphy;
 void nw_wifi_hw_ready(struct ieee80211_hw *hw);
+void nw_mainline_refresh_channels(struct wiphy *wiphy);
 int nw_mainline_init(void);
 void nw_mainline_run(void);
 unsigned nw_mainline_wait_ms(unsigned maximum);

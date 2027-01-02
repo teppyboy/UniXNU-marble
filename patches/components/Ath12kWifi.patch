@@ -1,5 +1,5 @@
 diff --git a/include/nw_abi.h b/include/nw_abi.h
-index e342a618859dd9d41eb5699fad40064a21942e1e..f3b364215cab73f4080573d91f5dea9d7fe737c4 100644
+index e342a618859dd9d41eb5699fad40064a21942e1e..66fbc9d28890a4008f092bad8858eb6bace6b691 100644
 --- a/include/nw_abi.h
 +++ b/include/nw_abi.h
 @@ -32,6 +32,7 @@ struct nw_board {
@@ -10,6 +10,15 @@ index e342a618859dd9d41eb5699fad40064a21942e1e..f3b364215cab73f4080573d91f5dea9d
  };
  struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
  /* Cumulative buffer counters; snapshots do not reset live ownership counts. */
+@@ -49,7 +50,7 @@ void nw_wifi_buffer_pool_trim(void);
+ struct nw_bss_info {
+   uint8_t bssid[6]; uint8_t ssid_len; uint8_t ssid[32];
+   uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
+-  uint16_t ie_len; uint8_t ie[384];                  /* the information elements as the access point sent them */
++  uint16_t ie_len; uint8_t ie[1024];                  /* the information elements as the access point sent them */
+ };
+ enum { NW_STA_OFF, NW_STA_IDLE, NW_STA_SCANNING, NW_STA_AUTH, NW_STA_ASSOC, NW_STA_KEYS, NW_STA_UP };
+ enum { NW_RES_OK = 0, NW_RES_NOT_FOUND = 1, NW_RES_TIMEOUT = 2, NW_RES_REJECTED = 3, NW_RES_BAD_KEY = 4, NW_RES_UNSUPPORTED = 5, NW_RES_FAILED = 6 };
 @@ -66,11 +67,29 @@ struct nw_wifi_events {
  };
  void nw_wifi_set_events(const struct nw_wifi_events *ev);
@@ -40,6 +49,18 @@ index e342a618859dd9d41eb5699fad40064a21942e1e..f3b364215cab73f4080573d91f5dea9d
  int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
  /* A successful queue takes ownership; release runs once on the wireless worker.
   * A rejected queue leaves ownership with the caller. No payload copy here. */
+diff --git a/include/nw_control.h b/include/nw_control.h
+index a8f8135cdc97269c1e9cf46ac61a65479e270a23..209238ce851e51bb47e125ab5f48cd6501267a5f 100644
+--- a/include/nw_control.h
++++ b/include/nw_control.h
+@@ -52,6 +52,7 @@ enum nw_control_attribute {
+   NW_CONTROL_ATTR_PREVIOUS_BSSID, NW_CONTROL_ATTR_LOCAL_ONLY,
+   NW_CONTROL_ATTR_ETHERTYPE, NW_CONTROL_ATTR_ACKED, NW_CONTROL_ATTR_REQUEST_IE,
+   NW_CONTROL_ATTR_NO_ACK, NW_CONTROL_ATTR_WAIT, NW_CONTROL_ATTR_NO_CCK,
++  NW_CONTROL_ATTR_AUTH_DATA,
+   NW_CONTROL_ATTR_COUNT
+ };
+ /* Cipher and AKM values are IEEE suite selectors, not wpa_supplicant enums.
 diff --git a/shim/include/linux/dmi.h b/shim/include/linux/dmi.h
 index a18a088e0e3034bf2ec5635c59fa9e5ca416a332..4d1e2bf8e009807bd28b36318382831c029b88d0 100644
 --- a/shim/include/linux/dmi.h
@@ -354,7 +375,7 @@ index b50e0ac864e8ff0177dbe5970109b6f7ce8bc803..43cd2835cdcd7537908cf817ffc0389c
    }
    g_depth--;
 diff --git a/src/nw_cfg80211_control.c b/src/nw_cfg80211_control.c
-index f60bd2586cc5da9173e403eeab39be7985f89fe9..411af8071cea79612b76b070f6a0712c78b507ab 100644
+index f60bd2586cc5da9173e403eeab39be7985f89fe9..ca1ee381a8acd4cf7916906fde2ade72937f0776 100644
 --- a/src/nw_cfg80211_control.c
 +++ b/src/nw_cfg80211_control.c
 @@ -103,21 +103,43 @@ static int scan(struct cfg80211_registered_device *rdev, const struct nw_control
@@ -417,7 +438,33 @@ index f60bd2586cc5da9173e403eeab39be7985f89fe9..411af8071cea79612b76b070f6a0712c
    }
    spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
    if (result) snapshot_free();
-@@ -388,7 +410,15 @@ static void closed(void *unused, uint64_t session) {
+@@ -165,13 +187,15 @@ static struct cfg80211_bss *find_bss(struct cfg80211_registered_device *rdev, co
+ static int authenticate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
+   uint32_t auth, local = 0;
+   if (!rdev->ops->auth) return -EOPNOTSUPP;
+-  if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) || auth != NL80211_AUTHTYPE_OPEN_SYSTEM) return -EINVAL;
++  if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) ||
++      (auth != NL80211_AUTHTYPE_OPEN_SYSTEM && auth != NL80211_AUTHTYPE_SAE)) return -EINVAL;
+   nw_control_get_u32(request, NW_CONTROL_ATTR_LOCAL_ONLY, &local);
+   if (local) return 0; /* cfg80211 no longer tracks local authentication state. */
+   struct cfg80211_auth_request auth_request = { .auth_type = auth, .link_id = -1 };
+   auth_request.bss = find_bss(rdev, request);
+   if (!auth_request.bss) return -ENOENT;
+   auth_request.ie = nw_control_get(request, NW_CONTROL_ATTR_IE, &auth_request.ie_len);
++  auth_request.auth_data = nw_control_get(request, NW_CONTROL_ATTR_AUTH_DATA, &auth_request.auth_data_len);
+   int result = cfg80211_mlme_auth(rdev, primary, &auth_request);
+   cfg80211_put_bss(&rdev->wiphy, auth_request.bss);
+   return result;
+@@ -185,7 +209,7 @@ static int associate(struct cfg80211_registered_device *rdev, const struct nw_co
+       nw_control_get_u32(request, NW_CONTROL_ATTR_MFP, &mfp) || mfp > 1) return -EINVAL;
+   if ((pairwise && !cipher_supported(&rdev->wiphy, pairwise)) ||
+       (group && !cipher_supported(&rdev->wiphy, group)) ||
+-      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256)) return -EOPNOTSUPP;
++      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE)) return -EOPNOTSUPP;
+   struct cfg80211_assoc_request assoc_request = { .link_id = -1, .use_mfp = mfp };
+   assoc_request.bss = find_bss(rdev, request);
+   if (!assoc_request.bss) return -ENOENT;
+@@ -388,7 +412,15 @@ static void closed(void *unused, uint64_t session) {
  int nw_cfg80211_begin_attempt(void) {
    if (!owner || !primary) return -ENOTCONN;
    if (!radio_enabled) return -ERFKILL;
@@ -434,7 +481,7 @@ index f60bd2586cc5da9173e403eeab39be7985f89fe9..411af8071cea79612b76b070f6a0712c
    int result = dev_open(primary, NULL); rtnl_unlock();
    return result;
  }
-@@ -396,12 +426,29 @@ int nw_cfg80211_set_power(int enabled) {
+@@ -396,12 +428,29 @@ int nw_cfg80211_set_power(int enabled) {
    if (!primary) return -ENODEV;
    if (radio_enabled == !!enabled && (!enabled || netif_running(primary))) return 0;
    rtnl_lock();
@@ -577,7 +624,7 @@ index 045931965474949dba52c5ab02286a760adaa804..abe1af29e052e977645a23751cf45313
 +  memcpy(address,mac,6); return 0;
 +}
 diff --git a/src/nw_mainline.c b/src/nw_mainline.c
-index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3383e517c 100644
+index b086bc0698a9e7c50ed89818a378c05cc4de5c24..ff7981cb8b634e8da70b1274b28ad21bd1395baa 100644
 --- a/src/nw_mainline.c
 +++ b/src/nw_mainline.c
 @@ -12,18 +12,51 @@ static spinlock_t boundary_lock;
@@ -664,13 +711,17 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
    lx_shared_spin_unlock(&boundary_lock); spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
  }
  static int packet_read(void *context, size_t offset, void *destination, size_t length) {
-@@ -87,8 +122,21 @@ static void ready(struct net_device *dev) {
-   lx_shared_spin_lock(&boundary_lock);
-   memcpy(status.mac, dev->dev_addr, ETH_ALEN); status.state = NW_STA_IDLE;
-   status.channels = ieee80211_get_num_supported_channels(dev->ieee80211_ptr->wiphy);
+@@ -82,13 +117,32 @@ static int input(struct net_device *dev, struct sk_buff *packet) {
+   kfree_skb(packet); return 0;
+ }
+ static void input_flush(struct net_device *dev) { (void)dev; if (nw_events.rx_flush) nw_events.rx_flush(); }
++void nw_mainline_refresh_channels(struct wiphy *wiphy) {
++  if (!wiphy) return;
++  lx_shared_spin_lock(&boundary_lock);
++  status.channels = ieee80211_get_num_supported_channels(wiphy);
 +  channel_count = 0;
 +  for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-+    struct ieee80211_supported_band *supported = dev->ieee80211_ptr->wiphy->bands[band];
++    struct ieee80211_supported_band *supported = wiphy->bands[band];
 +    if (!supported) continue;
 +    for (unsigned i = 0; i < supported->n_channels && channel_count < ARRAY_SIZE(channel_snapshot); i++) {
 +      struct ieee80211_channel *channel = &supported->channels[i];
@@ -680,13 +731,21 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
 +        ((channel->flags & IEEE80211_CHAN_RADAR) ? 4 : 0), channel->max_power };
 +    }
 +  }
++  lx_shared_spin_unlock(&boundary_lock);
++}
+ static void ready(struct net_device *dev) {
+   dev->input = input; dev->input_flush = input_flush;
+   lx_shared_spin_lock(&boundary_lock);
+   memcpy(status.mac, dev->dev_addr, ETH_ALEN); status.state = NW_STA_IDLE;
+-  status.channels = ieee80211_get_num_supported_channels(dev->ieee80211_ptr->wiphy);
    lx_shared_spin_unlock(&boundary_lock);
++  nw_mainline_refresh_channels(dev->ieee80211_ptr->wiphy);
    nw_wifi_hw_ready(wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy));
 +  lx_shared_spin_lock(&boundary_lock); power_save.state.pending = true; lx_shared_spin_unlock(&boundary_lock);
    nw_wifi_stats.stage = 4;
  }
  static void clear_connection(unsigned state) {
-@@ -102,14 +150,27 @@ static void event(unsigned operation, int result, const struct nw_control_view *
+@@ -102,14 +156,27 @@ static void event(unsigned operation, int result, const struct nw_control_view *
    uint32_t value; size_t length;
    if (operation == NW_CONTROL_SCAN_DONE) {
      if (dev) scan_snapshot(dev);
@@ -717,7 +776,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
    case NW_CONTROL_AUTHENTICATE: {
      status.state = NW_STA_AUTH;
      const void *ssid = nw_control_get(view, NW_CONTROL_ATTR_SSID, &length);
-@@ -132,8 +193,10 @@ static void event(unsigned operation, int result, const struct nw_control_view *
+@@ -132,8 +199,10 @@ static void event(unsigned operation, int result, const struct nw_control_view *
      break;
    }
    case NW_CONTROL_SET_PORT:
@@ -729,7 +788,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
        status.state = NW_STA_UP; status.result = NW_RES_OK;
        lx_shared_spin_unlock(&boundary_lock); if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK); return;
      }
-@@ -145,15 +208,22 @@ static void event(unsigned operation, int result, const struct nw_control_view *
+@@ -145,15 +214,22 @@ static void event(unsigned operation, int result, const struct nw_control_view *
      }
      break;
    case NW_CONTROL_SET_OPERSTATE:
@@ -754,7 +813,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
      bool failed_join = join_waiting; join_waiting = false;
      clear_connection(status.state == NW_STA_OFF ? NW_STA_OFF : NW_STA_IDLE); epoch++;
      lx_shared_spin_unlock(&boundary_lock);
-@@ -165,8 +235,14 @@ static void event(unsigned operation, int result, const struct nw_control_view *
+@@ -165,8 +241,14 @@ static void event(unsigned operation, int result, const struct nw_control_view *
    }
    case NW_CONTROL_REPORT_RESULT:
      if (!nw_control_get_u32(view, NW_CONTROL_ATTR_REASON, &value) && value == NW_CONTROL_SCAN_REQUEST) {
@@ -771,7 +830,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
      }
      if (result) {
        join_waiting = false;
-@@ -181,7 +257,8 @@ static void event(unsigned operation, int result, const struct nw_control_view *
+@@ -181,7 +263,8 @@ static void event(unsigned operation, int result, const struct nw_control_view *
  int nw_mainline_init(void) {
    spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false;
    memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = false;
@@ -781,7 +840,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
    join_waiting = false; join_deadline = 0;
    INIT_WORK(&transmit_work, transmit_run);
    /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
-@@ -191,15 +268,54 @@ int nw_mainline_init(void) {
+@@ -191,15 +274,54 @@ int nw_mainline_init(void) {
    return 0;
  }
  int nw_wifi_scan(const u8 *ssid, size_t length) {
@@ -843,7 +902,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
    lx_shared_spin_unlock(&boundary_lock); return 0;
  }
  int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char *password, size_t password_length) {
-@@ -207,7 +323,7 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
+@@ -207,42 +329,86 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
        (password && password_length < 8) || (!password && password_length)) return -EINVAL;
    lx_shared_spin_lock(&boundary_lock);
    if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
@@ -852,7 +911,21 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
    memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
    memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
    if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
-@@ -222,27 +338,69 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
+-  /* The Settings list already identifies candidate channels. Limit only the
+-   * first scan, leaving upstream free to expand its search on a later retry. */
+-  int best_signal = -200;
++  /* The Settings list already identifies candidate channels. Prefer 5 GHz
++   * over slightly stronger 2.4 GHz beacons (+20 dBm bias); explicit BSSIDs match directly. */
++  int best_score = -200;
+   for (unsigned i = 0; i < bss_count; i++) {
+     const struct nw_bss_info *bss = &bsses[i];
+     if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
+-        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;
+-    best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
++        (address && !ether_addr_equal(address, bss->bssid))) continue;
++    int score = (int)bss->signal_dbm + (bss->freq_mhz >= 4900 ? 20 : 0);
++    if (score <= best_score) continue;
++    best_score = score; ui.frequency = bss->freq_mhz;
    }
    if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
    clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
@@ -929,7 +1002,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
  }
  void nw_wifi_status_get(struct nw_wifi_status *out) { lx_shared_spin_lock(&boundary_lock); *out = status; lx_shared_spin_unlock(&boundary_lock); }
  void nw_mainline_rate_update(const u8 *bssid, unsigned rate) {
-@@ -264,7 +422,7 @@ void nw_mainline_signal_update(const u8 *bssid, int signal) {
+@@ -264,7 +430,7 @@ void nw_mainline_signal_update(const u8 *bssid, int signal) {
  static int queue_packet(struct tx_packet *packet) {
    unsigned length = packet->length; packet->next = NULL;
    lx_shared_spin_lock(&boundary_lock);
@@ -938,7 +1011,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
      lx_shared_spin_unlock(&boundary_lock); lx_free(packet); return -ENOBUFS;
    }
    packet->epoch = epoch;
-@@ -335,23 +493,47 @@ void nw_mainline_run(void) {
+@@ -335,23 +501,47 @@ void nw_mainline_run(void) {
      } else {
        nw_wifi_stats.last_err = result;
        /* An unsuccessful enable remains off; a new UI request can retry it. */
@@ -994,7 +1067,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
      int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
      if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
        result = nw_cfg80211_begin_attempt();
-@@ -365,15 +547,27 @@ void nw_mainline_run(void) {
+@@ -365,15 +555,27 @@ void nw_mainline_run(void) {
      } else if (!result && pending.operation == NW_CONTROL_DISCONNECT_REQUEST) {
        result = nw_cfg80211_begin_attempt();
        if (!result) nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
@@ -1026,7 +1099,7 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
          if (pending.operation == NW_CONTROL_JOIN_REQUEST) { status.state = NW_STA_AUTH; status.result = NW_RES_OK; epoch++; }
        }
        lx_shared_spin_unlock(&boundary_lock);
-@@ -382,13 +576,26 @@ void nw_mainline_run(void) {
+@@ -382,13 +584,26 @@ void nw_mainline_run(void) {
    }
    memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll();
  }
@@ -1055,11 +1128,16 @@ index b086bc0698a9e7c50ed89818a378c05cc4de5c24..6bc1d6ddd7d55ea7bfeca71df5fc21f3
    cancel_work_sync(&transmit_work);
    while (nw_mainline_pending()) transmit();
 diff --git a/src/nw_mainline.h b/src/nw_mainline.h
-index 945a4f75fc2c2604191f1d333161eebf066b639e..2547a5b61d6d1555dfdc1d3ed96e7a7759e5e143 100644
+index 945a4f75fc2c2604191f1d333161eebf066b639e..bf908dfa4d1b58012bec09cea008f66744c69f43 100644
 --- a/src/nw_mainline.h
 +++ b/src/nw_mainline.h
-@@ -5,6 +5,7 @@ struct ieee80211_hw;
+@@ -2,9 +2,12 @@
+ #ifndef NW_MAINLINE_H
+ #define NW_MAINLINE_H
+ struct ieee80211_hw;
++struct wiphy;
  void nw_wifi_hw_ready(struct ieee80211_hw *hw);
++void nw_mainline_refresh_channels(struct wiphy *wiphy);
  int nw_mainline_init(void);
  void nw_mainline_run(void);
 +unsigned nw_mainline_wait_ms(unsigned maximum);
@@ -1210,6 +1288,21 @@ index 58828625712cad102911828bdd47e0e65d31f623..65eedbd88f3fa37d0527c6b5e30013e1
    BUFFER_ADD(expansions, 1); if (shared) BUFFER_ADD(cow, 1); return 0;
  }
  int skb_linearize(struct sk_buff *s) { return s->data_len ? pskb_expand_head(s, 0, 0, 0) : 0; }
+diff --git a/src/nw_pci.c b/src/nw_pci.c
+index 0b8aa310060f4456f680930ee170170561fcdbda..95481260a87acf76548886428abc950e6dd4ed20 100644
+--- a/src/nw_pci.c
++++ b/src/nw_pci.c
+@@ -57,8 +57,8 @@ int pci_register_driver(struct pci_driver *drv) {
+   device_initialize(&g_dev.dev);
+   g_dev.msi_cap = nw_board->msi_cap; g_dev.bus = &g_bus;
+   { u32 sub = 0; if (!nw_board->cfg_read(0x2c, 4, &sub)) { g_dev.subsystem_vendor = sub & 0xffff; g_dev.subsystem_device = sub >> 16; } }   /* the board file is picked by these */
+-  /* The endpoint reads host memory in the largest pieces its device control register allows: ask for the smallest (128 bytes). */
+-  { u32 ctl = 0; if (!nw_board->cfg_read(0x80000008, 2, &ctl)) { nw_board->cfg_write(0x80000008, 2, ctl & ~0x7000u); nw_board->cfg_read(0x80000008, 2, &sub_ctl_after); lx_log(6, "pci: device control %04x -> %04x", ctl, sub_ctl_after); } }
++  /* Preserve firmware Max_Read_Request_Size, ensuring at least 512 bytes (2 << 12) instead of throttling to 128 B. */
++  { u32 ctl = 0; if (!nw_board->cfg_read(0x80000008, 2, &ctl)) { u32 mrrs = ctl & 0x7000u; u32 target = mrrs < (2u << 12) ? ((ctl & ~0x7000u) | (2u << 12)) : ctl; if (target != ctl) nw_board->cfg_write(0x80000008, 2, target); nw_board->cfg_read(0x80000008, 2, &sub_ctl_after); lx_log(4, "pci: device control %04x -> %04x", ctl, sub_ctl_after); } }
+   for (const struct pci_device_id *id = drv->id_table; id && id->vendor; id++)
+     if (id->device == g_dev.device) return drv->probe(&g_dev, id);
+   return -ENODEV; }
 diff --git a/src/nw_wifi.c b/src/nw_wifi.c
 index 24f470c1b4689d26cce565ad22a32f121a64d516..7ba85418809ec08c2428e61b19851890585cb7e5 100644
 --- a/src/nw_wifi.c
@@ -1298,10 +1391,10 @@ index 24f470c1b4689d26cce565ad22a32f121a64d516..7ba85418809ec08c2428e61b19851890
    return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
 diff --git a/src/nw_wifi_ath11k.c b/src/nw_wifi_ath11k.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..422b218f1135fc2ae091261e30cda162681b65a8
+index 0000000000000000000000000000000000000000..5a420574200f67b22446531d26c84072dace7c89
 --- /dev/null
 +++ b/src/nw_wifi_ath11k.c
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,224 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Marble WCN6855 hw2.1 transport over the shared mac80211/control runtime. */
 +#include "lx_pci.h"
@@ -1456,7 +1549,11 @@ index 0000000000000000000000000000000000000000..422b218f1135fc2ae091261e30cda162
 +    spin_unlock_bh(&ar->data_lock);
 +    if (rate) nw_mainline_rate_update(state.bssid,rate);
 +    if (signal) nw_mainline_signal_update(state.bssid,signal);
-+    snprintf(text,size,"freq %u rssi %d tx %u.%u Mbps",state.freq_mhz,signal,rate/10,rate%10);
++    snprintf(text,size,"freq %u rssi %d tx %u.%u Mbps bw %u phy0 %02x vht %08x",
++             state.freq_mhz,signal,rate/10,rate%10,
++             20u<<min_t(unsigned,link->bandwidth,4),
++             link->he_cap.he_cap_elem.phy_cap_info[0],
++             link->vht_cap.cap);
 +  }
 +  rcu_read_unlock();
 +}
@@ -1502,7 +1599,14 @@ index 0000000000000000000000000000000000000000..422b218f1135fc2ae091261e30cda162
 +    struct nw_wifi_status station; nw_wifi_status_get(&station);
 +    /* Associated links refresh signal each second; an idle radio needs no 1 Hz wake. */
 +    next_signal = lx_now_ms() + (station.state == NW_STA_UP ? 1000 : 10000);
++    nw_mainline_refresh_channels(g_hw->wiphy);
 +    char link[128]; nw_wifi_link_state(link, sizeof(link));
++    static unsigned last_freq, last_bw, last_state;
++    unsigned bw = __atomic_load_n(&link_info[3], __ATOMIC_ACQUIRE);
++    if (station.state == NW_STA_UP && link[0] &&
++        (station.state != last_state || station.freq_mhz != last_freq || bw != last_bw))
++      lx_log(4, "wifi: link %s", link);
++    last_state = station.state; last_freq = station.freq_mhz; last_bw = bw;
 +  }
 +  const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;
 +  return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
@@ -1555,10 +1659,20 @@ index 24c2ae4a9f046830511468615608c25dff6819a3..48cc9217073237ccb870133612428bb5
    nw_wifi_buffer_stats_get(&after); assert(!after.pool_cached_blocks && !after.pool_cached_bytes);
    nw_wifi_buffer_pool_configure(16384);
 diff --git a/tests/mainline_runtime_test.c b/tests/mainline_runtime_test.c
-index 85223df67541a310789d3665000d953ba1142f07..2a85e70898378325b1e68fa384eace287c94a6a2 100644
+index 85223df67541a310789d3665000d953ba1142f07..215e215f6ba55d36d54271629976cadf354e7855 100644
 --- a/tests/mainline_runtime_test.c
 +++ b/tests/mainline_runtime_test.c
-@@ -182,13 +182,60 @@ static void power_and_scan_ordering(struct net_device *dev) {
+@@ -159,6 +159,9 @@ static void join_channel_hint(void) {
+   memcpy(bsses[0].bssid, first, ETH_ALEN); bsses[0].signal_dbm = -60; bsses[0].freq_mhz = 2412;
+   memcpy(bsses[1].bssid, second, ETH_ALEN); bsses[1].signal_dbm = -40; bsses[1].freq_mhz = 5180;
+   assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0) && ui.frequency == 5180);
++  /* Slightly stronger 2.4 GHz beacon still yields to 5 GHz (+20 dBm bias). */
++  bsses[0].signal_dbm = -45; bsses[1].signal_dbm = -60;
++  assert(!nw_wifi_connect(name, sizeof(name) - 1, NULL, NULL, 0) && ui.frequency == 5180);
+   u8 bytes[64]; struct nw_control_builder builder; struct nw_control_view view;
+   assert(!nw_control_begin(&builder, bytes, sizeof(bytes), NW_CONTROL_REQUEST, NW_CONTROL_SET_PORT, 1, 1, 1, 0));
+   assert(!nw_control_decode(bytes, builder.length, &view)); event(NW_CONTROL_SET_PORT, 1, &view);
+@@ -182,13 +185,60 @@ static void power_and_scan_ordering(struct net_device *dev) {
    nw_wifi_power(1); assert(!nw_wifi_scan(NULL, 0));
    assert(radio.pending && ui.operation == NW_CONTROL_SCAN_REQUEST); /* Scan cannot replace the power vote. */
    nw_mainline_run(); assert(netif_running(dev) && !radio.pending && radio.enabled);
@@ -1622,7 +1736,7 @@ index 85223df67541a310789d3665000d953ba1142f07..2a85e70898378325b1e68fa384eace28
  static void notification_boundary(struct net_device *dev) {
    uint64_t session; assert(!nw_wifi_control_attach(&session));
    u8 bytes[64]; struct nw_control_builder info;
-@@ -241,7 +288,7 @@ int main(void) {
+@@ -241,7 +291,7 @@ int main(void) {
    assert(starts == 1 && interfaces == 1);
    assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
    assert(!nw_cfg80211_set_power(1)); assert(netif_running(dev) && interfaces == 1 && starts == 2);
@@ -1709,18 +1823,62 @@ index d0d902d889cc03f47f50d1504e8271b4a3b0f634..52e4c71bfdae9af98dd473ccb076f756
    return 0;
  }
 diff --git a/tools/build-supplicant.py b/tools/build-supplicant.py
-index 6b4826e32428c863a9e24914320cd9ffbecb4e32..831f2f0b41e073397b08ad8c1c8b4ac42849dac2 100644
+index 6b4826e32428c863a9e24914320cd9ffbecb4e32..6fd6dc4defbb0a9733a75198ffa3933a4dfee596 100644
 --- a/tools/build-supplicant.py
 +++ b/tools/build-supplicant.py
-@@ -25,7 +25,7 @@ flags = ["-O2", "-g", "-Wall", "-MMD", "-Werror=implicit-function-declaration",
- link = []
+@@ -3,11 +3,30 @@
+ import argparse
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ import shlex
+ import shutil
+ import subprocess
+ 
++def find_openssl(target):
++    override = os.environ.get("MARBLE_OPENSSL_DIR")
++    if override:
++        base = Path(override)
++        lib = base / "lib" if (base / "lib/libcrypto.a").is_file() else base
++        return base / "include", lib
++    if target == "ios":
++        repo = root.parents[2]
++        candidates = sorted((repo / "outputs/UniXNU_marble/build/firmware/firmware-stack/.cache/appsync-signer").glob("crypto-*/libcrypto.a"))
++        if not candidates:
++            raise SystemExit("missing static iOS OpenSSL libcrypto.a; set MARBLE_OPENSSL_DIR or build appsync signer")
++        base = candidates[-1].parent
++        return base / "include", base
++    for candidate in (Path("/opt/homebrew/opt/openssl@3"), Path("/usr/local/opt/openssl@3")):
++        if (candidate / "lib/libcrypto.a").is_file():
++            return candidate / "include", candidate / "lib"
++    raise SystemExit("missing host OpenSSL; set MARBLE_OPENSSL_DIR")
++
+ root = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument("--target", choices=("host", "ios"), default="ios")
+@@ -19,14 +38,17 @@ output.mkdir(exist_ok=True)
+ (output / "report.json").unlink(missing_ok=True)
+ compiler = shutil.which("clang")
+ if not compiler: raise SystemExit("clang is required")
++openssl_inc, openssl_lib = find_openssl(args.target)
+ flags = ["-O2", "-g", "-Wall", "-MMD", "-Werror=implicit-function-declaration",
+          "-I" + str(root / "include"), "-I" + str(root / "userspace"),
+-         "-I" + str(root / "out/wpa-src/wpa_supplicant")]
+-link = []
++         "-I" + str(root / "out/wpa-src/wpa_supplicant"),
++         "-I" + str(openssl_inc)]
++link = ["-L" + str(openssl_lib)]
  if args.target == "ios":
      sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
 -    link = ["-target", "arm64e-apple-ios27.0", "-isysroot", sdk]
-+    link = ["-target", "arm64e-apple-ios18.0", "-isysroot", sdk]
-     flags += link
+-    flags += link
++    ios_flags = ["-target", "arm64e-apple-ios18.0", "-isysroot", sdk]
++    link = [*ios_flags, *link]
++    flags += ios_flags
  command = ["make", f"-j{args.jobs}", "wpa_supplicant", "V=1", f"CC={compiler}",
             f"BUILDDIR={output}", f"EXTRA_CFLAGS={shlex.join(flags)}", f"LDFLAGS={shlex.join(link)}"]
+ # Upstream shares this output between target-specific object directories.
 diff --git a/tools/fetch-sources.py b/tools/fetch-sources.py
 index d3ee17f473fc18e67ed4aaaef58f0fba8e2c89f5..c20e4644e1686da9320f94f9beec78999ab9c693 100644
 --- a/tools/fetch-sources.py
@@ -1804,10 +1962,10 @@ index 0000000000000000000000000000000000000000..ef20682101a6e131641e5d4567b19076
 +}
 diff --git a/tools/prepare-ath11k.py b/tools/prepare-ath11k.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..94faa6cffb76db0eb3d22c52fb547f25ca81c8c8
+index 0000000000000000000000000000000000000000..80d9dadd4a71b4a9b9ef6fe59278cfb24ba95d38
 --- /dev/null
 +++ b/tools/prepare-ath11k.py
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,62 @@
 +#!/usr/bin/env python3
 +"""Stage the locked ath11k sources for the marble WCN6855 transport."""
 +from pathlib import Path
@@ -1840,6 +1998,11 @@ index 0000000000000000000000000000000000000000..94faa6cffb76db0eb3d22c52fb547f25
 +                            'queue_delayed_work(ar->ab->workqueue, &ar->channel_update_work, 0)')
 +        old = function(text, 'ath11k_regd_update_chan_list_work')
 +        text = text.replace(old, (root / 'tools/patches/ath11k-regd-deferred.c').read_text())
++        bw_old = '\tif (bw >= 80 && bw < 160)\n\t\tbw = 80;\n\telse if (bw >= 40 && bw < 80)\n\t\tbw = 40;\n\telse if (bw >= 20 && bw < 40)\n\t\tbw = 20;\n\telse\n\t\tbw = 0;'
++        bw_new = '\tif (bw >= 160)\n\t\tbw = 160;\n\telse if (bw >= 80)\n\t\tbw = 80;\n\telse if (bw >= 40)\n\t\tbw = 40;\n\telse if (bw >= 20)\n\t\tbw = 20;\n\telse\n\t\tbw = 0;'
++        if text.count(bw_old) != 1:
++            raise SystemExit('ath11k reg.c bandwidth clamp differs')
++        text = text.replace(bw_old, bw_new)
 +    elif path.name == 'mac.c':
 +        # mac80211 calls flush while its wiphy mutex is held. The cooperative
 +        # executor defers ordinary work under mutexes; explicitly flush the
@@ -1981,8 +2144,33 @@ index 0000000000000000000000000000000000000000..894ddf6f05888c1c6e31b6d5478034a6
 +ath11k:p2p.c
 +ath11k:mhi.c
 +ath11k:pci.c
+diff --git a/tools/test-supplicant.py b/tools/test-supplicant.py
+index e807c6685ad7baf2d9353f617baf37b20ae99c39..df94cbad3df7def6f0571e1c5ed301016dfe8000 100644
+--- a/tools/test-supplicant.py
++++ b/tools/test-supplicant.py
+@@ -24,15 +24,17 @@ commands = [shlex.split(line) for line in (root / "out/wpa-host/build.log").read
+ if len(commands) != 1: raise SystemExit("missing actual supplicant link command")
+ objects = [item for item in commands[0] if item.endswith(".o") and item not in
+            (str(build / "main.o"), str(build / "src/drivers/nw_control_client.o"))]
+-flags = ["-O1", "-g", "-pthread", "-DCONFIG_CTRL_IFACE", "-DCONFIG_DRIVER_SHENG", "-DCONFIG_SME", "-DCONFIG_NO_TKIP"]
++link_extra = [item for item in commands[0] if item.startswith("-L") or item == "-lcrypto"]
++flags = ["-O1", "-g", "-pthread", "-DCONFIG_CTRL_IFACE", "-DCONFIG_DRIVER_SHENG", "-DCONFIG_SME", "-DCONFIG_NO_TKIP", "-DCONFIG_SAE"]
+ for directory in ("out/wpa-src/src", "out/wpa-src/src/utils", "out/wpa-src/wpa_supplicant", "include", "userspace"):
+     flags += ["-I", str(root / directory)]
+ compiler = commands[0][0]
+ subprocess.run([compiler, *flags, "-Dnw_control_client_open=nw_unused_native_open", "-c",
+     str(root / "userspace/nw_control_client.c"), "-o", str(out / "client.o")], check=True)
++extra_crypto = [] if any(obj.endswith("/crypto_openssl.o") for obj in objects) else [str(root / "out/wpa-src/src/crypto/aes-wrap.c")]
+ subprocess.run([compiler, *flags, str(root / "tests/supplicant_test.c"),
+-    str(root / "out/wpa-src/src/crypto/aes-wrap.c"), str(out / "client.o"),
+-    *objects, "-o", str(out / "supplicant-test")], check=True)
++    *extra_crypto, str(out / "client.o"),
++    *objects, *link_extra, "-o", str(out / "supplicant-test")], check=True)
+ config = out / "test.conf"
+ config.write_text("ap_scan=1\n")
+ output = ""
 diff --git a/userspace/driver_sheng.c b/userspace/driver_sheng.c
-index ec1598d897b3c8b47f9cd4cfb3dbdc185f3f15db..f8489f89af1ade03583b233804caeebaa69b624f 100644
+index ec1598d897b3c8b47f9cd4cfb3dbdc185f3f15db..33b2206c7b9cef38870606444a5836b6bb33ef61 100644
 --- a/userspace/driver_sheng.c
 +++ b/userspace/driver_sheng.c
 @@ -17,6 +17,7 @@ struct sheng_driver {
@@ -2049,7 +2237,33 @@ index ec1598d897b3c8b47f9cd4cfb3dbdc185f3f15db..f8489f89af1ade03583b233804caeeba
  }
  static struct wpa_scan_results *sheng_scan_results(void *priv)
  {
-@@ -343,6 +357,20 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
+@@ -184,16 +198,21 @@ static int sheng_authenticate(void *priv, struct wpa_driver_auth_params *paramet
+   /* Fast association can reuse fresh BSS results without calling scan2. */
+   driver->join_frequency = 0;
+   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
+-  /* This profile advertises open authentication plus WPA2-PSK, not WEP/SAE. */
+-  if (!parameters->bssid || parameters->auth_alg != WPA_AUTH_ALG_OPEN ||
+-      parameters->ssid_len > SSID_MAX_LEN || parameters->auth_data_len ||
++  /* This profile advertises open authentication plus WPA2-PSK and WPA3-SAE. */
++  if (!parameters->bssid ||
++      (parameters->auth_alg != WPA_AUTH_ALG_OPEN && parameters->auth_alg != WPA_AUTH_ALG_SAE) ||
++      parameters->ssid_len > SSID_MAX_LEN ||
++      (parameters->auth_alg == WPA_AUTH_ALG_OPEN && parameters->auth_data_len) ||
+       parameters->wep_key_len[0] || parameters->wep_key_len[1] ||
+       parameters->wep_key_len[2] || parameters->wep_key_len[3]) return -1;
++  u32 auth_type = parameters->auth_alg == WPA_AUTH_ALG_SAE ? 4u : 0u; /* NL80211_AUTHTYPE_SAE : OPEN */
+   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_AUTHENTICATE)) return -1;
+   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, parameters->bssid, ETH_ALEN) ||
+       nw_control_put(&b, NW_CONTROL_ATTR_SSID, parameters->ssid, parameters->ssid_len) ||
+       nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, parameters->freq) ||
+-      nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, 0) ||
++      nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, auth_type) ||
++      (parameters->auth_data && parameters->auth_data_len &&
++       nw_control_put(&b, NW_CONTROL_ATTR_AUTH_DATA, parameters->auth_data, parameters->auth_data_len)) ||
+       nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, parameters->local_state_change) ||
+       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->ie, parameters->ie_len)) return sheng_invalid(&b);
+   int result = sheng_rpc(driver, &b, &reply);
+@@ -343,6 +362,20 @@ static void sheng_event(struct sheng_driver *driver, const struct nw_control_vie
      if (view->header.generation < driver->generation) return;
      driver->generation = view->header.generation;
      nw_control_client_generation(driver->client, driver->generation);
@@ -2070,8 +2284,20 @@ index ec1598d897b3c8b47f9cd4cfb3dbdc185f3f15db..f8489f89af1ade03583b233804caeeba
      if (operation != NW_CONTROL_SCAN_REQUEST) driver->join_frequency = 0;
      if (operation == NW_CONTROL_JOIN_REQUEST) {
        u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
+@@ -477,9 +510,9 @@ static void *sheng_init(void *context, const char *ifname)
+   os_memcpy(driver->address, address, ETH_ALEN);
+   driver->generation = reply.header.generation;
+   nw_control_client_generation(driver->client, driver->generation);
+-  driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_CONTROL_PORT;
++  driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_CONTROL_PORT | WPA_DRIVER_FLAGS_SAE;
+   driver->capability.flags2 = WPA_DRIVER_FLAGS2_CONTROL_PORT_RX | WPA_DRIVER_FLAGS2_CONTROL_PORT_TX_STATUS;
+-  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK | WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256;
++  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK | WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE;
+   driver->capability.auth = WPA_DRIVER_AUTH_OPEN;
+   size_t cipher_length;
+   const u8 *ciphers = nw_control_get(&reply, NW_CONTROL_ATTR_CIPHERS, &cipher_length);
 diff --git a/userspace/nw_supplicant_frontend.c b/userspace/nw_supplicant_frontend.c
-index 4c8058a686e721aec6414c3fdf16efae8239fa4f..9223893ae290ff8d18ed6ab0090513711f835e2b 100644
+index 4c8058a686e721aec6414c3fdf16efae8239fa4f..f3734addf9b672a61841eaf94abb984106e4a8d3 100644
 --- a/userspace/nw_supplicant_frontend.c
 +++ b/userspace/nw_supplicant_frontend.c
 @@ -35,6 +35,15 @@ static int fixed_command(struct wpa_supplicant *supplicant, const char *text)
@@ -2098,7 +2324,24 @@ index 4c8058a686e721aec6414c3fdf16efae8239fa4f..9223893ae290ff8d18ed6ab009051371
    if (fixed_command(supplicant, "REMOVE_NETWORK all")) return -1;
    char text[512] = "ADD_NETWORK";
    int id = command(supplicant, text, 1);
-@@ -87,7 +97,22 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view
+@@ -65,7 +75,7 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view
+     if (command(supplicant, text, 0)) goto fail;
+   }
+   os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id,
+-              password_length ? "WPA-PSK WPA-PSK-SHA256" : "NONE");
++              !password_length ? "NONE" : password_length == 64 ? "WPA-PSK WPA-PSK-SHA256" : "WPA-PSK WPA-PSK-SHA256 SAE");
+   if (command(supplicant, text, 0)) goto fail;
+   if (password_length) {
+     char encoded[4 * 64 + 1];
+@@ -83,11 +93,30 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view
+     if (command(supplicant, text, 0)) goto fail;
+     os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
+     if (command(supplicant, text, 0)) goto fail;
++    if (password_length != 64) {
++      os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_pwe 2", id);
++      if (command(supplicant, text, 0)) goto fail;
++    }
+   }
    os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
    if (command(supplicant, text, 0)) goto fail;
    os_snprintf(text, sizeof(text), "SELECT_NETWORK %d", id);
@@ -2122,7 +2365,7 @@ index 4c8058a686e721aec6414c3fdf16efae8239fa4f..9223893ae290ff8d18ed6ab009051371
  fail:
    forced_memzero(text, sizeof(text));
    os_snprintf(text, sizeof(text), "REMOVE_NETWORK %d", id);
-@@ -100,20 +125,46 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
+@@ -100,20 +129,46 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
    int result = -1;
    switch (event->header.operation) {
    case NW_CONTROL_JOIN_REQUEST: result = join(supplicant, event); break;

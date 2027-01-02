@@ -152,7 +152,11 @@ void nw_wifi_link_state(char *text, int size) {
     spin_unlock_bh(&ar->data_lock);
     if (rate) nw_mainline_rate_update(state.bssid,rate);
     if (signal) nw_mainline_signal_update(state.bssid,signal);
-    snprintf(text,size,"freq %u rssi %d tx %u.%u Mbps",state.freq_mhz,signal,rate/10,rate%10);
+    snprintf(text,size,"freq %u rssi %d tx %u.%u Mbps bw %u phy0 %02x vht %08x",
+             state.freq_mhz,signal,rate/10,rate%10,
+             20u<<min_t(unsigned,link->bandwidth,4),
+             link->he_cap.he_cap_elem.phy_cap_info[0],
+             link->vht_cap.cap);
   }
   rcu_read_unlock();
 }
@@ -198,7 +202,14 @@ int nw_wifi_step(void) {
     struct nw_wifi_status station; nw_wifi_status_get(&station);
     /* Associated links refresh signal each second; an idle radio needs no 1 Hz wake. */
     next_signal = lx_now_ms() + (station.state == NW_STA_UP ? 1000 : 10000);
+    nw_mainline_refresh_channels(g_hw->wiphy);
     char link[128]; nw_wifi_link_state(link, sizeof(link));
+    static unsigned last_freq, last_bw, last_state;
+    unsigned bw = __atomic_load_n(&link_info[3], __ATOMIC_ACQUIRE);
+    if (station.state == NW_STA_UP && link[0] &&
+        (station.state != last_state || station.freq_mhz != last_freq || bw != last_bw))
+      lx_log(4, "wifi: link %s", link);
+    last_state = station.state; last_freq = station.freq_mhz; last_bw = bw;
   }
   const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;
   return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }

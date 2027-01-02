@@ -24,15 +24,17 @@ commands = [shlex.split(line) for line in (root / "out/wpa-host/build.log").read
 if len(commands) != 1: raise SystemExit("missing actual supplicant link command")
 objects = [item for item in commands[0] if item.endswith(".o") and item not in
            (str(build / "main.o"), str(build / "src/drivers/nw_control_client.o"))]
-flags = ["-O1", "-g", "-pthread", "-DCONFIG_CTRL_IFACE", "-DCONFIG_DRIVER_SHENG", "-DCONFIG_SME", "-DCONFIG_NO_TKIP"]
+link_extra = [item for item in commands[0] if item.startswith("-L") or item == "-lcrypto"]
+flags = ["-O1", "-g", "-pthread", "-DCONFIG_CTRL_IFACE", "-DCONFIG_DRIVER_SHENG", "-DCONFIG_SME", "-DCONFIG_NO_TKIP", "-DCONFIG_SAE"]
 for directory in ("out/wpa-src/src", "out/wpa-src/src/utils", "out/wpa-src/wpa_supplicant", "include", "userspace"):
     flags += ["-I", str(root / directory)]
 compiler = commands[0][0]
 subprocess.run([compiler, *flags, "-Dnw_control_client_open=nw_unused_native_open", "-c",
     str(root / "userspace/nw_control_client.c"), "-o", str(out / "client.o")], check=True)
+extra_crypto = [] if any(obj.endswith("/crypto_openssl.o") for obj in objects) else [str(root / "out/wpa-src/src/crypto/aes-wrap.c")]
 subprocess.run([compiler, *flags, str(root / "tests/supplicant_test.c"),
-    str(root / "out/wpa-src/src/crypto/aes-wrap.c"), str(out / "client.o"),
-    *objects, "-o", str(out / "supplicant-test")], check=True)
+    *extra_crypto, str(out / "client.o"),
+    *objects, *link_extra, "-o", str(out / "supplicant-test")], check=True)
 config = out / "test.conf"
 config.write_text("ap_scan=1\n")
 output = ""

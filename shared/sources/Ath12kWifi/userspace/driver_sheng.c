@@ -198,16 +198,21 @@ static int sheng_authenticate(void *priv, struct wpa_driver_auth_params *paramet
   /* Fast association can reuse fresh BSS results without calling scan2. */
   driver->join_frequency = 0;
   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
-  /* This profile advertises open authentication plus WPA2-PSK, not WEP/SAE. */
-  if (!parameters->bssid || parameters->auth_alg != WPA_AUTH_ALG_OPEN ||
-      parameters->ssid_len > SSID_MAX_LEN || parameters->auth_data_len ||
+  /* This profile advertises open authentication plus WPA2-PSK and WPA3-SAE. */
+  if (!parameters->bssid ||
+      (parameters->auth_alg != WPA_AUTH_ALG_OPEN && parameters->auth_alg != WPA_AUTH_ALG_SAE) ||
+      parameters->ssid_len > SSID_MAX_LEN ||
+      (parameters->auth_alg == WPA_AUTH_ALG_OPEN && parameters->auth_data_len) ||
       parameters->wep_key_len[0] || parameters->wep_key_len[1] ||
       parameters->wep_key_len[2] || parameters->wep_key_len[3]) return -1;
+  u32 auth_type = parameters->auth_alg == WPA_AUTH_ALG_SAE ? 4u : 0u; /* NL80211_AUTHTYPE_SAE : OPEN */
   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_AUTHENTICATE)) return -1;
   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, parameters->bssid, ETH_ALEN) ||
       nw_control_put(&b, NW_CONTROL_ATTR_SSID, parameters->ssid, parameters->ssid_len) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, parameters->freq) ||
-      nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, 0) ||
+      nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTH_TYPE, auth_type) ||
+      (parameters->auth_data && parameters->auth_data_len &&
+       nw_control_put(&b, NW_CONTROL_ATTR_AUTH_DATA, parameters->auth_data, parameters->auth_data_len)) ||
       nw_control_put_u32(&b, NW_CONTROL_ATTR_LOCAL_ONLY, parameters->local_state_change) ||
       nw_control_put(&b, NW_CONTROL_ATTR_IE, parameters->ie, parameters->ie_len)) return sheng_invalid(&b);
   int result = sheng_rpc(driver, &b, &reply);
@@ -505,9 +510,9 @@ static void *sheng_init(void *context, const char *ifname)
   os_memcpy(driver->address, address, ETH_ALEN);
   driver->generation = reply.header.generation;
   nw_control_client_generation(driver->client, driver->generation);
-  driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_CONTROL_PORT;
+  driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_CONTROL_PORT | WPA_DRIVER_FLAGS_SAE;
   driver->capability.flags2 = WPA_DRIVER_FLAGS2_CONTROL_PORT_RX | WPA_DRIVER_FLAGS2_CONTROL_PORT_TX_STATUS;
-  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK | WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256;
+  driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK | WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE;
   driver->capability.auth = WPA_DRIVER_AUTH_OPEN;
   size_t cipher_length;
   const u8 *ciphers = nw_control_get(&reply, NW_CONTROL_ATTR_CIPHERS, &cipher_length);

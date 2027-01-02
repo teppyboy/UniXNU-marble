@@ -117,14 +117,13 @@ static int input(struct net_device *dev, struct sk_buff *packet) {
   kfree_skb(packet); return 0;
 }
 static void input_flush(struct net_device *dev) { (void)dev; if (nw_events.rx_flush) nw_events.rx_flush(); }
-static void ready(struct net_device *dev) {
-  dev->input = input; dev->input_flush = input_flush;
+void nw_mainline_refresh_channels(struct wiphy *wiphy) {
+  if (!wiphy) return;
   lx_shared_spin_lock(&boundary_lock);
-  memcpy(status.mac, dev->dev_addr, ETH_ALEN); status.state = NW_STA_IDLE;
-  status.channels = ieee80211_get_num_supported_channels(dev->ieee80211_ptr->wiphy);
+  status.channels = ieee80211_get_num_supported_channels(wiphy);
   channel_count = 0;
   for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-    struct ieee80211_supported_band *supported = dev->ieee80211_ptr->wiphy->bands[band];
+    struct ieee80211_supported_band *supported = wiphy->bands[band];
     if (!supported) continue;
     for (unsigned i = 0; i < supported->n_channels && channel_count < ARRAY_SIZE(channel_snapshot); i++) {
       struct ieee80211_channel *channel = &supported->channels[i];
@@ -135,6 +134,13 @@ static void ready(struct net_device *dev) {
     }
   }
   lx_shared_spin_unlock(&boundary_lock);
+}
+static void ready(struct net_device *dev) {
+  dev->input = input; dev->input_flush = input_flush;
+  lx_shared_spin_lock(&boundary_lock);
+  memcpy(status.mac, dev->dev_addr, ETH_ALEN); status.state = NW_STA_IDLE;
+  lx_shared_spin_unlock(&boundary_lock);
+  nw_mainline_refresh_channels(dev->ieee80211_ptr->wiphy);
   nw_wifi_hw_ready(wiphy_to_ieee80211_hw(dev->ieee80211_ptr->wiphy));
   lx_shared_spin_lock(&boundary_lock); power_save.state.pending = true; lx_shared_spin_unlock(&boundary_lock);
   nw_wifi_stats.stage = 4;
@@ -327,14 +333,16 @@ int nw_wifi_connect(const u8 *ssid, size_t length, const u8 *address, const char
   memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
   memcpy(ui.ssid, ssid, length); ui.ssid_length = length;
   if (address) { ui.has_bssid = 1; memcpy(ui.bssid, address, ETH_ALEN); }
-  /* The Settings list already identifies candidate channels. Limit only the
-   * first scan, leaving upstream free to expand its search on a later retry. */
-  int best_signal = -200;
+  /* The Settings list already identifies candidate channels. Prefer 5 GHz
+   * over slightly stronger 2.4 GHz beacons (+20 dBm bias); explicit BSSIDs match directly. */
+  int best_score = -200;
   for (unsigned i = 0; i < bss_count; i++) {
     const struct nw_bss_info *bss = &bsses[i];
     if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
-        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;
-    best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
+        (address && !ether_addr_equal(address, bss->bssid))) continue;
+    int score = (int)bss->signal_dbm + (bss->freq_mhz >= 4900 ? 20 : 0);
+    if (score <= best_score) continue;
+    best_score = score; ui.frequency = bss->freq_mhz;
   }
   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;

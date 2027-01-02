@@ -75,7 +75,7 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
     if (command(supplicant, text, 0)) goto fail;
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id,
-              password_length ? "WPA-PSK WPA-PSK-SHA256" : "NONE");
+              !password_length ? "NONE" : password_length == 64 ? "WPA-PSK WPA-PSK-SHA256" : "WPA-PSK WPA-PSK-SHA256 SAE");
   if (command(supplicant, text, 0)) goto fail;
   if (password_length) {
     char encoded[4 * 64 + 1];
@@ -93,6 +93,10 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view 
     if (command(supplicant, text, 0)) goto fail;
     os_snprintf(text, sizeof(text), "SET_NETWORK %d ieee80211w 1", id);
     if (command(supplicant, text, 0)) goto fail;
+    if (password_length != 64) {
+      os_snprintf(text, sizeof(text), "SET_NETWORK %d sae_pwe 2", id);
+      if (command(supplicant, text, 0)) goto fail;
+    }
   }
   os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
   if (command(supplicant, text, 0)) goto fail;
