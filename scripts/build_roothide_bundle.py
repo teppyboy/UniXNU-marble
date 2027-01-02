@@ -264,6 +264,13 @@ def main():
                     install_name='@loader_path/.jbroot/usr/lib/libroot.dylib', is_dylib=True)
     cdhashes['libroot.dylib'] = sign_16k(libroot, 'com.liter8.libroot')
 
+    libroothide = helpers / 'libroothide.dylib'
+    build_universal(sdk, [REPO / 'package/roothide/libroothide.mm'], libroothide,
+                    ['-std=c++17', '-fobjc-arc', '-I', str(l8dev / 'common'),
+                     '-framework', 'Foundation', '-lc++'],
+                    install_name='@loader_path/.jbroot/usr/lib/libroothide.dylib', is_dylib=True)
+    cdhashes['libroothide.dylib'] = sign_16k(libroothide, 'org.unixnu.libroothide')
+
     rhhooks = helpers / 'l8roothidehooks.dylib'
     build_universal(sdk, [l8dev / 'roothidehooks/l8roothidehooks.m'], rhhooks,
                     ['-fno-objc-arc', '-I', str(l8dev / 'common'), '-I', str(l8dev / 'launchdhook'),
@@ -353,6 +360,7 @@ def main():
         # Install libroot, roothidehooks, cfprefshook + filter plists + markers.
         (prim / 'usr/lib/TweakInject').mkdir(parents=True, exist_ok=True)
         shutil.copy2(libroot, prim / 'usr/lib/libroot.dylib')
+        shutil.copy2(libroothide, prim / 'usr/lib/libroothide.dylib')
         shutil.copy2(rhhooks, prim / 'usr/lib/TweakInject/l8roothidehooks.dylib')
         shutil.copy2(l8dev / 'roothidehooks/l8roothidehooks.plist',
                      prim / 'usr/lib/TweakInject/l8roothidehooks.plist')
