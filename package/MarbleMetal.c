@@ -545,23 +545,25 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
     if (local_posters) marble_publish_posters(process, scratch);
     uint32_t bluetooth = 0;
     PE_parse_boot_argn("bluetooth", &bluetooth, sizeof(bluetooth));
+    uint32_t appsync = 0;
+    PE_parse_boot_argn("appsync", &appsync, sizeof(appsync));
+    uint32_t auth_compat = 0;
+    PE_parse_boot_argn("ios-auth-compat", &auth_compat, sizeof(auth_compat));
     if (bluetooth == 1) {
         static const char library[] = "/private/var/ngpu/bluetooth-lib";
         static const char binaries[] = "/private/var/ngpu/bluetooth-bin";
         native_gpu_addon_mount(process, scratch, 0x400, library, sizeof(library),
             "/usr/lib", sizeof("/usr/lib"), "/usr/lib/dyld", "/usr/lib/QcaBTType0.dylib",
             &marble_bluetooth_overlay_stage[0], &marble_bluetooth_overlay_status[0]);
-        if (marble_bluetooth_overlay_status[0]) return marble_bluetooth_overlay_status[0];
-        native_gpu_addon_mount(process, scratch, 0x400, binaries, sizeof(binaries),
-            "/usr/sbin", sizeof("/usr/sbin"), "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime",
-            &marble_bluetooth_overlay_stage[1], &marble_bluetooth_overlay_status[1]);
+        if (!marble_bluetooth_overlay_status[0]) {
+            native_gpu_addon_mount(process, scratch, 0x400, binaries, sizeof(binaries),
+                "/usr/sbin", sizeof("/usr/sbin"), "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime",
+                &marble_bluetooth_overlay_stage[1], &marble_bluetooth_overlay_status[1]);
+        }
         printf("MarbleBluetooth: library=%d/%d services=%d/%d\n",
             marble_bluetooth_overlay_stage[0], marble_bluetooth_overlay_status[0],
             marble_bluetooth_overlay_stage[1], marble_bluetooth_overlay_status[1]);
-        if (marble_bluetooth_overlay_status[1]) return marble_bluetooth_overlay_status[1];
     }
-    uint32_t appsync = 0;
-    PE_parse_boot_argn("appsync", &appsync, sizeof(appsync));
     if (appsync == 1) {
         static const char library[] = "/private/var/ngpu/appsync/lib";
         static const char libexec[] = "/private/var/ngpu/appsync/libexec";
@@ -572,33 +574,36 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
         native_gpu_addon_mount(process, scratch, 0x400, library, sizeof(library),
             "/usr/lib", sizeof("/usr/lib"), "/usr/lib/dyld", "/usr/lib/UniXNUAppSync.dylib",
             &stages[0], &status[0]);
-        if (status[0]) return status[0];
-        native_gpu_addon_mount(process, scratch, 0x400, libexec, sizeof(libexec),
-            "/usr/libexec", sizeof("/usr/libexec"), "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-appinst",
-            &stages[1], &status[1]);
-        native_gpu_addon_mount(process, scratch, 0x400, helper, sizeof(helper),
-            helper_point, sizeof(helper_point),
-            "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/Info.plist",
-            "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/UniXNUAppSync.runtime",
-            &stages[2], &status[2]);
-        native_gpu_addon_mount(process, scratch, 0x400, coreservices, sizeof(coreservices),
-            "/System/Library/CoreServices", sizeof("/System/Library/CoreServices"),
-            "/System/Library/CoreServices/SystemVersion.plist",
-            "/System/Library/CoreServices/SpringBoard.app/UniXNUAppSync.runtime", &stages[3], &status[3]);
+        if (!status[0]) {
+            native_gpu_addon_mount(process, scratch, 0x400, libexec, sizeof(libexec),
+                "/usr/libexec", sizeof("/usr/libexec"), "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-appinst",
+                &stages[1], &status[1]);
+            native_gpu_addon_mount(process, scratch, 0x400, helper, sizeof(helper),
+                helper_point, sizeof(helper_point),
+                "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/Info.plist",
+                "/System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/UniXNUAppSync.runtime",
+                &stages[2], &status[2]);
+            native_gpu_addon_mount(process, scratch, 0x400, coreservices, sizeof(coreservices),
+                "/System/Library/CoreServices", sizeof("/System/Library/CoreServices"),
+                "/System/Library/CoreServices/SystemVersion.plist",
+                "/System/Library/CoreServices/SpringBoard.app/UniXNUAppSync.runtime", &stages[3], &status[3]);
+        }
         printf("MarbleAppSync: library=%d/%d installd=%d/%d helper=%d/%d SpringBoard=%d/%d\n",
             stages[0], status[0], stages[1], status[1], stages[2], status[2], stages[3], status[3]);
-        for (unsigned i = 1; i < 4; ++i) if (status[i]) return status[i];
     }
-    uint32_t auth_compat = 0;
-    PE_parse_boot_argn("ios-auth-compat", &auth_compat, sizeof(auth_compat));
-    if (auth_compat == 1 && bluetooth != 1 && appsync != 1) {
+    if (auth_compat == 1) {
         static const char auth_library[] = "/private/var/ngpu/appleauth-lib";
         static volatile int auth_stage = 0, auth_status = -1;
         native_gpu_addon_mount(process, scratch, 0x400, auth_library, sizeof(auth_library),
             "/usr/lib", sizeof("/usr/lib"), "/usr/lib/dyld", "/usr/lib/libunixnu_apple_auth_store.dylib",
             &auth_stage, &auth_status);
-        printf("MarbleAppleAuth: library=%d/%d\n", auth_stage, auth_status);
-        if (auth_status) return auth_status;
+        int ldid_status = -1;
+        if (!auth_status) {
+            vnode_t ldid_vp = NULLVP;
+            ldid_status = vnode_lookup("/usr/lib/libunixnu-ldid.dylib", 0, &ldid_vp, vfs_context_current());
+            if (!ldid_status) vnode_put(ldid_vp);
+        }
+        printf("MarbleAppleAuth: library=%d/%d ldid=%d\n", auth_stage, auth_status, ldid_status);
     }
     uint32_t wifi_service = 0;
     PE_parse_boot_argn("marble-wifi-service", &wifi_service, sizeof(wifi_service));

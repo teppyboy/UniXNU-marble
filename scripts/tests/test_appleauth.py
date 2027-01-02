@@ -254,11 +254,14 @@ class BoardConfig(unittest.TestCase):
         text = (ROOT / 'package/MarbleMetal.c').read_text()
         self.assertIn('/private/var/ngpu/appleauth-lib', text)
         self.assertIn('/usr/lib/libunixnu_apple_auth_store.dylib', text)
+        self.assertIn('/usr/lib/libunixnu-ldid.dylib', text)
         start = text.index('/private/var/ngpu/appleauth-lib')
         block = text[max(0, start - 400):start + 800]
         self.assertRegex(block, r'native_gpu_addon_mount(_flags)?\(')
         self.assertRegex(block, r'MNT_UNION|native_gpu_addon_mount\(')
         self.assertIn('"/usr/lib"', block)
+        self.assertNotIn('bluetooth != 1', block)
+        self.assertNotIn('appsync != 1', block)
         for existing in ('/private/var/ngpu/bluetooth-lib', '/private/var/ngpu/appsync/lib'):
             self.assertIn(existing, text)
 
