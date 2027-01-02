@@ -361,12 +361,42 @@ void native_marble_storage_getattr(mount_t mp, struct vfs_attr *result, vfs_cont
                (unsigned long long)marble_storage_capacity[5], (unsigned long long)marble_storage_capacity[7]);
 }
 
+static int stagedAppsPopulated(void)
+{
+    static const char *const probes[] = {
+        "/private/var/staged_system_apps/KaleidoscopePosterApp.app/Info.plist",
+        "/private/var/staged_system_apps/Weather.app/Info.plist",
+        "/private/var/staged_system_apps/MobileSafari.app/Info.plist",
+        "/private/var/staged_system_apps/Calculator.app/Info.plist",
+    };
+    for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); ++i) {
+        vnode_t node = NULLVP;
+        if (!vnode_lookup(probes[i], 0, &node, vfs_context_current())) {
+            vnode_put(node);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void releaseStagedAppsRoot(vnode_t node)
+{
+    if (node && vnode_getwithref(node) == 0) {
+        vnode_rele(node);
+        vnode_put(node);
+    }
+}
+
 static int prepareData(proc_t process, user_addr_t scratch, vnode_t *staged_root)
 {
+    vnode_t pre_data_root = captureStagedAppsRoot();
     *staged_root = NULLVP;
     dev_t selected = NODEV;
     char path[64] = {0};
-    if (!native_marble_data_volume(&selected, path, sizeof(path))) return ENOENT;
+    if (!native_marble_data_volume(&selected, path, sizeof(path))) {
+        releaseStagedAppsRoot(pre_data_root);
+        return ENOENT;
+    }
     user64_addr_t spec = scratch + 0x160;
     uint8_t payload[0x150] = {0};
     uint16_t mode = 1;
@@ -382,13 +412,22 @@ static int prepareData(proc_t process, user_addr_t scratch, vnode_t *staged_root
     if ((error = copyout("apfs", request.type, 5)) ||
         (error = copyout("/private/var", request.path, 13)) ||
         (error = copyout(path, spec, strlen(path) + 1)) ||
-        (error = copyout(payload, request.data, sizeof(payload)))) return error;
+        (error = copyout(payload, request.data, sizeof(payload)))) {
+        releaseStagedAppsRoot(pre_data_root);
+        return error;
+    }
     error = mount(process, &request, &result);
     IOLog("MarbleStorage: Data mount %s returned %d\n", path, error);
-    if (error) return error;
+    if (error) {
+        releaseStagedAppsRoot(pre_data_root);
+        return error;
+    }
     vnode_t data_root = NULLVP;
     error = vnode_lookup("/private/var", 0, &data_root, vfs_context_current());
-    if (error) return error;
+    if (error) {
+        releaseStagedAppsRoot(pre_data_root);
+        return error;
+    }
     mount_t mounted = vnode_mount(data_root);
     vnode_t device_vnode = vfs_devvp(mounted);
     dev_t actual = device_vnode ? vnode_specrdev(device_vnode) : NODEV;
@@ -397,11 +436,22 @@ static int prepareData(proc_t process, user_addr_t scratch, vnode_t *staged_root
         !strcmp(vfs_statfs(mounted)->f_fstypename, "apfs");
     if (accepted) native_marble_storage_register_data(mounted);
     vnode_put(data_root);
-    if (!accepted) return EAUTH;
-    /* Capture the union source after the Data mount: /private/var is Data from here on, and
-     * the sealed OS volume cannot serve the staged apps' decmpfs xattr dstreams
-     * (apfs_get_verification_info returns EINVAL). */
-    *staged_root = captureStagedAppsRoot();
+    if (!accepted) {
+        releaseStagedAppsRoot(pre_data_root);
+        return EAUTH;
+    }
+    /* Prefer /private/var/staged_system_apps on Data (where decmpfs xattr dstreams bypass
+     * sealed-volume verification EINVAL), falling back to the pre-mount OS volume vnode
+     * when an existing Data volume has not yet been populated with staged apps. */
+    vnode_t data_apps_root = stagedAppsPopulated() ? captureStagedAppsRoot() : NULLVP;
+    if (data_apps_root) {
+        releaseStagedAppsRoot(pre_data_root);
+        *staged_root = data_apps_root;
+        IOLog("MarbleApps: staged source=data\n");
+    } else {
+        *staged_root = pre_data_root;
+        IOLog("MarbleApps: staged source=%s\n", pre_data_root ? "os-fallback" : "none");
+    }
     return 0;
 }
 
