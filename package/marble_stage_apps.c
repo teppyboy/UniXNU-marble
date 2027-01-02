@@ -201,6 +201,114 @@ static bool mkdir_parents(const char *path, uid_t uid, gid_t gid) {
     return true;
 }
 
+/* Extraction parent creation: every component below root is lstat-checked so
+ * a tar cannot create a symlink directory and write later entries through it. */
+static bool mkdir_parents_under(const char *root, const char *path, uid_t uid, gid_t gid) {
+    size_t rootlen = strlen(root);
+    while (rootlen > 1 && root[rootlen - 1] == '/') rootlen--;
+    if (strncmp(path, root, rootlen) != 0) return false;
+    char sep = path[rootlen];
+    if (sep != '\0' && sep != '/') return false;
+    char tmp[PATH_MAX];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(tmp)) return false;
+    memcpy(tmp, path, n + 1);
+    /* Start below the root prefix; root itself is created by extract_tar. */
+    for (char *p = tmp + rootlen + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            struct stat st;
+            if (lstat(tmp, &st) == 0) {
+                if (!S_ISDIR(st.st_mode)) return false;
+                *p = '/';
+                continue;
+            }
+            if (errno != ENOENT) return false;
+            if (mkdir(tmp, 0755) != 0) {
+                if (errno != EEXIST) return false;
+                if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            }
+            (void)lchown(tmp, uid, gid);
+            *p = '/';
+        }
+    }
+    return true;
+}
+
+/* Relative symlink targets must lexically resolve inside the extraction root. */
+static bool safe_relative_symlink_target(const char *link_rel, const char *target) {
+    if (!target || !target[0]) return false;
+    if (target[0] == '/') return false;
+    if (strlen(target) >= PATH_MAX) return false;
+    size_t depth = 0;
+    const char *slash = strrchr(link_rel, '/');
+    if (slash) {
+        for (const char *p = link_rel; p < slash; ) {
+            while (p < slash && *p == '/') p++;
+            const char *start = p;
+            while (p < slash && *p != '/') p++;
+            if (p > start) depth++;
+        }
+    }
+    const char *p = target;
+    while (*p) {
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t seg = (size_t)(p - start);
+        if (seg == 0) return false; /* reject empty components / trailing slash */
+        if (seg == 1 && start[0] == '.') {
+            /* no-op */
+        } else if (seg == 2 && start[0] == '.' && start[1] == '.') {
+            if (depth == 0) return false;
+            depth--;
+        } else {
+            depth++;
+        }
+        if (*p == '/') {
+            p++;
+            if (*p == '\0') return false;
+        }
+    }
+    return true;
+}
+
+/* Absolute symlink targets must be clean and limited to expected RootHide roots. */
+static bool safe_absolute_symlink_target(const char *target) {
+    if (!target || target[0] != '/') return false;
+    size_t len = strlen(target);
+    if (len >= PATH_MAX) return false;
+    if (len == 1) return true; /* "/" */
+    if (target[len - 1] == '/') return false;
+    if (strstr(target, "//") != NULL) return false;
+    const char *p = target + 1;
+    while (*p) {
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t seg = (size_t)(p - start);
+        if (seg == 0) return false;
+        if ((seg == 1 && start[0] == '.') ||
+            (seg == 2 && start[0] == '.' && start[1] == '.')) return false;
+        if (*p == '/') p++;
+    }
+    static const char *const exact[] = { "/dev", "/private/var", "/var/jb" };
+    for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
+        if (strcmp(target, exact[i]) == 0) return true;
+    }
+    static const char *const roots[] = {
+        "/private/var/", "/var/jb/", "/var/db/timezone/", "/dev/",
+    };
+    for (size_t i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        if (strncmp(target, roots[i], strlen(roots[i])) == 0) return true;
+    }
+    return false;
+}
+
+static bool safe_symlink_target(const char *link_rel, const char *target) {
+    if (!target || !target[0]) return false;
+    if (target[0] == '/') return safe_absolute_symlink_target(target);
+    return safe_relative_symlink_target(link_rel, target);
+}
+
 static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) {
     if (mkdir(root, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "mkdir %s: %s\n", root, strerror(errno));
@@ -299,13 +407,20 @@ static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) 
         uint64_t pad = (512 - (size % 512)) % 512;
 
         if (type == '5') {
-            if (strcmp(rel, ".") != 0 && !mkdir_parents(full, 501, 501)) {
+            if (strcmp(rel, ".") != 0 && !mkdir_parents_under(root, full, 501, 501)) {
                 fprintf(stderr, "mkdir_parents %s: %s\n", full, strerror(errno));
                 rc = 1; break;
             }
-            if (mkdir(full, 0755) != 0 && errno != EEXIST) {
-                fprintf(stderr, "mkdir %s: %s\n", full, strerror(errno));
-                rc = 1; break;
+            if (mkdir(full, 0755) != 0) {
+                if (errno != EEXIST) {
+                    fprintf(stderr, "mkdir %s: %s\n", full, strerror(errno));
+                    rc = 1; break;
+                }
+                struct stat dsb;
+                if (lstat(full, &dsb) != 0 || !S_ISDIR(dsb.st_mode)) {
+                    fprintf(stderr, "mkdir %s: existing entry is not a directory\n", full);
+                    rc = 1; break;
+                }
             }
             if ((apply_owner && lchown(full, (uid_t)uid, (gid_t)gid) != 0) || chmod(full, perm ? perm : 0755) != 0) {
                 fprintf(stderr, "chown/chmod dir %s: %s\n", full, strerror(errno));
@@ -314,7 +429,7 @@ static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) 
             if (pad && !skip_full(STDIN_FILENO, pad)) { rc = 1; break; }
             dirs++;
         } else if (type == '0' || type == '\0') {
-            if (!mkdir_parents(full, 501, 501)) {
+            if (!mkdir_parents_under(root, full, 501, 501)) {
                 fprintf(stderr, "mkdir_parents %s: %s\n", full, strerror(errno));
                 rc = 1; break;
             }
@@ -343,7 +458,7 @@ static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) 
             files++;
             bytes += size;
         } else if (type == '2' && allow_symlinks) {
-            if (!mkdir_parents(full, 0, 0)) {
+            if (!mkdir_parents_under(root, full, 0, 0)) {
                 fprintf(stderr, "mkdir_parents %s: %s\n", full, strerror(errno));
                 rc = 1; break;
             }
@@ -356,6 +471,10 @@ static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) 
             }
             has_pax_link = false;
             pax_link[0] = '\0';
+            if (!safe_symlink_target(rel, target)) {
+                fprintf(stderr, "rejected symlink target %s -> %s\n", rel, target);
+                rc = 1; break;
+            }
             (void)unlink(full);
             if (symlink(target, full) != 0) {
                 fprintf(stderr, "symlink %s -> %s: %s\n", full, target, strerror(errno));
@@ -390,7 +509,7 @@ static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) 
                         errno ? strerror(errno) : "not a regular file");
                 rc = 1; break;
             }
-            if (!mkdir_parents(full, apply_owner ? tsb.st_uid : 0, apply_owner ? tsb.st_gid : 0)) {
+            if (!mkdir_parents_under(root, full, apply_owner ? tsb.st_uid : 0, apply_owner ? tsb.st_gid : 0)) {
                 fprintf(stderr, "mkdir_parents %s: %s\n", full, strerror(errno));
                 rc = 1; break;
             }

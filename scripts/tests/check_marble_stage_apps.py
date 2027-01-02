@@ -89,6 +89,62 @@ def main():
                              capture_output=True)
         assert res.returncode != 0 and b'invalid hardlink target' in res.stderr, res.stderr
 
+        # 4. Valid RootHide-style symlinks: relative in-root and expected absolute roots.
+        rh = tmp / 'rh'
+        jb = '.jbroot-2B41EA74649BD4DF'
+        rh_entries = [
+            ('dir', jb),
+            ('dir', f'{jb}/Applications/irisin.app'),
+            ('dir', f'{jb}/bin'),
+            ('dir', f'{jb}/usr/bin'),
+            ('dir', f'{jb}/private'),
+            ('file', f'{jb}/usr/bin/bash', b'bin'),
+            ('symlink', f'{jb}/.jbroot', '.'),
+            ('symlink', f'{jb}/Applications/irisin.app/.jbroot', '../../.jbroot'),
+            ('symlink', f'{jb}/bin/bash', '../usr/bin/bash'),
+            ('symlink', f'{jb}/bin/sh', '../usr/bin/bash'),
+            ('symlink', f'{jb}/etc/localtime', '/var/db/timezone/localtime'),
+            ('symlink', f'{jb}/private/var',
+             '/private/var/mobile/Containers/Shared/AppGroup/.jbroot-2B41EA74649BD4DF/var'),
+            ('symlink', f'{jb}/var/lib/dpkg', '/var/jb/Library/dpkg'),
+            ('symlink', f'{jb}/dev', '/dev'),
+            ('symlink', f'{jb}/rootfs', '/'),
+        ]
+        res = subprocess.run([str(exe), '--root', str(rh), '--no-chown', '--allow-symlinks'],
+                             input=make_tar(rh_entries), capture_output=True)
+        assert res.returncode == 0, res.stderr
+        assert os.readlink(rh / jb / 'Applications/irisin.app/.jbroot') == '../../.jbroot'
+        assert os.readlink(rh / jb / 'etc/localtime') == '/var/db/timezone/localtime'
+
+        # 5. Reject escaping relative targets and suspicious absolute targets.
+        for label, entries in [
+            ('rel-escape', [('dir', 'd'), ('symlink', 'd/s', '../../../escape')]),
+            ('rel-escape-deep', [('dir', 'd/e'), ('symlink', 'd/e/s', '../../../x')]),
+            ('abs-etc', [('symlink', 's', '/etc/passwd')]),
+            ('abs-dotdot', [('symlink', 's', '/private/var/../etc/passwd')]),
+            ('abs-dot', [('symlink', 's', '/var/jb/./x')]),
+            ('abs-double-slash', [('symlink', 's', '//var/jb/x')]),
+            ('abs-outside', [('symlink', 's', '/private/var/../../etc/passwd')]),
+            ('abs-escape', [('symlink', 's', '/private/var/x/../../etc/passwd')]),
+            ('abs-trailing', [('symlink', 's', '/var/jb/')]),
+        ]:
+            dst = tmp / label
+            res = subprocess.run([str(exe), '--root', str(dst), '--no-chown', '--allow-symlinks'],
+                                 input=make_tar(entries), capture_output=True)
+            assert res.returncode != 0, f'{label} unexpectedly passed: {res.stdout}'
+
+        # 6. Reject writing through a symlinked parent directory.
+        for label, entries in [
+            ('parent-symlink', [('symlink', 's', 'target'), ('file', 's/evil', b'x')]),
+            ('parent-symlink-nested', [('dir', 'd'), ('symlink', 'd/l', 'x'), ('file', 'd/l/evil', b'x')]),
+            ('dir-over-symlink', [('symlink', 's', 'target'), ('dir', 's')]),
+        ]:
+            dst = tmp / label
+            res = subprocess.run([str(exe), '--root', str(dst), '--no-chown', '--allow-symlinks'],
+                                 input=make_tar(entries), capture_output=True)
+            assert res.returncode != 0, f'{label} unexpectedly passed: {res.stdout}'
+            assert not (dst / 's' / 'evil').exists(), f'{label} wrote through symlink'
+
     print('PASS: marble_stage_apps tar/hardlink/safety checks')
 
 
