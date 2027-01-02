@@ -390,6 +390,7 @@ def patch_anisetted_sap_and_guard(src: Path, dest: Path) -> Path:
         text,
         """struct AnisetteState {""",
         """static bool marble_sap_ready(void);
+static void marble_sap_last_error(char *out, size_t cap);
 
 struct AnisetteState {""",
         'native SAP ready forward decl',
@@ -400,6 +401,39 @@ struct AnisetteState {""",
         """    case 400: return "Bad Request";
     case 403: return "Forbidden";""",
         'http_reason 403',
+    )
+    text = _replace_anchor(
+        text,
+        """static NSData *
+https_apple_request(NSString *method, NSString *urlStr, NSDictionary<NSString *, NSString *> *hdrs,
+                    NSData *body, long *statusOut)
+{
+    if (statusOut) *statusOut = 0;
+    NSURL *u = [NSURL URLWithString:urlStr];
+    NSString *host = u.host;
+    if (!u || !host.length) return nil;
+    NSString *lh = host.lowercaseString;
+    if (![lh hasSuffix:@".apple.com"] && ![lh isEqualToString:@"apple.com"]) {""",
+        """static bool
+marble_apple_https_host_ok(NSString *host)
+{
+    if (![host isKindOfClass:[NSString class]] || !host.length) return false;
+    NSString *lh = host.lowercaseString;
+    return [lh isEqualToString:@"apple.com"] || [lh hasSuffix:@".apple.com"] ||
+           [lh isEqualToString:@"mzstatic.com"] || [lh hasSuffix:@".mzstatic.com"];
+}
+
+static NSData *
+https_apple_request(NSString *method, NSString *urlStr, NSDictionary<NSString *, NSString *> *hdrs,
+                    NSData *body, long *statusOut)
+{
+    if (statusOut) *statusOut = 0;
+    NSURL *u = [NSURL URLWithString:urlStr];
+    NSString *host = u.host;
+    if (!u || !host.length) return nil;
+    NSString *lh = host.lowercaseString;
+    if (!marble_apple_https_host_ok(lh)) {""",
+        'apple host allowlist includes mzstatic',
     )
     text = _replace_anchor(
         text,
@@ -501,6 +535,7 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unique_ptr<apple_auth::SapSession> session;
     uint64_t signs = 0;
+    char last_error[96] = "";
 
     static NSDictionary *parse_plist(NSData *data) {
         if (!data.length) return nil;
@@ -517,6 +552,21 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
         return nil;
     }
 
+    void set_error_locked(const char *stage, long status = 0) {
+        if (status > 0) {
+            snprintf(last_error, sizeof(last_error), "%s_http_%ld", stage, status);
+        } else {
+            snprintf(last_error, sizeof(last_error), "%s", stage);
+        }
+    }
+
+    void copy_error(char *out, size_t cap) {
+        if (!out || cap == 0) return;
+        pthread_mutex_lock(&mu);
+        snprintf(out, cap, "%s", last_error);
+        pthread_mutex_unlock(&mu);
+    }
+
     bool ready(void) {
         pthread_mutex_lock(&mu);
         bool ok = (session != nullptr && session->ready());
@@ -529,15 +579,17 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
         long st = 0;
         NSDictionary *hdrs = @{@"User-Agent": @FUXI_ANI_STORE_USER_AGENT};
         NSData *bag_data = https_apple_request(@"GET", @"https://init.itunes.apple.com/bag.xml?ix=6", hdrs, nil, &st);
-        if (!bag_data || st != 200) return false;
+        if (!bag_data || st != 200) { set_error_locked("bag", st); return false; }
         NSDictionary *bag = parse_plist(bag_data);
+        if (!bag) { set_error_locked("bag_parse"); return false; }
+        if ([bag[@"urlBag"] isKindOfClass:[NSDictionary class]]) bag = (NSDictionary *)bag[@"urlBag"];
         NSString *cert_url = [bag[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]] ? bag[@"sign-sap-setup-cert"] : nil;
         NSString *setup_url = [bag[@"sign-sap-setup"] isKindOfClass:[NSString class]] ? bag[@"sign-sap-setup"] : nil;
-        if (!cert_url.length || !setup_url.length) return false;
+        if (!cert_url.length || !setup_url.length) { set_error_locked("bag_missing_urls"); return false; }
         NSData *cert_resp = https_apple_request(@"GET", cert_url, hdrs, nil, &st);
-        if (!cert_resp || st != 200) return false;
+        if (!cert_resp || st != 200) { set_error_locked("cert", st); return false; }
         NSData *cert = plist_data_field(parse_plist(cert_resp), @"sign-sap-setup-cert");
-        if (!cert.length) return false;
+        if (!cert.length) { set_error_locked("cert_parse"); return false; }
         try {
             auto pending = std::make_unique<apple_auth::SapSession>(
                 apple_auth::ByteView((const uint8_t *)cert.bytes, cert.length),
@@ -547,21 +599,23 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
             NSData *body = [NSPropertyListSerialization dataWithPropertyList:@{@"sign-sap-setup-buffer": req_data}
                                                                       format:NSPropertyListXMLFormat_v1_0
                                                                      options:0 error:nil];
-            if (!body.length) return false;
+            if (!body.length) { set_error_locked("setup_encode"); return false; }
             NSDictionary *shdrs = @{
                 @"User-Agent": @FUXI_ANI_STORE_USER_AGENT,
                 @"Content-Type": @"application/x-plist",
             };
             NSData *reply_resp = https_apple_request(@"POST", setup_url, shdrs, body, &st);
-            if (!reply_resp || st != 200) return false;
+            if (!reply_resp || st != 200) { set_error_locked("setup", st); return false; }
             NSData *reply = plist_data_field(parse_plist(reply_resp), @"sign-sap-setup-buffer");
-            if (!reply.length) return false;
+            if (!reply.length) { set_error_locked("setup_reply_parse"); return false; }
             pending->finish(apple_auth::ByteView((const uint8_t *)reply.bytes, reply.length));
-            if (!pending->ready()) return false;
+            if (!pending->ready()) { set_error_locked("setup_not_ready"); return false; }
             session = std::move(pending);
+            last_error[0] = '\\0';
             os_log_error(g_log, "unixnu-anisetted: native apple-auth SAP-200 session ready");
             return true;
         } catch (const std::exception &e) {
+            set_error_locked("setup_exception");
             os_log_error(g_log, "unixnu-anisetted: native SAP setup failed: %{public}s", e.what());
             session.reset();
             return false;
@@ -582,6 +636,7 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
                     ok = true;
                 }
             } catch (const std::exception &e) {
+                set_error_locked("sign_exception");
                 os_log_error(g_log, "unixnu-anisetted: native SAP sign reset: %{public}s", e.what());
                 session.reset();
             }
@@ -593,6 +648,7 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,""",
 
 static NativeSapSigner g_marble_sap;
 static bool marble_sap_ready(void) { return g_marble_sap.ready(); }
+static void marble_sap_last_error(char *out, size_t cap) { g_marble_sap.copy_error(out, cap); }
 static FairPlayAutoEnroll g_fpenroll;""",
         'native SAP signer struct',
     )
@@ -618,19 +674,30 @@ static FairPlayAutoEnroll g_fpenroll;""",
     text = _replace_anchor(
         text,
         """                 "\\"gsa_hits\\":%llu,\\"store_hits\\":%llu,\\"kbsync_hits\\":%llu,""",
-        """                 "\\"sap_ready\\":%s,\\"gsa_hits\\":%llu,\\"store_hits\\":%llu,\\"kbsync_hits\\":%llu,""",
+        """                 "\\"sap_ready\\":%s,\\"sap_last_error\\":\\"%s\\",\\"gsa_hits\\":%llu,\\"store_hits\\":%llu,\\"kbsync_hits\\":%llu,""",
         'health sap_ready format',
     )
     text = _replace_anchor(
         text,
+        """        std::string ver = json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
+        char buf[640];
+        snprintf(buf, sizeof(buf),""",
+        """        std::string ver = json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
+        char sap_err[96];
+        marble_sap_last_error(sap_err, sizeof(sap_err));
+        char buf[640];
+        snprintf(buf, sizeof(buf),""",
+        'health sap_last_error declaration',
+    )
+    text = _replace_anchor(
+        text,
         """                 (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,""",
-        """                 marble_sap_ready() ? "true" : "false",
+        """                 marble_sap_ready() ? "true" : "false", sap_err,
                  (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,""",
         'health sap_ready arg',
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text, encoding='utf-8')
-    return dest
     return dest
 
 

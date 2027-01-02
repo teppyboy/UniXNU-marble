@@ -434,6 +434,24 @@ static NSString *const kSapUserAgent = @"AppStore/3.0 iOS/27.0.1 model/iPhone18,
         self.assertIn('src/sap/session.cpp', store.APPLE_AUTH_CORE_SOURCES)
         fixture = """struct AnisetteState {
     case 400: return "Bad Request";
+static NSData *
+https_apple_request(NSString *method, NSString *urlStr, NSDictionary<NSString *, NSString *> *hdrs,
+                    NSData *body, long *statusOut)
+{
+    if (statusOut) *statusOut = 0;
+    NSURL *u = [NSURL URLWithString:urlStr];
+    NSString *host = u.host;
+    if (!u || !host.length) return nil;
+    NSString *lh = host.lowercaseString;
+    if (![lh hasSuffix:@".apple.com"] && ![lh isEqualToString:@"apple.com"]) {
+        os_log_error(g_log, "unixnu-anisetted: REFUSE non-apple host %{public}@", host);
+        return nil;
+    }
+    NSData *res = https_apple_ipv4(method, u, hdrs, body, statusOut);
+    if (res != nil) return res;
+    if (g_stop) return nil;
+    return https_apple_nsurlsession(method, u, hdrs, body, statusOut);
+}
 static bool
 recv_http_request(int cfd, std::string &method_out, std::string &path_out,
     size_t content_len = 0u;
@@ -447,6 +465,9 @@ static FairPlayAutoEnroll g_fpenroll;
                     src = "relay";
                 }
             }
+        std::string ver = json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
+        char buf[640];
+        snprintf(buf, sizeof(buf),
                  "\\"gsa_hits\\":%llu,\\"store_hits\\":%llu,\\"kbsync_hits\\":%llu,"
                  (unsigned long long)gh, (unsigned long long)sh, (unsigned long long)kh,
 """
@@ -463,6 +484,12 @@ static FairPlayAutoEnroll g_fpenroll;
             self.assertIn('apple_auth::SapPlatform::macos', text)
             self.assertIn('apple-auth-sap', text)
             self.assertIn('\\"sap_ready\\":%s', text)
+            self.assertIn('\\"sap_last_error\\":\\"%s\\"', text)
+            self.assertIn('char sap_err[96];', text)
+            self.assertIn('marble_apple_https_host_ok', text)
+            self.assertIn('mzstatic.com', text)
+            self.assertIn('set_error_locked("cert"', text)
+            self.assertIn('set_error_locked("setup_exception")', text)
             self.assertNotIn('memrchr', text)
 
     def test_nacd_patch_port_and_identity(self):
