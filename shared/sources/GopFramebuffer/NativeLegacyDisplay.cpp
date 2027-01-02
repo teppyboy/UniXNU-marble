@@ -73,7 +73,7 @@ static uint64_t nativeCanvasSize;
 // [5] latch total (us, for the mean), [6] surfaces let go, [7] swaps that fell back to the copy, [8] flips back to the boot memory,
 // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
 // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
-extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint32_t native_legacy_hud_pacing[6];}
+extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint32_t native_legacy_hud_pacing[6]; volatile uint32_t marble_display_snapshot_diag[8];}
 // Number of owner-idle swaps accepted after the submission grace window.
 extern "C" {volatile uint32_t native_legacy_owner_idle_swaps; volatile uint32_t native_legacy_surf_fences[4]; volatile uint32_t native_legacy_ubwc_stats[6]; volatile uint64_t native_legacy_direct_pas[MarbleDisplay::slots];}
 extern "C" bool native_legacy_is_direct_surface_pa(uint64_t pa) {
@@ -815,23 +815,164 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
     }
+    static inline float snapshotHalfToFloat(uint16_t h) {
+        const uint32_t sign = (uint32_t(h) & 0x8000u) << 16;
+        const uint32_t exp = (h >> 10) & 0x1fu;
+        const uint32_t mant = h & 0x3ffu;
+        uint32_t bits = 0;
+        if (exp == 0) {
+            if (mant == 0) bits = sign;
+            else {
+                uint32_t m = mant, e = 0;
+                while (!(m & 0x400u)) { m <<= 1; ++e; }
+                m &= 0x3ffu;
+                bits = sign | ((127u - 15u - e) << 23) | (m << 13);
+            }
+        } else if (exp == 31u) {
+            bits = sign | 0x7f800000u | (mant << 13);
+        } else {
+            bits = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+        float f = 0.0f;
+        memcpy(&f, &bits, sizeof(f));
+        return f;
+    }
+    static inline uint8_t snapshotLinearToSrgb(float v) {
+        if (!(v > 0.0f)) return 0;
+        if (v >= 1.0f) return 255;
+        // Fast log-free sRGB approximation (v <= 0.0031308 linear, else piecewise sqrt).
+        float s;
+        if (v <= 0.0031308f) {
+            s = v * 12.92f;
+        } else {
+            const float r2 = __builtin_sqrtf(v);
+            s = v < 0.05f ? (__builtin_sqrtf(r2) * 0.42f) : (1.138f * r2 - 0.138f * v);
+        }
+        const int iv = int(s * 255.0f + 0.5f);
+        return uint8_t(iv < 0 ? 0 : iv > 255 ? 255 : iv);
+    }
+    static inline uint32_t snapshotBlendBgra(uint32_t dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool premul) {
+        if (a == 255u) return 0xff000000u | (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
+        if (a == 0u) return dst;
+        const uint32_t inv = 255u - a;
+        const uint32_t db = dst & 0xffu, dg = (dst >> 8) & 0xffu, dr = (dst >> 16) & 0xffu;
+        const uint32_t rr = premul ? (uint32_t(r) + (dr * inv + 127u) / 255u) : ((uint32_t(r) * a + dr * inv + 127u) / 255u);
+        const uint32_t gg = premul ? (uint32_t(g) + (dg * inv + 127u) / 255u) : ((uint32_t(g) * a + dg * inv + 127u) / 255u);
+        const uint32_t bb = premul ? (uint32_t(b) + (db * inv + 127u) / 255u) : ((uint32_t(b) * a + db * inv + 127u) / 255u);
+        return 0xff000000u | ((rr > 255u ? 255u : rr) << 16) | ((gg > 255u ? 255u : gg) << 8) | (bb > 255u ? 255u : bb);
+    }
     void snapshot() {
-        if(!directOn || shown.slot<0 || !bootMapping || !shown.stride)return;
-        IOMemoryDescriptor *source=directSlots[shown.slot].memory;
+        for (unsigned i = 0; i < 8; ++i) marble_display_snapshot_diag[i] = 0;
+        if(!directOn || shown.slot<0 || !bootMapping || !shown.stride) {
+            marble_display_snapshot_diag[0] = 1u;
+            return;
+        }
         PE_Video video={};uint32_t width=0,height=0;getScanoutDimensions(&width,&height);
-        if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;
+        if(PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+           video.v_width!=width || video.v_height!=height || uint64_t(height)*video.v_rowBytes>bootMapping->getLength()) {
+            marble_display_snapshot_diag[0] = 2u;
+            return;
+        }
         uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());
         if(shown.scene.active) {
-            const auto &p=shown.scene.plane[0];
-            if(p.slot<0 || p.geom.sx || p.geom.sy || p.geom.dx || p.geom.dy ||
-               p.geom.dw!=width || p.geom.dh!=height || directSlots[p.slot].ubwcActive ||
-               (p.format!=native_dpu::kFmtBgra8 && p.format!=0x26424741u))return;
-            for(unsigned i=1;i<MarbleDisplay::layers;++i)if(shown.scene.plane[i].slot>=0)return;
+            uint32_t planeMask = 0, ubwcMask = 0, badFmt = 0;
+            for(unsigned i=0;i<MarbleDisplay::layers;++i) {
+                const auto &p=shown.scene.plane[i];
+                if(p.slot<0) continue;
+                planeMask |= 1u << i;
+                marble_display_snapshot_diag[2 + i] = p.format;
+                if(directSlots[p.slot].ubwcActive) ubwcMask |= 1u << i;
+                if(p.format!=native_dpu::kFmtBgra8 && p.format!=0x26424741u &&
+                   p.format!=native_dpu::kFmtRgba16f && p.format!=native_dpu::kFmtL10r) badFmt |= 1u << i;
+            }
+            marble_display_snapshot_diag[1] = 1u | (planeMask << 4) | (ubwcMask << 8);
+            marble_display_snapshot_diag[6] = (shown.scene.plane[0].geom.sw << 16) | (shown.scene.plane[0].geom.sh & 0xffffu);
+            if(ubwcMask) { marble_display_snapshot_diag[0] = 3u; return; }
+            if(badFmt) { marble_display_snapshot_diag[0] = 4u; return; }
+            if(!planeMask) { marble_display_snapshot_diag[0] = 5u; return; }
+            // Clear to opaque scene background (RGB stored in low 24 bits).
+            const uint32_t bg = 0xff000000u | (shown.scene.background & 0x00ffffffu);
+            for(uint32_t y=0;y<height;++y) {
+                auto *dstRow = reinterpret_cast<uint32_t *>(out + uint64_t(y) * video.v_rowBytes);
+                for(uint32_t x=0;x<width;++x) dstRow[x] = bg;
+            }
+            uint32_t composited = 0;
+            for(unsigned i=0;i<MarbleDisplay::layers;++i) {
+                const auto &p=shown.scene.plane[i];
+                if(p.slot<0 || !p.stride || p.stride > (65536u)) continue;
+                IOMemoryDescriptor *source=directSlots[p.slot].memory;
+                if(!source || !p.geom.dw || !p.geom.dh || !p.geom.sw || !p.geom.sh) continue;
+                const uint32_t bpp = (p.format == native_dpu::kFmtRgba16f) ? 8u : 4u;
+                const uint64_t rowBytes = uint64_t(p.geom.sx + p.geom.sw) * bpp;
+                if(rowBytes > p.stride || rowBytes > 65536ull) continue;
+                uint8_t *row = static_cast<uint8_t *>(IOMallocData(p.stride));
+                if(!row) { marble_display_snapshot_diag[0] = 6u; return; }
+                const bool isFp = (p.format == native_dpu::kFmtRgba16f);
+                const bool isTen = (p.format == native_dpu::kFmtL10r);
+                const uint32_t y0 = p.geom.dy < height ? p.geom.dy : height;
+                const uint32_t y1 = (uint64_t(p.geom.dy) + p.geom.dh < height) ? (p.geom.dy + p.geom.dh) : height;
+                const uint32_t x0 = p.geom.dx < width ? p.geom.dx : width;
+                const uint32_t x1 = (uint64_t(p.geom.dx) + p.geom.dw < width) ? (p.geom.dx + p.geom.dw) : width;
+                uint32_t cachedSy = ~0u;
+                for(uint32_t dy=y0;dy<y1;++dy) {
+                    const uint32_t sy = p.geom.sy + uint32_t((uint64_t(dy - p.geom.dy) * p.geom.sh) / p.geom.dh);
+                    if(sy != cachedSy) {
+                        const uint64_t offset = uint64_t(sy) * p.stride;
+                        if(source->readBytes(offset, row, rowBytes) != rowBytes) {
+                            IOFreeData(row, p.stride);
+                            marble_display_snapshot_diag[0] = 6u;
+                            return;
+                        }
+                        cachedSy = sy;
+                    }
+                    auto *dstRow = reinterpret_cast<uint32_t *>(out + uint64_t(dy) * video.v_rowBytes);
+                    for(uint32_t dx=x0;dx<x1;++dx) {
+                        const uint32_t sx = p.geom.sx + uint32_t((uint64_t(dx - p.geom.dx) * p.geom.sw) / p.geom.dw);
+                        if(isFp) {
+                            uint16_t rgba[4];
+                            memcpy(rgba, row + uint64_t(sx) * 8u, 8);
+                            const float a = snapshotHalfToFloat(rgba[3]);
+                            const uint8_t a8 = uint8_t(a <= 0.0f ? 0 : a >= 1.0f ? 255 : int(a * 255.0f + 0.5f));
+                            const uint8_t r8 = snapshotLinearToSrgb(snapshotHalfToFloat(rgba[0]));
+                            const uint8_t g8 = snapshotLinearToSrgb(snapshotHalfToFloat(rgba[1]));
+                            const uint8_t b8 = snapshotLinearToSrgb(snapshotHalfToFloat(rgba[2]));
+                            dstRow[dx] = (i == 0 && a8 == 255u)
+                                ? (0xff000000u | (uint32_t(r8) << 16) | (uint32_t(g8) << 8) | uint32_t(b8))
+                                : snapshotBlendBgra(dstRow[dx], r8, g8, b8, a8, true);
+                        } else if(isTen) {
+                            uint32_t px = 0;
+                            memcpy(&px, row + uint64_t(sx) * 4u, 4);
+                            const uint8_t r8 = uint8_t((px >> 22) & 0xffu);
+                            const uint8_t g8 = uint8_t((px >> 12) & 0xffu);
+                            const uint8_t b8 = uint8_t((px >> 2) & 0xffu);
+                            dstRow[dx] = 0xff000000u | (uint32_t(r8) << 16) | (uint32_t(g8) << 8) | uint32_t(b8);
+                        } else {
+                            uint32_t px = 0;
+                            memcpy(&px, row + uint64_t(sx) * 4u, 4);
+                            const uint8_t b8 = uint8_t(px & 0xffu);
+                            const uint8_t g8 = uint8_t((px >> 8) & 0xffu);
+                            const uint8_t r8 = uint8_t((px >> 16) & 0xffu);
+                            const uint8_t a8 = uint8_t((px >> 24) & 0xffu);
+                            dstRow[dx] = (i == 0)
+                                ? (0xff000000u | (px & 0x00ffffffu))
+                                : snapshotBlendBgra(dstRow[dx], r8, g8, b8, a8, true);
+                        }
+                    }
+                }
+                IOFreeData(row, p.stride);
+                ++composited;
+            }
+            marble_display_snapshot_diag[7] = composited;
+            return;
         }
+        IOMemoryDescriptor *source=directSlots[shown.slot].memory;
+        if(!source) { marble_display_snapshot_diag[0] = 5u; return; }
+        marble_display_snapshot_diag[6] = (shown.width << 16) | (shown.height & 0xffffu);
+        marble_display_snapshot_diag[7] = shown.stride;
         if (shown.width) {
             const uint32_t sourceWidth = shown.width, sourceHeight = shown.height;
             uint32_t *row = static_cast<uint32_t *>(IOMallocData(sourceWidth * sizeof(uint32_t)));
-            if (!row) return;
+            if (!row) { marble_display_snapshot_diag[0] = 6u; return; }
             for (uint32_t y = 0; y < height; ++y) {
                 const uint64_t offset = uint64_t(y * sourceHeight / height) * shown.stride;
                 if (source->readBytes(offset, row, sourceWidth * sizeof(uint32_t)) != sourceWidth * sizeof(uint32_t)) break;
@@ -842,7 +983,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
-            if(source->readBytes(uint64_t(y)*shown.stride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
+            if(source->readBytes(uint64_t(y)*shown.stride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4) {
+                marble_display_snapshot_diag[0] = 6u;
+                return;
+            }
     }
     void recordPipeErrors(uint32_t p) {
         const uint32_t data=mdp[(p+0x138)/4], meta=mdp[(p+0x12c)/4];
