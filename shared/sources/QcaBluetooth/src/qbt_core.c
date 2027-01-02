@@ -292,7 +292,17 @@ static void prepare_controller_command(struct qbt *q)
             ((phys == 1 || phys == 4) && length == 8 && q->tx[tx_index(q, 7)] == 1) ||
             (phys == 5 && length == 13 &&
              (q->tx[tx_index(q, 7)] == 1 || q->tx[tx_index(q, 12)] == 1));
+    } else if (opcode == 0x200b && length == 7) {
+        /* Legacy scan parameters carry scan type at +0 and filter policy at +6. */
+        if ((q->classic_inquiry_active || q->discoverable) &&
+            q->tx[tx_index(q, 10)] == 0 && q->tx[tx_index(q, 4)] == 0)
+            q->tx[tx_index(q, 4)] = 1;
+        q->scan_params_pending = true;
+        q->scan_pending_active = q->tx[tx_index(q, 4)] == 1;
     } else if (opcode == 0x2042 && length == 6 && q->scan_active &&
+               q->tx[tx_index(q, 4)] == 1 && q->tx[tx_index(q, 5)] == 1) {
+        q->tx[tx_index(q, 5)] = 0;
+    } else if (opcode == 0x200c && length == 2 && q->scan_active &&
                q->tx[tx_index(q, 4)] == 1 && q->tx[tx_index(q, 5)] == 1) {
         q->tx[tx_index(q, 5)] = 0;
     }
@@ -315,14 +325,15 @@ static void note_scan_result(struct qbt *q, const uint8_t *event, unsigned size)
         q->discoverable_pending = false;
     } else if (event[3] == 0x02 && event[4] == 0x04 && !event[5]) {
         q->classic_inquiry_active = false;
-    } else if (event[3] == 0x41 && event[4] == 0x20 && q->scan_params_pending) {
+    } else if (((event[3] == 0x41 && event[4] == 0x20) ||
+                (event[3] == 0x0b && event[4] == 0x20)) && q->scan_params_pending) {
         if (!event[5])
             q->scan_active = q->scan_pending_active;
         q->scan_params_pending = false;
     } else if (event[3] == 0x05 && event[4] == 0x20 && !event[5]) {
         q->random_address_set = true;
     } else if (event[3] == 0x03 && event[4] == 0x0c && !event[5]) {
-        q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
+        q->scan_params_pending = q->scan_pending_active = q->scan_active = q->classic_inquiry_active = false;
         q->discoverable_pending = q->discoverable = false;
         q->random_address_set = false;
     }
@@ -687,7 +698,7 @@ void qbt_set_service(struct qbt *q, bool enabled) {
         if(q->tx_frame.type){q->info.state=3;q->info.error=-ECANCELED;}
         q->drop = true;
         memset(q->page_timeouts, 0, sizeof(q->page_timeouts));
-        q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
+        q->scan_params_pending = q->scan_pending_active = q->scan_active = q->classic_inquiry_active = false;
         q->discoverable_pending = q->discoverable = false;
         q->random_address_set = false;
         q->tx_head = q->tx_length = 0; q->forward_length = q->forward_offset = 0;
