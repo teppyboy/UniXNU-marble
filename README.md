@@ -1,131 +1,183 @@
-# marble development guide
+# UniXNU marble
 
-The device is the Redmi Note 12 Turbo or POCO F5, platform SM7475, GPU Adreno 725. The device repository and [NativeMetal](https://github.com/FoXLinne/NativeMetal) use the `os27` branch. `board.toml` uses RootStage resident USB by default (`rootstage-runtime-usb=3`, `cpus=7`); firmware occupies affinity `0x100` and XNU uses seven cores. With `rootstage-runtime-usb=1` and `cpus=8`, XNU takes over Apple USB and uses all eight cores.
+Part of [UniXNU](https://github.com/UniXNU/UniXNU). Redmi Note 12 Turbo / POCO F5 (`marble`, SM7475, Adreno 725).
 
-The device upstream is [UniXNU-fuxi](https://github.com/UniXNU/UniXNU-fuxi). Use `upstream/main` when comparing Xiaomi 13 iOS drivers; the local source is under `work/upstream/UniXNU-fuxi`. Adreno 740 graphics and display implementations serve as references; marble uses SM7475 hardware configuration. See [upstream_revisions.json](upstream_revisions.json) for upstream revisions.
+Target: **iOS 27.3.1 (`24C101`)** userspace on **`24B119` XNU `12377.121.6`** (`os27` branch, `NativeMetal`).
+Reference upstream: [UniXNU-fuxi](https://github.com/UniXNU/UniXNU-fuxi) (Xiaomi 13 `upstream/main`; Adreno 740 graphics and display serve as references, with SM7475 configuration on `marble`).
 
-Configure the device repository remote with:
+## Status (iOS 27.3.1)
 
-```sh
-git remote add upstream https://github.com/UniXNU/UniXNU-fuxi.git
-git fetch --no-tags upstream
-```
+| Feature | Status | Details |
+| --- | --- | --- |
+| CPU | ✅ Working | SM7475 7-core default (`cpus=7`, firmware owns `0x100`) or 8-core (`cpus=8`); topology-derived EPSS masks, DVFS, DDR BCM, thermal governor |
+| GPU | ✅ Working | Adreno 725 (`NativeMetal` `0aaf41e`), DCVS, persistent AIR cache v13, `0` refusals on live UI boots |
+| Internal Display | ✅ Working | 1080 × 2400, 120 Hz, DPU VIG0–VIG3 + LM0, BGRA, UBWC4 (`marble-dpu-ubwc=2`), HW VSync, WB_2/CWB_0 linear readback snapshots, Dynamic Island |
+| Video Decode | ✅ Working | `QcomIris` (`vpu20_4v.mbn`) + VideoToolbox HW H.264 decode verified live (`vt_hw` `pass=8 fail=0`, IOSurface `4/4`) |
+| Storage | ✅ Working | Native UFS, single-container dual-volume APFS (`disk1s1` sealed OS, `disk1s2` unencrypted Data), staged system apps (`52` apps, Safari/Settings/App Store verified live) |
+| Touch & Buttons | ✅ Working | Touch, wake recovery, power/volume keys |
+| USB | ✅ Working | RootStage resident USB default (`rootstage-runtime-usb=3`, `cpus=7`); 8-core Apple USB (`rootstage-runtime-usb=1`, `cpus=8`) boots `8/8` `ArmCpu`, SMMU conflict fix in re-test |
+| Wi-Fi & Net | ✅ Working | WCN6855 Wi-Fi (`en0` live traffic, IPv4/IPv6), AWDL/mDNS, LAN SSH (`dropbear` on port `2222`) |
+| Bluetooth | 🟡 Partial | Default `bluetooth=0`; `--bluetooth` brings up WCN6855 HCI (`3 Mbps` UART, `state=2`, `error=0`), `bluetoothd` exits `code=100` on early scan start before stabilizing |
+| Audio & Mic | ✅ Working | AudioReach TDM, dual AW88263 speakers, `HPMic` (`48 kHz`, `5` mic buffers / `24,000` samples verified live), call path, Forte ACDB |
+| Haptics | 🟡 Partial | SPMI actuator ready, `supportsHaptics=YES`, `kSystemSoundID_Vibrate` & `UIImpactFeedbackStyleMedium` live; `CoreHaptics` returns `code=4099` (`org.unixnu.marble.haptics` owns `VirtualAudioDevice_Actuator` id `51`, investigating `dacp` hookup) |
+| Battery & Charge | ✅ Working | Gauge telemetry, PD/MiPPS (`mi-pps=1` opt-in), thermal sharing (`MarbleThermalCentiC`), display-blank sync |
+| Sleep & Wake | 🟡 Partial | Display standby, retained sleep & PSCI wait; ADSP IPCC IRQ `261` wake loop / `IOPMrootDomain` hang under investigation |
+| Sensors & ALS | ✅ Working | SLPI sensor registry, HID, raise detection (`pickup`), display-off gating, auto-brightness |
+| Cellular / Baseband | 🟡 Partial | Mav23 / `OS3.0.4.0.VMRMIXM`, IPA 5.1, QRTR, RMTFS, TFTP, `pdp_ip0..3` attached; live registration/data/voice/SMS requires a physical SIM (`BLOCKED_ON_USER_INPUT`) |
+| GNSS / GPS | ⏳ Pending | `com.apple.gpsd` disabled (stock binary expects Apple CoreGPS HAL); modem exposes QMI LOC (`0x10`), bridge not yet implemented |
+| Camera | ⏳ Pending | Routing table (`MarbleCameraWiring.h`) and RAW10 host capture tool (`capture_marble_camera.c`) only; hardware driver not enabled |
+| Apple Services | 🟡 Partial | `AppleAuthStore` (`5dcd67fc`): `unixnu-anisetted` (`:6969`), `unixnu-nacd` (`:19836`, APNs `364` d), `unixnu-sapd` (`:8099` stub), `:16970` refused, FairPlay pager opt-in; Apple ID / 2FA is `BLOCKED_ON_USER_INPUT` |
+| AppSync & RootHide | ✅ Working | `24C101` 16 KiB `UniXNUAppSync.dylib` + `libunixnu-ldid.dylib`, dynamic `.jbroot-*` trust (`4/4` probes run without static trustcache), path/`readdir`/`proc_pidpath`/`kern.bootargs` hiding (`16/17` unprivileged probe PASS), `libroothide` + `libellekit` + Irisin layout |
+| Apple SEP | ❌ Absent | No SEP hardware on SM7475: no passcode/APFS content protection, SIK attestation, Anisette BAA, hardware-backed Octagon, or Apple Pay |
 
-## Build
+### Diagnostics and checks
 
-Run from the workspace root:
+#### Display and graphics
 
-```sh
-./marble build
-./marble
-```
+`marble` uses `GopFramebuffer` `94af491` with VIG0–VIG3, LM0, video-mode VSync interrupts, and twelve 32 MiB mapping slots (BGRA, UBWC4 BGRA, `l10r`, `RGhA`; Metal handles YUV conversion). With `marble-dpu-ubwc=2`, `NativeLegacyDisplay::snapshot()` uses DPU `WB_2`/`CWB_0` linear readback (`CTL_FLUSH_MASK_CTL`) to capture native `1080 × 2400` screenshots directly from live compositor output. NativeMetal rotation clears old pairs through UBW0; partial draws inherit the previous frame.
 
-| Path | Purpose |
-| --- | --- |
-| `work/UniXNU-marble` | Device code, board configuration, firmware and patches |
-| `work/upstream/NativeMetal` | Metal, AIR, IR3, PM4 and XNU submission code |
-| `outputs/UniXNU_marble/inputs` | Local kernel SDK, system volumes, firmware, device identity and runtime resources |
-| `outputs/UniXNU_marble/build` | Intermediate files, shader caches and packaging directory |
-| `outputs/UniXNU_marble/development/marble.img` | Fastboot boot and flash image |
-| `outputs/UniXNU_marble/development/kernel.macho` | Matching kernel for symbolication and debugging |
-| `outputs/UniXNU_marble/development/image.json` | Image, boot arguments, system volumes and hardware metadata |
+#### Cellular data and signal diagnostics
 
-### Linux standalone build check
+See [docs/ipa-wan.md](docs/ipa-wan.md) for IPA 5.1, aggregation, bandwidth votes, and queue differences between the vendor DT, Android reference drivers, and `fuxi`. SM7475 assigns GSI interrupt SPI 432 (GIC ID 464), shared by RX/TX event rings 2 and 3; `MarbleWAN` falls back to polling if attachment fails or fires empty repeatedly.
 
-In the device repository run `bash scripts/build_xnu_objects.sh /tmp/marble-objects`; the output directory must not already exist. It needs the UniXNU Linux toolchain (default `/opt/unixnu-linux`), the sibling `UniXNU` source repository and the Apple open-source Git repositories under `../upstream` (override with the absolute `MARBLE_REFER` path).
+- Inspect RAT: `/usr/libexec/marble-cellular --radio`
+- Data test (Wi-Fi off, uses cellular data): `/usr/libexec/marble-cellular --download-test` (Cloudflare 6 MB) or `--download-test-cn` (Alibaba Cloud Ubuntu mirror 6 MB)
+- Counters: `/usr/sbin/netstat -ibn` (`pdp_ip0`, `en0`)
+- Zero-bar triage: compare CommCenter `reg.qmi`, `sig`, and `reg.mdl`; adapt voice domain only when IMS voice and VoPS are available, and re-query carrier name on RAT changes.
 
-The repository names are `xnu-12377.121.6`, `xnu-8796.101.5`, `AvailabilityVersions`, `libdispatch` and `libplatform`. The first two must contain the commits pinned in the script; matching tags are not required. The last three use the corresponding commits pinned in UniXNU `feeds.toml`. Missing Bluetooth or video dependencies are downloaded and verified from locked Linux sources.
+#### Display-off sensors, power, and charging
 
-The command installs XNU headers from source, checks the 16 KiB page configuration, and compiles and checks 23 standalone arm64e objects. It does not produce kernel archives, runtime resources or a bootable image, and does not populate the production SDK.
+With the display off, proximity stays on while gyro and ambient light pause; the accelerometer pauses only after SLPI accepts the `pickup` subscription (otherwise 250 ms batched accelerometer raise detection stays active).
 
-### Apple reference files
+Inspect snapshots with `/usr/sbin/ioreg -r -c MarbleBattery -l -w0` (little-endian fields; read negative values printed unsigned as signed 64-bit):
 
-Run `python3 scripts/prepare_apple_inputs.py` to download and verify the 24B119 kernel reference set and 24C101 device tree and static trust cache from Apple. It does not download system volumes or create device identity. Existing inputs must match the SHA-256 values in the configuration.
+- `MarblePickup` (8 × `u32`): discovery, subscription ack, accelerometer pause, event count, pickup count, error count, state change count, display-on state.
+- `MarbleCpuIdle` (34 × `u64`): physical timer, display-on state, accumulated idle time (8 cores, physical), busy per-mille (8 cores, physical), timer IRQs (8 cores, logical), IPIs (8 cores, logical).
+- `MarbleChargeStatus`: `gauge`, `pd_verified`, `fast`, `icl_ua` (protocol status only, not watts).
+- Whole-device power (only when `MarblePowerValid` is true): `MarbleUSBInputMilliwatts - MarbleBatteryMilliwatts` (positive battery = charging).
+- `MarbleThermalCentiC` shares the higher of standard temperature and a valid Xiaomi reading (XM GET `0x59`, refreshed every 15 s, display blank synced via XM SET `0x5a`) across CPU, GPU, and HUD.
 
-### Local inputs
+Add `mi-pps=1` to `board.toml` to enable Xiaomi wall-charger authentication (off by default, status reporting only; vendor firmware still owns PPS contracts, charge pumps, limits, and thermals). Compare saved IORegistry snapshots with `python3 scripts/marble_battery_trace.py path/snapshot* > discharge.csv`, or capture the last 256 wall-charging refreshes over resident USB with `scripts/capture_marble_charge.py --kernel <kernel.macho>`.
 
-The normal build also checks QcomIris Linux dependencies while preparing board sources. Missing or mismatched cache entries are downloaded from the network and verified against `shared/sources/QcomIris/tools/source-lock.json`.
+#### LAN SSH
 
-The build host uses macOS, Xcode and the iPhoneOS SDK, Python 3.11 or newer, Homebrew LLVM, LLD, dtc, mtools, Rust 1.98.0 and rust-src. USB tooling uses the workspace `tools/marble-build/venv`, libusb and Android Platform Tools. Firmware builds link `clang`, `lld-link`, `llvm-lib`, `llvm-objcopy` and `llvm-rc` into `tools/marble-build/bin` through `scripts/prepare_firmware.py`, and build Mu_Basecore BaseTools with `make`. `scripts/build_firmware.py` builds the `MarblePkg/MarbleBoot.dsc` bootloader and `marblePkg/marble.dsc` `SILICIUM_UEFI.fd` with the same toolchain; packaging uses those outputs directly. Builds depend on device-specific inputs; after cloning both repositories configure the local resources below.
-
-| Path under `inputs/` | Content |
-| --- | --- |
-| `sdk/` | XNU source and release build tree, exports, kernel collection, board compile records, sensor registry |
-| `kernel/` | XNU `core.a` and optional board initial static libraries (`libMarbleBoot.a` is generated from compile records when absent) |
-| `system/ipsw/` | System disk, device tree and system trust cache |
-| `system/os`, `system/cryptex` | Links to mounted volume roots |
-| `system/libraries.json`, `system/dyld-pins.json` | System Metal library index and dyld cache data |
-| `runtime/` | Matching `runtime.gpuaddon`, `owner.trustcache` and `report.json` |
-| `mesa-source`, `mesa-build`, `mesa-host` | Mesa source, device build libraries and host build libraries |
-| `firmware/` | `adsp2.mbn` and `slpi2.mbn` |
-| `board.json`, `identity.adt` | Install data and local identity |
-
-The system manifest `OS.sealed` records the locally sealed OS volume, metadata, root hash, snapshot name and measured zero extents. The packer first verifies the unsealed Apple inputs, then binds the sealed image and metadata by hash, checks the root hash, and writes the root hash and snapshot name into the device-tree `/chosen` properties.
-
-The CommCenter bridge, QRTR flow control and transmit queues use the fuxi integration branch of [QcomSdx70Baseband](https://github.com/UniXNU/QcomSdx70Baseband/tree/e177c44b1c79b9c2d82dd8776ed8acca91cc8973). The build exports a fixed commit from `work/upstream/QcomSdx70Baseband` (or `MARBLE_SDX70`); switching branches is not required. For first-time setup run from the workspace root:
-
-```sh
-git clone https://github.com/UniXNU/QcomSdx70Baseband.git work/upstream/QcomSdx70Baseband
-git -C work/upstream/QcomSdx70Baseband fetch origin e177c44b1c79b9c2d82dd8776ed8acca91cc8973
-```
-
-marble uses Mav23 firmware and SM7475 WAN pipe 23. Board IPA, audio and IMS still use `work/upstream/QcomBaseband-marble` and `work/upstream/unixnu-xigua`; override with `MARBLE_QCOM_BASEBAND` and `MARBLE_XIGUA`. Voice calibration comes from `cache/marble-voice-local/packs` (override with `MARBLE_VOICE_DIR`; the sibling `vendor_acdb/` holds `Forte_acdb_cal.acdb`). The UI device tree comes from `cache/device-identity/d37`. Device-specific inputs, signing material and debug logs stay local.
-
-## Cellular data and signal diagnostics
-
-[IPA, data aggregation, bandwidth votes and queue comparison](docs/ipa-wan.md) lists differences between the vendor device tree, Android reference drivers and fuxi.
-
-SM7475 uses IPA 5.1. The vendor device tree assigns GSI interrupt SPI 432, GIC ID 464. RX/TX event rings 2 and 3 share that interrupt. Early-boot `MarbleWAN` kernel logs report interrupt, empty interrupt, RX/TX completion, invalid frame and error counts. When interrupt attachment fails or fires empty repeatedly, the driver falls back to polling.
-
-Run `/usr/libexec/marble-cellular --radio` on the device to inspect the current CoreTelephony radio access technology. With Wi-Fi off, run the same program's `--download-test-cn` or `--download-test` to request a 6 MB range from an Alibaba Cloud Ubuntu mirror or 6 MB from Cloudflare. The test uses cellular data and its duration includes connection setup. Check `pdp_ip0` and `en0` byte counters with `/usr/sbin/netstat -ibn`. Background services do not run speed tests automatically.
-
-When troubleshooting zero bars, compare CommCenter `reg.qmi`, `sig` and `reg.mdl`. Only adapt the voice domain in the copy passed to CommCenter when the current SIM has IMS voice available and the current RAT supports VoPS. After switching RAT, re-query the carrier name from the current PLMN. Host tests `python3 -m unittest discover -s scripts -p 'test_marble_nas.py'` and `python3 -m unittest discover -s scripts -p 'test_marble_wan.py'` verify these paths.
-
-## SSH over the local network
-
-During the build, `inputs/ssh/id_ed25519.pub`, `dropbear.tar.bz2` and `dash.tar.gz` are used to install SSH. SSH installation is skipped when no public key is provided. The private key stays on the host.
-
-With the host and device on the same LAN, run from the workspace root. Replace `<device IP>` with the device's current Wi-Fi address and verify the host key on first connection.
+When `outputs/UniXNU_marble/inputs/ssh/` contains `id_ed25519.pub`, `dropbear.tar.bz2`, and `dash.tar.gz`, the build installs key-only LAN SSH (`dropbear` on port `2222`; private keys stay on the host). No Liter8 SSH/sshrd scripts are used.
 
 ```sh
 ssh -i outputs/UniXNU_marble/inputs/ssh/id_ed25519 -p 2222 root@"<device IP>"
 ```
 
-Direct SSH needs no USB forwarding. Use `./marble debug` to view system logs. Development tools check the RootStage2 handshake before requesting the bootloader.
+Use `./marble debug` to inspect live logs.
 
-## Display-off sensors and power
+#### AppleAuthStore, AppSync, and RootHide
 
-With the display off, proximity stays enabled while gyro and ambient light are disabled. The accelerometer is disabled only after SLPI accepts the `pickup` subscription. If a sensor is missing or subscription fails, continue using 250 ms batched accelerometer data for raise detection. Rotation and ambient light return when the display turns on. After building, run `python3 scripts/tests/check_marble_sensors.py` in the device repository.
+- `UniXNU/AppleAuthStore` is pinned at `5dcd67fc9cec7cc8d71fd520f40c898de4a4c53d`: installs `/usr/lib/libunixnu_apple_auth_store.dylib` (`patches/xnu-12377/apple-auth-store-inject.patch`), `/usr/lib/libunixnu-ldid.dylib` (`org.unixnu.ldid`, 16 KiB pages), loopback helpers `unixnu-anisetted` (`:6969`), `unixnu-nacd` (`:19836`), and `unixnu-sapd` (`:8099`, stub without optional engines), with per-boot `0600` token enforcement on privileged endpoints and `:16970` disabled. Opt-in FairPlay pager: `patches/xnu-12377/fairplay-pager.patch` (`unixnu-fp-pager=1`, off by default). Apple files are never re-signed.
+- Licenses: compat dylib MIT; `unixnu-anisetted` MIT + GPL-3.0-or-later (`redwood_fp_enroll`); `unixnu-nacd` GPL-3.0-or-later + GPL-2.0 Unicorn; `unixnu-sapd` MPL-2.0 headers + GPL-2.0 Unicorn; FairPlay pager MIT.
+- RootHide uses randomized `.jbroot-*` dual containers on `disk1s2` Data (`marble-roothide=1`, `appsync=1`) with Irisin and ElleKit (`scripts/build_roothide_bundle.py`).
+- `com.apple.fairplayd.H2` is disabled in `board.toml` (no Apple SEP or `FairPlayIOKit` on SM7475).
 
-Use `ioreg -r -c MarbleBattery -l -w0` to compare two snapshots from the same boot session. Read these fields as little-endian:
+#### Camera path diagnostics
 
-- `MarblePickup` holds eight 32-bit values: discovery, subscription acknowledgement, accelerometer pause, event count, pickup count, error count, state change count and display-on state.
-- `MarbleCpuIdle` holds 34 64-bit values: physical timer, display-on state, accumulated idle time for eight cores, most recent busy per-mille for eight cores, timer interrupts for eight cores and IPIs for eight cores. The first two core groups use physical numbering; the latter two use logical numbering. Idle time includes the idle interval still in progress at sampling.
-- Only when `MarblePowerValid` is true, estimate whole-device power including conversion losses by subtracting net battery charge power from USB input power. Record battery level, temperature and display state, avoiding boot and interaction windows.
-
-## Boot and flash
-
-marble has no Apple SEP. The Data volume is unencrypted by design; the boot image mounts it through the device-tree `/filesystems/DoNotUseSEP` property accepted by stock APFS. This does not provide content protection or passcode encryption.
-
-Use a fresh output directory for every boot log capture and keep older directories. Compare only the kernel log and panic record from the same boot.
-
-`./marble bootloader` sends `reboot-bootloader` over RootStage2, recognizes the matching Fastboot bootloader and prints its serial. With the device in bootloader Fastboot, `./marble boot` performs a temporary boot.
-
-In eight-core Apple USB mode, connect only the paired target phone, install libimobiledevice and run `./marble bootloader --from-apple`. The tool verifies device identity and the kernel session, sends one reboot request, waits for RootStage2 firmware on the same USB port, checks the returned count and then enters the bootloader. Run `./marble boot --from-apple` to temporarily boot the current development image. This path cannot trigger a reboot if the system or pairing service stops responding.
-
-Persistent boot uses slot B. The following commands overwrite `boot_b` and activate slot B; the device must have matching system and Data volumes installed. Run from the workspace root with the hardware serial printed by the bootloader.
+`package/MarbleCameraWiring.h` maps four CCI/CSIPHY/clock/reset slots from LineageOS `android_kernel_xiaomi_sm8450-devicetrees` (`27ed19d911349c27e341de5590cb405d7a1b1697`), excluding module identification, power sequencing, and calibration. Build the single-frame `RWFRAME1` → half-size BGRA tool with HackiOS (`af2c28996adea7dabcc63fe323a8170e1e8b9dd3`):
 
 ```sh
-./marble bootloader
-serial=$(fastboot devices | awk '$2 == "fastboot" {print $1}')
-fastboot -s "$serial" flash boot_b outputs/UniXNU_marble/development/marble.img &&
-fastboot -s "$serial" set_active b &&
-fastboot -s "$serial" reboot
+isp=../hackios/components/camera/src
+clang -std=gnu11 -I"$isp" -Ihal -Ipackage scripts/capture_marble_camera.c "$isp/camera_isp.c" -lm -o /tmp/marble-camera
+/tmp/marble-camera - < frame.rwframe > preview.bgra
 ```
 
-### First system volume install
+Without `-`, it reads `/dev/hakios-camera`, which has no hardware driver yet.
 
-The commands below build and write a single-container dual-volume APFS (sealed OS volume `role=0x1` and unencrypted writable Data volume `role=0x40` sharing `disk1`) plus a two-window `SHNGROOT` (`SystemOS`, `KernelSeed`). First installation overwrites the entire `unixnu` partition; migrating from the old three-window layout requires `--replace-layout`; interrupted writes can be retried as prompted.
+#### Host checks
+
+```sh
+PYTHONPATH=scripts tools/marble-build/venv/bin/python -m unittest \
+  scripts/test_marble_sources.py \
+  scripts/tests/test_appleauth.py \
+  scripts/test_fairplay_pager.py \
+  scripts/test_boot_bindfs_mounts.py \
+  scripts/test_marble_wan.py \
+  scripts/test_marble_nas.py \
+  scripts/tests/test_apfs_seal.py
+tools/marble-build/venv/bin/python scripts/tests/check_marble_sensors.py
+tools/marble-build/venv/bin/python scripts/tests/check_marble_cpu_dvfs_policy.py
+tools/marble-build/venv/bin/python scripts/tests/check_marble_display_features.py
+tools/marble-build/venv/bin/python scripts/tests/check_media_gnss_probes.py
+tools/marble-build/venv/bin/python scripts/tests/check_roothide_policy.py
+tools/marble-build/venv/bin/python scripts/check_charging.py
+tools/marble-build/venv/bin/python scripts/test_apple_usb_cable.py
+tools/marble-build/venv/bin/python scripts/tests/check_marble_charge_source.py
+tools/marble-build/venv/bin/python scripts/tests/check_camera_capture.py
+```
+
+Verify camera wiring against the pinned vendor DT repo with `python3 scripts/tests/check_camera_wiring.py <device-tree repo path>`.
+
+## Setup, Build, and Flashing
+
+### 1. Remotes and Companion Sources
+
+Configure the `UniXNU-fuxi` reference remote and pinned `QcomSdx70Baseband` commit:
+
+```sh
+git remote add upstream https://github.com/UniXNU/UniXNU-fuxi.git
+git fetch --no-tags upstream
+git clone https://github.com/UniXNU/QcomSdx70Baseband.git work/upstream/QcomSdx70Baseband
+git -C work/upstream/QcomSdx70Baseband fetch origin e177c44b1c79b9c2d82dd8776ed8acca91cc8973
+```
+
+Board IPA, audio, and IMS also use `work/upstream/QcomBaseband-marble` and `work/upstream/unixnu-xigua` (override with `MARBLE_QCOM_BASEBAND`, `MARBLE_XIGUA`, `MARBLE_SDX70`). Voice calibration lives under `cache/marble-voice-local/packs` (`MARBLE_VOICE_DIR`; sibling `vendor_acdb/` holds `Forte_acdb_cal.acdb`). UI DT lives under `cache/device-identity/d37`.
+
+### 2. Host Prerequisites and Reference Inputs
+
+- macOS with Xcode and iPhoneOS SDK, Python 3.11+, Homebrew LLVM, LLD, `dtc`, `mtools`, Rust `1.98.0` + `rust-src`, `libusb`, Android Platform Tools, and workspace `tools/marble-build/venv`.
+- Download and verify the `24B119` kernel reference set plus `24C101` DT and static trust cache:
+
+```sh
+python3 scripts/prepare_apple_inputs.py
+```
+
+- Firmware builds run `scripts/prepare_firmware.py` (links LLVM tools into `tools/marble-build/bin` and builds Mu_Basecore BaseTools) and `scripts/build_firmware.py` (`MarblePkg/MarbleBoot.dsc` and `marblePkg/marble.dsc` `SILICIUM_UEFI.fd`).
+- QcomIris Linux dependencies are checked and verified against `shared/sources/QcomIris/tools/source-lock.json` during the build.
+- Standalone Linux XNU check (does not produce a bootable image or SDK): `bash scripts/build_xnu_objects.sh /tmp/marble-objects` (needs `/opt/unixnu-linux`, sibling `UniXNU`, and Apple repos under `../upstream` or `MARBLE_REFER`: `xnu-12377.121.6`, `xnu-8796.101.5`, `AvailabilityVersions`, `libdispatch`, `libplatform`).
+
+### 3. Local Inputs (`outputs/UniXNU_marble/inputs/`)
+
+| Path under `inputs/` | Content |
+| --- | --- |
+| `sdk/` | XNU source and release build tree, exports, kernel collection, board compile records, sensor registry |
+| `kernel/` | XNU `core.a` and optional board static libraries (`libMarbleBoot.a` generated when absent) |
+| `system/ipsw/` | System disk, device tree, and system trust cache (`OS.sealed` records the sealed OS volume, root hash, snapshot, and zero extents) |
+| `system/os`, `system/cryptex` | Links to mounted volume roots |
+| `system/libraries.json`, `system/dyld-pins.json` | System Metal library index and dyld cache data |
+| `runtime/` | Matching `runtime.gpuaddon`, `owner.trustcache`, and `report.json` |
+| `mesa-source`, `mesa-build`, `mesa-host` | Mesa source, device libraries, and host libraries |
+| `firmware/` | `adsp2.mbn`, `slpi2.mbn`, `video/vpu20_4v.mbn` (`firmware/video/manifest.json`), `bluetooth/` (`firmware/bluetooth/manifest.json`) |
+| `ssh/` | Optional `id_ed25519.pub`, `dropbear.tar.bz2`, `dash.tar.gz` |
+| `board.json`, `identity.adt` | Install data and local identity (stay local) |
+
+### 4. Build
+
+Run from the workspace root (`./marble build --bluetooth` first runs `python3 shared/sources/QcaBluetooth/tools/prepare-linux.py`; re-run `./marble build` to restore default `bluetooth=0`):
+
+```sh
+./marble build
+./marble build --bluetooth
+./marble
+```
+
+| Path | Purpose |
+| --- | --- |
+| `work/UniXNU-marble` | Device code, board configuration, firmware, and patches |
+| `work/upstream/NativeMetal` | Metal, AIR, IR3, PM4, and XNU submission code |
+| `outputs/UniXNU_marble/inputs` | Local SDK, system volumes, firmware, identity, and runtime resources |
+| `outputs/UniXNU_marble/build` | Intermediate files, shader caches, and packaging directory |
+| `outputs/UniXNU_marble/development/marble.img` | Fastboot boot and flash image |
+| `outputs/UniXNU_marble/development/kernel.macho` | Matching kernel for symbolication and debugging |
+| `outputs/UniXNU_marble/development/image.json` | Image, boot arguments, system volumes, and hardware metadata |
+
+### 5. First System Volume Install
+
+Build and write the single-container dual-volume APFS (`disk1s1` sealed OS `role=0x1`, `disk1s2` unencrypted Data `role=0x40` via `/filesystems/DoNotUseSEP`) plus two-window `SHNGROOT` (`SystemOS`, `KernelSeed`). This overwrites `unixnu` (pass `--replace-layout` when migrating from the old three-window layout):
 
 ```sh
 python3 scripts/make_combined_apfs.py \
@@ -136,87 +188,26 @@ python3 scripts/make_combined_apfs.py \
 python3 scripts/install_system.py --serial "$serial" --new-data combined.img combined.json --write
 ```
 
-### Entering OrangeFox
+### 6. Boot, Flash, and Recovery
 
-In the dual-boot layout with Android on slot A and UniXNU on slot B, both OrangeFox R12.0 recovery images contain only a ramdisk and read the Android kernel from the same slot's `boot`. Keep `boot_a` and enter recovery from slot A. From Android run `adb reboot recovery`.
-
-In bootloader Fastboot first run `fastboot getvar product` and `fastboot getvar current-slot` to confirm the device is marble. If it is on slot B and you need to return to Android, run `fastboot set_active a`. The selection persists across reboot. After confirming slot A run `fastboot reboot recovery`. Platform Tools 37.0.1 does not accept the `rec` abbreviation.
-
-To leave OrangeFox select "Reboot → System", or from OrangeFox ADB run `adb shell twrp reboot system`. Rebooting directly to the bootloader can keep the `boot-recovery` request in `misc`, causing the next normal reboot to return to Recovery.
-
-## Device configuration
-
-[board.toml](board.toml) defines the device tree, boot arguments and partition sizes. [System manifest](profiles/system.json) defines the runtime OS version and disk resources; [kernel profile](profiles/os/kernel/profile.toml) defines kernel ABI, toolchain deployment target and prelink inputs. [Storage profile](profiles/storage.json) records the installed Data volume identity and size.
-
-[Build entry](scripts/build_device.py) compiles board drivers, audio and baseband bindings, IOKit services, NativeMetal and UI libraries, and assembles system services and wallpapers. The packer writes RootStage, kernel, device tree, ADSP, SLPI, runtime resources and system volume mappings. Kernel SDK and runtime OS are read from separate configurations.
-
-| Subsystem | Development configuration |
-| --- | --- |
-| Display and graphics | 1080 × 2400 panel, 120 Hz, DPU, BGRA, UBWC4 (`marble-dpu-ubwc=2`), WB_2/CWB_0 linear readback snapshots, NativeMetal, system AIR precompile cache |
-| Audio and haptics | AudioReach, AW88263 speaker, microphone, call path and haptics service |
-| Networking | WCN6855 Wi-Fi, authentication service, baseband/IPA 5.1/QRTR/RMTFS/TFTP (`OS3.0.4.0.VMRMIXM`); live cellular registration/data/voice/SMS requires a physical SIM (`BLOCKED_ON_USER_INPUT`) |
-| Sensors and power | SLPI, sensor registry, HID, auto-brightness, topology-derived EPSS masks, thermal governor (`86.0°C` peak / `48.3°C` idle on `ios-29`), charging and sleep |
-| System UI | Display geometry, Dynamic Island, landscape compositing, wallpaper extension, 31 system poster providers, `com.apple.email.maild` policy, `servicesintelligenced` debug stdio redirected to `/dev/null` |
-| Bluetooth | Default `bluetooth=0` (stock `BlueTool` job dropped). `./marble build --bluetooth` enables WCN6855 Bluetooth (`3 Mbps` UART, `state=2`, `error=0`, `0` DMA/timeout errors verified live on `ios-31-bt`; `bluetoothd` exited `code=100` 4 times on initial Broadcom scan start before staying up on attempt 5) |
-| 8-core & Apple USB | Default `cpus=7`, `rootstage-runtime-usb=3`. Live `cpus=8` boot verified (`8/8` `ArmCpu` active, `338` processes, LAN SSH up). `MarbleUsb` SMMU deferred-clear conflict scan fix is built in `dev-8core` and pending fastboot re-test |
-| AppSync & RootHide | `profiles/runtime/appsync-24c101.json` builds 16 KiB `arm64e` `UniXNUAppSync.dylib`, `libunixnu-ldid.dylib`, `unixnu-appinst`, and patched `installd`/helper/`SpringBoard` (`115.53 MiB` addon). Randomized `.jbroot-*` RootHide (`marble-roothide=1`) hides paths, `readdir`, `proc_pidpath`, and `kern.bootargs` policy tokens (`16/17` unprivileged probe PASS; `libroothide.dylib` and `libellekit.dylib` `dlopen` verified live; `csops.self` reflects platform bit on trust-cached probe binary). No Liter8 SSH/sshrd scripts are used |
-
-### Wired charging and battery statistics
-
-Xiaomi wall-charger authentication is off by default and only reports status. Add `mi-pps=1` to `board.toml` to enable it. The protocol is ported from [fuxi 45cac2ea](https://github.com/UniXNU/UniXNU-fuxi/tree/45cac2ea60b625ccc46ab4f3b1a4caed70987cf6/package); data role switching references [QcomDwc3 a24abde6](https://github.com/UniXNU/QcomDwc3/tree/a24abde6436f8b52e749e7f5e376a2aa61b8fa12). marble uses property IDs from the local vendor `qti_battery_charger_main.ko`. Recheck the IDs after changing ADSP firmware. Attempt authentication only when PD sink mode is confirmed, no computer data connection is present and battery readings are valid. PPS contracts, charge pumps, current limits and thermal control are managed by vendor firmware.
-
-Run `/usr/sbin/ioreg -r -c MarbleBattery -l -w0` over SSH. Check `MarbleChargeStatus` fields `gauge`, `pd_verified`, `fast` and `icl_ua`: battery authentication, adapter authentication, gauge fast-charge mode and input current limit. Protocol state cannot be used to calculate actual watts. When `MarblePowerValid` is true, `MarbleUSBInputMilliwatts` is input power and `MarbleBatteryMilliwatts` is net battery power; positive means charging. If ioreg prints negative values as unsigned, read them as signed 64-bit. `CurrentCapacity` is the system displayed charge, `MarbleGaugeRSOC` is the gauge reading, and `MaximumCapacityPercent` uses gauge health.
-
-The vendor module `qti_battery_charger_main.ko` reports display state through XM SET property `0x5a` in `notify_blankstate_changed_work` (0 on, 1 off). `xm_batt_update_work` reads temperature through XM GET property `0x59`. The development build synchronizes state on display transitions and channel reconnects, reuses the existing 15-second refresh timer for temperature, and keeps PMIC notifications. The timer may pause during sleep; on display-on a battery refresh runs and restarts the timer. Display state and temperature requests share the battery work queue and do not retry in a loop inside the reply callback on failure. Main capacity uses vendor `battery_psy_get_prop` integer division. System battery temperature and charge protection continue using the original interface. CPU, GPU and performance HUD share `MarbleThermalCentiC` (hundredths of a degree Celsius), taking the higher of standard temperature and a successful Xiaomi temperature reading from the last 30 seconds. When the Xiaomi reading is invalid or times out, standard temperature is used.
-
-To compare two builds, save IORegistry snapshots from the same boot session locally and run `python3 scripts/marble_battery_trace.py path/snapshot* > discharge.csv` in the device repository. The tool deduplicates by boot and update time. Confirm `MarblePanelBlankAck` follows display transitions; 2 means not yet acknowledged. `MarbleMonitorUpdates` counts successful reads. Check changes in `MarbleGaugeRemainingUAh`, `MarbleGaugeFullUAh`, `MarbleGaugeRSOC` and `MarbleCapacityCentiPct` during continuous discharge to distinguish gauge cache, firmware display algorithm and system UI delay. The `raw_soc` field in vendor debug logs is the ratio of remaining to full capacity. marble XM property `0x33` returns zero even with charge; the tool computes `ratio_pct` from the valid capacity reading in the same sample. A successful read does not guarantee the underlying measurement updated. Keep full-charge capacity, design capacity and gauge health distinct when comparing charge levels.
-
-The resident USB kernel keeps the last 256 refreshes. After wall charging, reconnect to the computer and run `scripts/capture_marble_charge.py --kernel <kernel.macho for this boot>` in the device repository with the build environment Python; stdout is CSV. Each reboot clears the records, and readings at plug/unplug may span two supply states. Compare sustained power only after protocol and voltage stabilize. Host regression tests are `scripts/check_charging.py`, `scripts/test_apple_usb_cable.py` and `scripts/tests/check_marble_charge_source.py`.
-
-### Graphics driver
-
-Display composition uses the layer validation and frame synchronization logic from [GopFramebuffer 94af491](https://github.com/UniXNU/GopFramebuffer/commit/94af491). SM7475 uses VIG0 through VIG3, LM0, video-mode vertical sync interrupts and twelve 32 MiB mapping slots. Four-layer composition supports BGRA, UBWC4 BGRA, l10r and RGhA. Video YUV conversion is handled by Metal.
-
-Layer submission reuses physical addresses, reads compressed layouts and checks stride and allocation length. Frame switching is confirmed by hardware interrupt counters and CTL_FLUSH. With `marble-dpu-ubwc=2`, `NativeLegacyDisplay::snapshot()` uses DPU `WB_2`/`CWB_0` linear readback (`CTL_FLUSH_MASK_CTL`) to capture native `1080 × 2400` screenshots directly from the live compositor output. NativeMetal rotation clears old pairs through UBW0; partial draws inherit the previous frame. Shader compilation and render pipelines use a persistent cache. The host precompiler and device driver share AIR source and cache format version 13; system shader packages are rebuilt with the compiler version.
-
-### AppleAuthStore authentication compatibility
-
-This build integrates [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) at pinned commit `5dcd67fc9cec7cc8d71fd520f40c898de4a4c53d`, as explicitly authorized by the operator, including its kernel inject patch and ad-hoc signing (`codesign --sign -`) of this project's new components. It adds:
-
-- the compatibility dylib `/usr/lib/libunixnu_apple_auth_store.dylib`, loaded into allowlisted Apple platform binaries through `patches/xnu-12377/apple-auth-store-inject.patch`;
-- the in-process ad-hoc signer `/usr/lib/libunixnu-ldid.dylib` (`org.unixnu.ldid`, 16 KiB page size) in `appleauth-lib/`;
-- three loopback helper daemons `/usr/libexec/unixnu-anisetted`, `unixnu-nacd` and `unixnu-sapd` with their launchd jobs (with per-boot `0600` token enforcement on privileged endpoints and `16970` debug listener disabled);
-- an opt-in in-kernel FairPlay pager (`patches/xnu-12377/fairplay-pager.patch`, enabled by `unixnu-fp-pager=1`, off by default in the kernel);
-- boot arguments `ios-auth-compat=1` and `ios-store-compat=1`, with `com.apple.fairplayd.H2` disabled in `board.toml` (no Apple SEP or FairPlayIOKit on SM7475).
-
-Build scripts are `scripts/apple_auth_store.py` (compat dylib and `unixnu-anisetted`) and `scripts/apple_auth_daemons.py` (`unixnu-nacd` and `unixnu-sapd`); host checks are in `scripts/tests/test_appleauth.py`.
-
-Apple files are never re-signed. Licenses: compat dylib MIT; `unixnu-anisetted` MIT plus GPL-3.0-or-later (`redwood_fp_enroll`); `unixnu-nacd` GPL-3.0-or-later plus GPL-2.0 Unicorn; `unixnu-sapd` MPL-2.0 headers plus GPL-2.0 Unicorn; FairPlay pager MIT. Built binaries stay local.
-
-marble has no Apple SEP, so there is no hardware keybag, passcode, APFS content protection, SIK attestation, Anisette BAA, hardware-backed Octagon or Apple Pay. Live on-device verification confirmed `unixnu-anisetted` (`127.0.0.1:6969/health` `200 OK`, `provisioned:true`, `store_provisioned:true`, `kbsync:true`, `login_code:true`; `/v1/fairplay/import` `403 root_token_required`), `unixnu-nacd` (`127.0.0.1:19836/health` `200 OK`, `apns_ready:true`, `apns_days_remaining:364`, APNs `5223` connected), `unixnu-sapd` (`127.0.0.1:8099/health` `200 OK`, `stub:true`), and port `16970` refused (`errno=61`). Interactive Apple ID sign-in / 2FA remains `BLOCKED_ON_USER_INPUT`.
-
-## Maintenance
-
-For a system update replace the system manifest, matching disks and volumes, system library index, dyld cache data and runtime resources. When kernel ABI changes, update the device SDK, prelink symbols, patches and audio bindings together. Shared source lives in `shared/source` and `shared/sources`. Board adaptation lives in `package`, `hal`, `dts` and `patches`. Component origins are in [source_origins.json](source_origins.json); cellular origins are in [UPSTREAM.json](package/xigua/UPSTREAM.json).
-
-The Bluetooth development build first runs `python3 shared/sources/QcaBluetooth/tools/prepare-linux.py` to prepare locked btqca source. The base `runtime.gpuaddon` must contain `bluetooth-lib/QcaBTType0.dylib` and `bluetooth-bin/QcaBluetooth.runtime`. Place firmware into `inputs/firmware/bluetooth/` according to `firmware/bluetooth/manifest.json`, or use `firmware/qca/` from the base package. The build stops when files are missing or fail verification. Re-run `./marble build` to restore the default configuration.
-
-The video decode firmware `vpu20_4v.mbn` is local vendor firmware and is not committed. Place it in `inputs/firmware/video/` according to `firmware/video/manifest.json`, or use `firmware/qcom/sm7475/marble/` from the base package. The build stops when it is missing or fails SHA-256 verification.
-
-Development history follows the Git mainline. This build uses [NativeMetal 0aaf41e](https://github.com/FoXLinne/NativeMetal/commit/0aaf41e); `gpu-build.json` in the image records the driver version.
+Keep a fresh output directory for every boot log capture and compare logs only from the same boot.
 
 ```sh
-git -C work/UniXNU-marble log --first-parent --oneline
+# Enter bootloader over RootStage2 and temporarily boot
+./marble bootloader
+./marble boot
+
+# Persistent slot-B flash (overwrites boot_b; requires matching OS/Data volumes)
+serial=$(fastboot devices | awk '$2 == "fastboot" {print $1}')
+fastboot -s "$serial" flash boot_b outputs/UniXNU_marble/development/marble.img &&
+fastboot -s "$serial" set_active b &&
+fastboot -s "$serial" reboot
 ```
 
-### Camera path diagnostics (hardware not enabled)
+In 8-core Apple USB mode (`rootstage-runtime-usb=1`, `cpus=8`), install `libimobiledevice` and use `./marble bootloader --from-apple` or `./marble boot --from-apple` (requires a responsive pairing service).
 
-Board routing is in `package/MarbleCameraWiring.h`. It uses LineageOS `android_kernel_xiaomi_sm8450-devicetrees` commit `27ed19d911349c27e341de5590cb405d7a1b1697`; run `python3 scripts/tests/check_camera_wiring.py <device-tree repo path>` to verify four CCI, CSIPHY, clock and reset groups. The routing table does not include module identification, power sequencing or calibration data.
+For OrangeFox R12.0 (dual-boot with Android on slot A, UniXNU on slot B), keep `boot_a`: run `adb reboot recovery` from Android, or from Fastboot verify `fastboot getvar product` and `fastboot getvar current-slot`, run `fastboot set_active a`, then `fastboot reboot recovery`. Exit via "Reboot → System" or `adb shell twrp reboot system` so `misc` clears `boot-recovery`.
 
-Build the single-frame diagnostic tool with the sibling HackiOS checkout (`af2c28996adea7dabcc63fe323a8170e1e8b9dd3`, license in its NOTICE.md):
+## Record and License
 
-    isp=../hackios/components/camera/src
-    clang -std=gnu11 -I"$isp" -Ihal -Ipackage scripts/capture_marble_camera.c "$isp/camera_isp.c" -lm -o /tmp/marble-camera
-    /tmp/marble-camera - < frame.rwframe > preview.bgra
-
-Input is a complete RWFRAME1 header plus RAW10 data; output is BGRA at half width and height, with dimensions written to stderr. Without `-` it reads local `/dev/hakios-camera`; marble does not yet have a hardware driver for that device. Host test `python3 scripts/tests/check_camera_capture.py` uses mock reads and does not represent hardware capture.
+Subsystem configuration lives in [board.toml](board.toml), [profiles/system.json](profiles/system.json), [profiles/os/kernel/profile.toml](profiles/os/kernel/profile.toml), and [profiles/storage.json](profiles/storage.json). Origins and revisions are tracked in [source_origins.json](source_origins.json), [upstream_revisions.json](upstream_revisions.json), and [package/xigua/UPSTREAM.json](package/xigua/UPSTREAM.json). Build entry point: [scripts/build_device.py](scripts/build_device.py). Licensed under [BSD-2-Clause-Patent](LICENSE).
