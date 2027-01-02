@@ -79,23 +79,35 @@ class TestMarbleSsh(unittest.TestCase):
             device = root / 'device'
             (device / 'scripts').mkdir(parents=True)
             (device / 'patches').mkdir(parents=True)
+            (device / 'package' / 'ssh').mkdir(parents=True)
             (device / 'scripts' / 'build_marble_ssh.sh').write_text('#!/bin/sh\n')
             (device / 'patches' / 'dropbear-2025.89-marble.patch').write_text('')
+            ssh_sources = {}
+            for name in ('MarbleSshShell.c', 'MarbleSftpServer.c',
+                         'zshrc', 'zprofile', 'profile', 'bashrc'):
+                path = device / 'package' / 'ssh' / name
+                path.write_bytes(('source-' + name).encode())
+                ssh_sources[name] = path
             (ssh / 'dropbear.tar.bz2').write_bytes(b'db')
             (ssh / 'dash.tar.gz').write_bytes(b'dash')
             version = hashlib.sha256((
                 marble_ssh.IOS_TARGET + ''.join(map(marble_ssh.digest, [
                     device / 'scripts' / 'build_marble_ssh.sh',
                     device / 'patches' / 'dropbear-2025.89-marble.patch',
-                    ssh / 'dropbear.tar.bz2', ssh / 'dash.tar.gz']))
+                    ssh / 'dropbear.tar.bz2', ssh / 'dash.tar.gz',
+                    *[ssh_sources[n] for n in
+                      ('MarbleSshShell.c', 'MarbleSftpServer.c',
+                       'zshrc', 'zprofile', 'profile', 'bashrc')]]))
             ).encode()).hexdigest()
             build = root / 'build'
             dropbear = build / 'ssh' / version / 'dropbear-2025.89' / 'dropbear'
             dash = build / 'ssh' / version / 'dash-0.5.12' / 'src' / 'dash'
-            dropbear.parent.mkdir(parents=True)
-            dash.parent.mkdir(parents=True)
-            dropbear.write_bytes(b'dropbear')
-            dash.write_bytes(b'dash')
+            shell = build / 'ssh' / version / 'ssh-shell' / 'marble-ssh-shell'
+            sftp = build / 'ssh' / version / 'sftp-server' / 'sftp-server'
+            for path, data in ((dropbear, b'dropbear'), (dash, b'dash'),
+                               (shell, b'shell'), (sftp, b'sftp')):
+                path.parent.mkdir(parents=True)
+                path.write_bytes(data)
             files = {}
             cache = {'LaunchDaemons': {}}
             hashes = set()
@@ -107,15 +119,20 @@ class TestMarbleSsh(unittest.TestCase):
                 marble_ssh.install_ssh(files, cache, hashes)
             # key validation runs ssh-keygen -lf
             self.assertTrue(any(call.args[0][0] == 'ssh-keygen' for call in run.call_args_list))
-            self.assertEqual(len(fake.calls), 2)
+            self.assertEqual(len(fake.calls), 4)
             self.assertEqual({c[1] for c in fake.calls},
-                             {'org.unixnu.marble-dropbear', 'org.unixnu.marble-ssh-shell'})
+                             {'org.unixnu.marble-dropbear', 'org.unixnu.marble-ssh-shell',
+                              'org.unixnu.marble-ssh-dash', 'org.unixnu.sftp-server'})
             self.assertTrue(all(c[2] == marble_ssh.PAGE_SIZE for c in fake.calls))
             self.assertTrue(all(not c[3].exists() for c in fake.calls))
             self.assertEqual(hashes, {bytes.fromhex('ab' * 20)})
             self.assertEqual(files['bin/marble-dropbear'], (0o755, b'dropbear'))
-            self.assertEqual(files['bin/marble-ssh-shell'], (0o755, b'dash'))
+            self.assertEqual(files['bin/marble-ssh-shell'], (0o755, b'shell'))
+            self.assertEqual(files['bin/marble-ssh-dash'], (0o755, b'dash'))
+            self.assertEqual(files['bin/sftp-server'], (0o755, b'sftp'))
             self.assertEqual(files['bin/marble-ssh-keys/authorized_keys'][0], 0o600)
+            for staged in ('.zshrc', '.zprofile', 'profile', 'bashrc'):
+                self.assertEqual(files['bin/marble-ssh/' + staged][0], 0o644)
             job = cache['LaunchDaemons']['/System/Library/LaunchDaemons/org.unixnu.marble.ssh.plist']
             self.assertEqual(job['Label'], 'org.unixnu.marble.ssh')
             self.assertEqual(job['UserName'], 'root')
