@@ -301,6 +301,13 @@ class BoardConfig(unittest.TestCase):
         self.assertNotIn('appsync != 1', block)
         for existing in ('/private/var/ngpu/bluetooth-lib', '/private/var/ngpu/appsync/lib'):
             self.assertIn(existing, text)
+        # ldid must be fail-closed and the shared bin/xpc overlays must not
+        # depend on marble-wifi-service when auth compatibility is enabled.
+        self.assertIn('if (auth_status) return auth_status;', text)
+        self.assertIn('if (ldid_status) return ldid_status;', text)
+        self.assertIn('if (wifi_service || auth_compat) {', text)
+        self.assertIn('/private/var/ngpu/bin', text)
+        self.assertIn('/private/var/ngpu/xpc', text)
 
 
 class AppleAuthSecurityPatches(unittest.TestCase):

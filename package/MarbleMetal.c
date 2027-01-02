@@ -616,6 +616,10 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
         if (auth_status || ldid_status)
             ++overlay_failed;
         IOLog("MarbleAppleAuth: library=%d/%d ldid=%d\n", auth_stage, auth_status, ldid_status);
+        /* Fail closed: the FairPlay decrypt path loads ldid at runtime, so a
+         * missing signer dylib must not silently leave auth armed. */
+        if (auth_status) return auth_status;
+        if (ldid_status) return ldid_status;
     }
     /* Verify stacked /usr/lib union visibility after all /usr/lib overlays finish. */
     if (bluetooth == 1) {
@@ -635,7 +639,10 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
     IOLog("MarbleOverlay: enabled=%d failed=%d\n", overlay_enabled, overlay_failed);
     uint32_t wifi_service = 0;
     PE_parse_boot_argn("marble-wifi-service", &wifi_service, sizeof(wifi_service));
-    if (wifi_service) {
+    /* AppleAuth daemons and launchd jobs share the addon bin/ and xpc/ trees
+     * with Wi-Fi. Mount them whenever either feature is enabled so enabling
+     * auth compatibility never depends on marble-wifi-service. */
+    if (wifi_service || auth_compat) {
         static const char wifi_xpc[] = "/private/var/ngpu/xpc";
         static const char wifi_bin[] = "/private/var/ngpu/bin";
         /* appleauth binaries also land in bin/ (unixnu-anisetted/nacd/sapd); the
