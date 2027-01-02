@@ -44,8 +44,8 @@
     "base": "16040839b17e55e01ab1ec0c2b0f73f431fd472b",
     "source": "shared/sources/ArmCpu",
     "files": 1,
-    "index_sha256": "bcc0bd404df95957c9edff6594123bbf629d9c6945b88748bab4c7e50247a948",
-    "sha256": "4728220f73e219756342fe4015a75ec7df9f5e34f91f55336d46e0eb60e92a63"
+    "index_sha256": "e318ca02c35daf8e65ebf5614dcc0e0283c70956a4c1613183998d3e1703db20",
+    "sha256": "3ca3d73e3992d46cbd109cd67a8da4d0dfa7abf21f0eceb6a435477e66512369"
   },
   "ArmDTPlatform": {
     "url": "https://github.com/UniXNU/ArmDTPlatform.git",

@@ -1,8 +1,8 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bdfb378232 100644
+index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..3ea1be99acd79cf9570b09c0d13054c7b50d2fdd 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -3,17 +3,34 @@
+@@ -3,17 +3,41 @@
  #include <IOKit/IODeviceTreeSupport.h>
  #include <IOKit/IOMemoryDescriptor.h>
  #include <IOKit/IOLocks.h>
@@ -12,7 +12,6 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  #include <machine/machine_routines.h>
  #include <pexpert/pexpert.h>
 +#include <pexpert/arm64/boot.h>
-+#include <arm/cpu_data_internal.h>
 +#include <kern/cpu_number.h>
  
  // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
@@ -34,11 +33,19 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
  extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
 -extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
++// Private declarations from osfmk/arm/cpu_data_internal.h (not in EXPORT_HDRS).
++typedef struct reset_handler_data {
++  vm_offset_t assist_reset_handler;
++  vm_offset_t cpu_data_entries;
++} reset_handler_data_t;
++static_assert (sizeof (reset_handler_data_t) == 2 * sizeof (vm_offset_t), "reset_handler_data_t size");
++extern "C" unsigned int LowResetVectorBase, LowResetVectorEnd;
++extern "C" reset_handler_data_t ResetHandlerData;
 +extern "C" boot_args const_boot_args;
  extern "C" kern_return_t processor_start (processor_t);
  extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
  extern "C" void thread_deallocate (thread_t);
-@@ -32,16 +49,19 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
+@@ -32,16 +56,19 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
  volatile uint32_t armcpu_gic_boot[8];
  volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
  static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
@@ -59,7 +66,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_conduit = 0;
  volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8], armcpu_boot_mpidr = 0;
  // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
-@@ -142,10 +162,49 @@ static cluster_type_t clusterType (uint32_t physical)
+@@ -142,10 +169,49 @@ static cluster_type_t clusterType (uint32_t physical)
  static uint64_t counter (void)
  {
    uint64_t value;
@@ -110,7 +117,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  // Polls until the bits clear. The limit counts polls as well as time: the counter runs on while the host has this vCPU's thread
  // descheduled, so a time limit alone (it was 100 ms) can fail a wake that had no chance to complete.
  static bool waitClear (uintptr_t base, unsigned offset, uint32_t mask)
-@@ -203,6 +262,7 @@ static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
+@@ -203,6 +269,7 @@ static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
  static uint32_t gSpiRoutes[1024];
  static volatile uint32_t gSpiUsed = 0;
  static uint64_t gBootAffinity = 0;
@@ -118,7 +125,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  static IOLock *gSpiRegistrationLock;
  static IOLock *spiRegistrationLock (void)
  {
-@@ -358,10 +418,12 @@ bool ArmCpu::wakeRedistributor (bool local)
+@@ -358,10 +425,12 @@ bool ArmCpu::wakeRedistributor (bool local)
    write32 (redist, 0x14, read32 (redist, 0x14) & ~2U);
    if (!waitClear (redist, 0x14, 4)) { return false; }
    uintptr_t sgi = redist + 0x10000;
@@ -131,7 +138,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
      write32 (sgi, offset, 0x80808080);
    }
-@@ -382,10 +444,16 @@ void ArmCpu::enableGic (void)
+@@ -382,10 +451,16 @@ void ArmCpu::enableGic (void)
    uint64_t value;
    __asm__ volatile ("mrs %0, icc_sre_el1" : "=r" (value));
    value |= 1;
@@ -149,7 +156,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    value &= ~2ULL; // EOImode 0: EOIR also deactivates the interrupt.
    __asm__ volatile ("msr icc_ctlr_el1, %0" :: "r" (value) : "memory");
    value = 0xff;
-@@ -398,7 +466,7 @@ void ArmCpu::enableGic (void)
+@@ -398,7 +473,7 @@ void ArmCpu::enableGic (void)
      write32 (dist, 0, read32 (dist, 0) | 0x12U);
    }
    value = 1;
@@ -158,7 +165,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    if (!secondary) {
      uint64_t pmr, ig, sre;
      __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (pmr));
-@@ -422,7 +490,7 @@ bool ArmCpu::start (IOService *provider)
+@@ -422,7 +497,7 @@ bool ArmCpu::start (IOService *provider)
    unsigned skip = 0;
    PE_parse_boot_argn ("armcpu-skip-gic", &skip, sizeof (skip));
    skipGic = skip != 0;
@@ -167,7 +174,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    PE_parse_boot_argn ("armcpu-self-ipi", &selfIpi, sizeof (selfIpi));
    gSelfIpi = selfIpi == 1;
    unsigned spiIpi = 0;
-@@ -461,6 +529,7 @@ bool ArmCpu::start (IOService *provider)
+@@ -461,6 +536,7 @@ bool ArmCpu::start (IOService *provider)
    info.log_id = logicalId;
    info.cluster_id = static_cast<uint32_t> (ml_get_cluster_number (physical));
    info.cluster_type = clusterType (physical);
@@ -175,7 +182,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    setCPUNumber (info.log_id);
    unsigned smp = 0;
    PE_parse_boot_argn ("smp", &smp, sizeof (smp));
-@@ -487,6 +556,7 @@ bool ArmCpu::start (IOService *provider)
+@@ -487,6 +563,7 @@ bool ArmCpu::start (IOService *provider)
    if (status != KERN_SUCCESS) { panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status); }
    armcpu_registered = 1;
    if (!bootInitialized) { initCPU (true); }
@@ -183,7 +190,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    registerService ();
    __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
    drainPending ();
-@@ -506,18 +576,27 @@ bool ArmCpu::finishSecondary (void)
+@@ -506,18 +583,27 @@ bool ArmCpu::finishSecondary (void)
    dist = gDist;
    redistBase = gFrames;
    redistSize = gFramesSize;
@@ -214,7 +221,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    setCPUState (kIOCPUStateUninitalized);
    registerService ();
    startSecondary ();
-@@ -554,12 +633,45 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
+@@ -554,12 +640,45 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
    return static_cast<int64_t> (x0);
  }
  
@@ -263,7 +270,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    // Once every secondary core has started, the scheduler sets up its cluster edges (Edge migration and steal rules).
    static uint32_t started = 0;
    // armcpu-edge=0 leaves the Edge matrix all-disallowed (no thread moves between clusters). On iPadOS 27 the matrix fails the scheduler's
-@@ -575,7 +687,8 @@ void ArmCpu::startSecondary (void)
+@@ -575,7 +694,8 @@ void ArmCpu::startSecondary (void)
    thread_t thread;
    if (kernel_thread_start (&ArmCpu::startThread, this, &thread) != KERN_SUCCESS) {
      armcpu_smp_psci_rc[logicalId] = -1000;
@@ -273,7 +280,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    }
    thread_deallocate (thread);
  }
-@@ -583,30 +696,30 @@ void ArmCpu::startSecondary (void)
+@@ -583,30 +703,30 @@ void ArmCpu::startSecondary (void)
  void ArmCpu::initCPU (bool boot)
  {
    if (secondary) {
@@ -309,7 +316,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    if (skipGic) {
      // Explicit A/B hardware diagnostic: do not touch GIC MMIO or enable an
      // interrupt source. CPU registration still happens; the timer is left off.
-@@ -644,6 +757,7 @@ void ArmCpu::interrupt (void)
+@@ -644,6 +764,7 @@ void ArmCpu::interrupt (void)
      // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
      ++drained;
      if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
@@ -317,7 +324,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
      if ((id & 0xffffff) == 27) {
        armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
        armcpu_core_timer[logicalId & 7] = armcpu_core_timer[logicalId & 7] + 1;
-@@ -656,6 +770,9 @@ void ArmCpu::interrupt (void)
+@@ -656,6 +777,9 @@ void ArmCpu::interrupt (void)
        armcpu_irq_phase=4;
        if (ipi_handler != nullptr) { ipi_handler (); }
        armcpu_irq_phase=5;
@@ -327,7 +334,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
      } else if (gSpiIpi && (id & 0xffffff) >= kIpiSpiBase && (id & 0xffffff) < kIpiSpiBase + 8) {
        armcpu_ipi_interrupts = armcpu_ipi_interrupts + 1;
        armcpu_core_sgi[logicalId & 7] = armcpu_core_sgi[logicalId & 7] + 1;
-@@ -675,7 +792,8 @@ void ArmCpu::interrupt (void)
+@@ -675,7 +799,8 @@ void ArmCpu::interrupt (void)
        }
      }
      armcpu_irq_phase=6;
@@ -337,7 +344,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    }
  }
  
-@@ -690,7 +808,7 @@ void ArmCpu::signalCPU (IOCPU *target)
+@@ -690,7 +815,7 @@ void ArmCpu::signalCPU (IOCPU *target)
                   ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
    armcpu_ipi_sent = armcpu_ipi_sent + 1;
    if (gSpiIpi) { spiIpiSend (gDist, peer->logicalId & 7); return; }
@@ -346,7 +353,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  }
  
  // Diagnostic: sends SGI 0 to the core whose MPIDR affinity is aff (the DT "reg" value, e.g. 0x100 for core 1) exactly as signalCPU
-@@ -736,7 +854,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
+@@ -736,7 +861,7 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
  {
    uint64_t mpidr, daif, v;
    __asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
@@ -355,7 +362,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    for (unsigned i = 0; i < 10; i++) { out[i] = 0; }
    out[0] = mpidr;
    __asm__ volatile ("mrs %0, icc_pmr_el1" : "=r" (v)); out[3] = v;
-@@ -749,8 +867,8 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
+@@ -749,8 +874,8 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
      for (uint64_t intid = 0; intid < 16; intid++) {
        const uint64_t sgi = base | (intid << 24);
        uint64_t h = 1023, ta, tb;
@@ -366,7 +373,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
        if (intid == 0) { out[8] = tb - ta; }
        for (unsigned polls = 0; polls < 400; polls++) {
          __asm__ volatile ("mrs %0, icc_hppir1_el1" : "=r" (h));
-@@ -760,10 +878,10 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
+@@ -760,10 +885,10 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
        if ((h & 0xffffff) == intid) {
          out[1] |= 1ULL << intid;
          __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (v));
@@ -379,7 +386,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
        for (unsigned polls = 0; polls < 400; polls++) {
          __asm__ volatile ("mrs %0, icc_hppir0_el1" : "=r" (h));
          if ((h & 0xffffff) == intid) { break; }
-@@ -772,16 +890,16 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
+@@ -772,16 +897,16 @@ extern "C" void armcpu_sgi_selfprobe (uint64_t *out)
        if ((h & 0xffffff) == intid) {
          out[2] |= 1ULL << intid;
          __asm__ volatile ("mrs %0, icc_iar0_el1" : "=r" (v));
@@ -399,7 +406,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  }
  
  extern "C" void armcpu_ipi_selftest (uint64_t aff)
-@@ -789,27 +907,35 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
+@@ -789,27 +914,35 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
    uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
    armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
    if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & 7)); return; }
@@ -438,7 +445,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
    quiesceCPU ();
    setCPUState (kIOCPUStateStopped);
    __asm__ volatile ("msr daifset, #15" ::: "memory");
-@@ -826,25 +952,37 @@ static void cleanToMemory (const void *start, size_t length)
+@@ -826,25 +959,37 @@ static void cleanToMemory (const void *start, size_t length)
    uintptr_t line = static_cast<uintptr_t> (4) << ((ctr >> 16) & 15);
    uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~(line - 1), end = reinterpret_cast<uintptr_t> (start) + length;
    for (; address < end; address += line) { __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory"); }
@@ -483,7 +490,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..11e4428fa448c7b0f2b8c85ecb6510bd
  }
  
  const OSSymbol *ArmCpu::getCPUName (void)
-@@ -940,3 +1078,13 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
+@@ -940,3 +1085,13 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
    }
    return 0;
  }
