@@ -655,6 +655,7 @@ def native_metal_bundle(files, compiler, sign):
             rel = path.relative_to(nm_bundle).as_posix()
             mode = 0o755 if (rel == 'NativeAdrenoMetal' or rel.endswith('.dylib')) else 0o644
             files[bundle + rel] = (mode, path.read_bytes())
+    files['addons/NativeAdrenoMetal.publish'] = (0o644, b'1\n')
     return {'seed_sha256': digest(nm_bundle/'air-cache.nmpack'), 'cdhash': nm_cdhash,
             'phone_ui_cdhash': ui_hash, 'power_threads_cdhash': identity,
             'native_metal_commit': nm_rev}
@@ -707,6 +708,9 @@ def runtime_finish(files, info, compiler, bluetooth, added):
     info.update(files=len(files), page_size=PAGE_SIZE, bluetooth=bluetooth)
     addon = runtime/'runtime.gpuaddon'
     pack_addon([(key,*value) for key,value in sorted(files.items())],addon)
+    addon_bytes = addon.stat().st_size
+    if not 24 <= addon_bytes <= 128 << 20:
+        raise ValueError(f'Runtime addon size {addon_bytes} exceeds 128 MiB loader capacity')
     info['addon_sha256'] = digest(addon)
     return addon
 
@@ -750,13 +754,17 @@ def runtime_build(compiler, bluetooth=False):
     stock_hal(files, bluetooth)
     stage_apple_auth(files, resigned_added)
     require_runtime_files(files, bluetooth)
-    retired = {bytes.fromhex(info['launchd_signature']['cdhash']),
-               bytes.fromhex(info['phone_ui_cdhash']),
-               bytes.fromhex(info['cdhash'])} | resigned_retired
+    owner_retired = {bytes.fromhex(info['launchd_signature']['cdhash']),
+                     bytes.fromhex(info['phone_ui_cdhash']),
+                     bytes.fromhex(info['cdhash'])}
+    retired = owner_retired | resigned_retired
     runtime_finish(files, info, compiler, bluetooth, resigned_added)
     tc = base/'owner.trustcache'
     records = {r[0] for r in struct.iter_unpack('24s',tc.read_bytes()[24:])}
-    assert retired <= {row[:20] for row in records}, f'Retired CDHashes missing from trustcache: {len(retired - {row[:20] for row in records})}'
+    present = {row[:20] for row in records}
+    # Stock Apple extensions (e.g. 4 KiB-signed posters-local/*.appex) live in Apple's trustcache,
+    # not base/owner.trustcache; require only the owner-signed report identities to be present.
+    assert owner_retired <= present, f'Retired CDHashes missing from trustcache: {len(owner_retired - present)}'
     records = {row for row in records if row[:20] not in retired}
     write_owner(records | trust_records(info, resigned_added), info)
 

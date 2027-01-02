@@ -342,6 +342,7 @@ class MetalBundle(unittest.TestCase):
                              ('org.blu-sharky.NativeAdrenoMetal', 'org.unixnu.marble.phone-ui',
                               'org.unixnu.marble.power-threads'))
             self.assertIn('addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal', files)
+            self.assertEqual(files['addons/NativeAdrenoMetal.publish'], (0o644, b'1\n'))
 
 
 class FirstRuntimeEntry(unittest.TestCase):
