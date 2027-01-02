@@ -16,7 +16,8 @@ static char policy[4096], jobs[200];
 static const char cellular_jobs[] =
  "com.apple.CommCenter,com.apple.WirelessRadioManager,"
  "com.apple.CommCenterMobileHelper,com.apple.CommCenterRootHelper,"
- "com.apple.telephonyutilities.callservicesd,com.apple.voicemail.vmd,com.apple.CallHistorySyncHelper";
+ "com.apple.telephonyutilities.callservicesd,com.apple.voicemail.vmd,com.apple.CallHistorySyncHelper,"
+ "com.apple.gpsd";
 /* Verified unavailable hardware, diagnostic probes, crash-looping services, and
  * telemetry uploaders on marble. Set marble-keep-bg=1 to keep them enabled.
  * The stock thermal policy expects Apple SMC/HID thermal sensors absent on SM7475;
