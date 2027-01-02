@@ -284,7 +284,7 @@ public:
         appleClass=name?OSMetaClass::getMetaClassWithName(name):nullptr;OSSafeReleaseNULL(name);
         if (!appleClass) {marble_backlight_stats[0]=2;return false;}
         calibration();publishLevel(level);
-        setName("AppleARMBacklight");setProperty("NativeSandboxGrantProcess","backboardd");
+        setName("AppleARMBacklight");setProperty("NativeSandboxGrantProcess","backboardd,SpringBoard");
         __atomic_store_n(&useAppleClass,true,__ATOMIC_RELEASE);
         setProperty("backlight-control",true);setProperty("built-in",true);
         static IOPMPowerState states[2]={};
