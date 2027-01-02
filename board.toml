@@ -89,8 +89,6 @@
   "offline-legacy-validate=1",
   "owner-dataprotect=1",
   "sheng-disable-jobs=com.apple.lskdd,com.apple.fairplayd.H2",
-  "ios-auth-compat=1",
-  "ios-store-compat=1",
   "unixnu-fp-pager=1",
   "no-lc=1",
   "armcpu-edge=1",

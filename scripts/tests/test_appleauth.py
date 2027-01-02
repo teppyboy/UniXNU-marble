@@ -274,8 +274,12 @@ class BoardConfig(unittest.TestCase):
     def test_boot_args_and_disabled_jobs(self):
         board = tomllib.loads((ROOT / 'board.toml').read_text())
         args = board['payload']['kernel_args']
-        for expected in ('ios-auth-compat=1', 'ios-store-compat=1', 'unixnu-fp-pager=1'):
-            self.assertIn(expected, args)
+        self.assertIn('unixnu-fp-pager=1', args)
+        # Both compat flags default to 1 inside apple-auth-store-inject.patch.
+        self.assertNotIn('ios-auth-compat=1', args)
+        self.assertNotIn('ios-store-compat=1', args)
+        inject_patch = (ROOT / 'patches/xnu-12377/apple-auth-store-inject.patch').read_text()
+        self.assertGreaterEqual(len(re.findall(r'^\+\s*int v = 1;$', inject_patch, re.M)), 2)
         disabled = next(arg for arg in args if arg.startswith('sheng-disable-jobs='))
         jobs = disabled.split('=', 1)[1].split(',')
         self.assertIn('com.apple.fairplayd.H2', jobs)
