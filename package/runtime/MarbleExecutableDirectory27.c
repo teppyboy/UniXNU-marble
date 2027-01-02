@@ -121,7 +121,10 @@ volatile uint64_t marble_poster_signature_queries;
 int native_marble_poster_signature_query(proc_t actor, proc_t target, unsigned operation)
 {
     if (!actor || !target ||
-        (operation != CS_OPS_STATUS && operation != CS_OPS_IDENTITY &&
+        (operation != CS_OPS_STATUS && operation != CS_OPS_CDHASH &&
+         operation != CS_OPS_CDHASH_WITH_INFO && operation != CS_OPS_PIDOFFSET &&
+         operation != CS_OPS_IDENTITY && operation != CS_OPS_BLOB &&
+         operation != CS_OPS_TEAMID && operation != CS_OPS_VALIDATION_CATEGORY &&
          operation != CS_OPS_ENTITLEMENTS_BLOB &&
          operation != CS_OPS_DER_ENTITLEMENTS_BLOB) ||
         !csproc_get_platform_binary(actor) || !csproc_get_platform_binary(target)) return 0;
