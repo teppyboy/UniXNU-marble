@@ -1,0 +1,495 @@
+Hide RootHide jbroot state from uninjected non-root processes when boot arg
+marble-roothide=1 (default 0): stat/access/open/lookup/getattr/readlink and
+proc_pidpath return ENOENT/ESRCH for .jbroot-* containers, /private/var/db/marble,
+/private/var/ngpu/jbroot, /var/jb, /tmp/bin, /tmp/usr/bin and related paths;
+readdir/getattrlistbulk filter those entries, and kern.bootargs hides
+appsync/marble-* policy tokens. Root setup and injected/allowlisted processes
+keep the real view via a per-process mark set at exec. Policy helpers live in
+package/runtime/MarbleRootHidePolicy27.c (strong extern references).
+
+diff --git a/bsd/sys/proc_internal.h b/bsd/sys/proc_internal.h
+index 22a54a70..1575ceb0 100644
+--- a/bsd/sys/proc_internal.h
++++ b/bsd/sys/proc_internal.h
+@@ -551,6 +551,7 @@ struct proc {
+ #define P_LRAGE_VNODES  0x00400000
+ #define P_LREGISTER     0x00800000      /* thread start fns registered  */
+ #define P_LVMRSRCOWNER  0x01000000      /* can handle the resource ownership of  */
++#define P_LMARBLE_ROOTHIDE 0x02000000   /* process sees the RootHide view */
+ #define P_LTERM_DECRYPTFAIL     0x04000000      /* process terminating due to key failure to decrypt */
+ #define P_LTERM_JETSAM          0x08000000      /* process is being jetsam'd */
+ #define P_LWASSOFT              0x10000000      /* process had soft mode disabled due to ptrace */
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index 29514747..3d75fe4b 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -69,6 +69,7 @@
+ #include <sys/systm.h>
+ #include <sys/kernel.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ 
+ #include <sys/file_internal.h>
+@@ -90,6 +91,50 @@
+ #include <security/mac_internal.h>
+ 
+ extern boolean_t native_marble_haptics_vnode(vfs_context_t, vnode_t, struct componentname *) __attribute__((weak_import));
++extern boolean_t native_marble_roothide_enabled(void);
++extern boolean_t native_marble_roothide_process_marked(boolean_t, boolean_t);
++extern boolean_t native_marble_roothide_hidden_path(const char *, boolean_t);
++
++static boolean_t
++native_marble_roothide_marked(vfs_context_t ctx)
++{
++	proc_t p = vfs_context_proc(ctx);
++	uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
++	boolean_t injected = (p != NULL && (p->p_lflag & P_LMARBLE_ROOTHIDE) != 0);
++	return native_marble_roothide_process_marked(injected, uid == 0);
++}
++
++static int
++native_marble_roothide_vnode_check(vfs_context_t ctx, vnode_t vp,
++    struct componentname *cnp)
++{
++	if (!native_marble_roothide_enabled())
++		return 0;
++	boolean_t marked = native_marble_roothide_marked(ctx);
++	if (marked || vp == NULLVP)
++		return 0;
++	char path[MAXPATHLEN];
++	int length = sizeof(path);
++	if (vn_getpath(vp, path, &length) != 0)
++		return 0;
++	if (cnp != NULL) {
++		if (!cnp->cn_namelen || cnp->cn_namelen >= MAXPATHLEN ||
++		    memchr(cnp->cn_nameptr, '/', cnp->cn_namelen) ||
++		    (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') ||
++		    (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == '.' &&
++		     cnp->cn_nameptr[1] == '.'))
++			return 0;
++		size_t used = strlen(path);
++		if (used + 1 + cnp->cn_namelen >= sizeof(path))
++			return 0;
++		path[used++] = '/';
++		memcpy(path + used, cnp->cn_nameptr, cnp->cn_namelen);
++		path[used + cnp->cn_namelen] = '\0';
++	}
++	if (native_marble_roothide_hidden_path(path, marked))
++		return ENOENT;
++	return 0;
++}
+ 
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
+@@ -1004,6 +1049,8 @@ int
+ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+     int acc_mode)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
++	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (!(acc_mode & W_OK) && native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+@@ -1250,6 +1297,8 @@ int
+ mac_vnode_check_getattr(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp, struct vnode_attr *va)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
++	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+@@ -1276,6 +1325,8 @@ int
+ mac_vnode_check_getattrlist(vfs_context_t ctx, struct vnode *vp,
+     struct attrlist *alist, uint64_t options)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
++	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+@@ -1378,6 +1429,8 @@ mac_vnode_check_exec(vfs_context_t ctx, struct vnode *vp,
+ int
+ mac_vnode_check_fsgetpath(vfs_context_t ctx, struct vnode *vp)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
++	if (rh_error) return rh_error;
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1723,6 +1776,8 @@ int
+ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+     struct componentname *cnp)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, dvp, cnp);
++	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, dvp, cnp)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, dvp, cnp)) return 0;
+ 
+@@ -1749,6 +1804,8 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+ int
+ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
++	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (!(acc_mode & (FWRITE | O_APPEND | O_TRUNC | O_CREAT)) &&
+ 	    native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+@@ -1828,6 +1885,8 @@ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
+ int
+ mac_vnode_check_readlink(vfs_context_t ctx, struct vnode *vp)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
++	if (rh_error) return rh_error;
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2152,6 +2211,8 @@ int
+ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
++	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 3775aedf..4cad6ca6 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -11177,6 +11177,58 @@ native_union_readdir_report(vnode_t vp, int lookup, int step, int err)
+ }
+ #endif /* CONFIG_UNION_MOUNTS */
+ 
++extern boolean_t native_marble_roothide_enabled(void);
++extern boolean_t native_marble_roothide_process_marked(boolean_t, boolean_t);
++extern boolean_t native_marble_roothide_hidden_entry(const char *, const char *, size_t, boolean_t);
++
++static boolean_t
++native_marble_roothide_context_marked(vfs_context_t ctx)
++{
++	proc_t p = vfs_context_proc(ctx);
++	uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
++	boolean_t injected = (p != NULL && (p->p_lflag & P_LMARBLE_ROOTHIDE) != 0);
++	return native_marble_roothide_process_marked(injected, uid == 0);
++}
++
++static size_t
++native_marble_roothide_filter_entries(void *buf, size_t len, const char *dirpath,
++    boolean_t marked, boolean_t extended)
++{
++	size_t read_off = 0, write_off = 0;
++	while (read_off + 8 <= len) {
++		uint16_t reclen, namlen;
++		size_t name_off;
++		const char *name;
++		if (extended) {
++			struct direntry *de = (struct direntry *)((char *)buf + read_off);
++			name_off = offsetof(struct direntry, d_name);
++			if (read_off + name_off > len)
++				break;
++			reclen = de->d_reclen;
++			namlen = de->d_namlen;
++			name = de->d_name;
++		} else {
++			struct dirent *de = (struct dirent *)((char *)buf + read_off);
++			name_off = offsetof(struct dirent, d_name);
++			if (read_off + name_off > len)
++				break;
++			reclen = de->d_reclen;
++			namlen = de->d_namlen;
++			name = de->d_name;
++		}
++		if (reclen < name_off || read_off + reclen > len ||
++		    (size_t)namlen > (size_t)reclen - name_off)
++			break;
++		if (!native_marble_roothide_hidden_entry(dirpath, name, namlen, marked)) {
++			if (write_off != read_off)
++				memmove((char *)buf + write_off, (char *)buf + read_off, reclen);
++			write_off += reclen;
++		}
++		read_off += reclen;
++	}
++	return write_off;
++}
++
+ static int
+ getdirentries_common(int fd, user_addr_t bufp, user_size_t bufsize, ssize_t *bytesread,
+     off_t *offset, int *eofflag, int flags)
+@@ -11243,8 +11295,31 @@ unionread:
+ #endif /* MAC */
+ 
+ 	loff = fp->fp_glob->fg_offset;
+-	auio = uio_createwithbuffer(1, loff, spacetype, UIO_READ, &uio_buf[0], sizeof(uio_buf));
+-	uio_addiov(auio, bufp, bufsize);
++	boolean_t roothide_marked = native_marble_roothide_context_marked(&context);
++	boolean_t roothide_filter = native_marble_roothide_enabled() && !roothide_marked;
++	char *roothide_buf = NULL;
++	char roothide_dir[MAXPATHLEN];
++	size_t roothide_size = bufsize;
++	if (roothide_filter) {
++		int roothide_dir_len = sizeof(roothide_dir);
++		if (vn_getpath(vp, roothide_dir, &roothide_dir_len) != 0 ||
++		    bufsize == 0) {
++			roothide_filter = FALSE;
++		} else {
++			if (roothide_size > 64 * 1024)
++				roothide_size = 64 * 1024;
++			roothide_buf = kalloc_data(roothide_size, Z_WAITOK);
++			if (roothide_buf == NULL)
++				roothide_filter = FALSE;
++		}
++	}
++	if (roothide_filter) {
++		auio = uio_createwithbuffer(1, loff, UIO_SYSSPACE, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++		uio_addiov(auio, CAST_USER_ADDR_T(roothide_buf), roothide_size);
++	} else {
++		auio = uio_createwithbuffer(1, loff, spacetype, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++		uio_addiov(auio, bufp, bufsize);
++	}
+ 
+ 	if (flags & VNODE_READDIR_EXTENDED) {
+ 		error = vnode_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
+@@ -11254,12 +11329,29 @@ unionread:
+ 		fp->fp_glob->fg_offset = uio_offset(auio);
+ 	}
+ 	if (error) {
++		if (roothide_buf != NULL)
++			kfree_data(roothide_buf, roothide_size);
+ 		(void)vnode_put(vp);
+ 		goto out;
+ 	}
++	user_ssize_t roothide_resid = uio_resid(auio);
++	if (roothide_filter) {
++		size_t used = roothide_size - (size_t)uio_resid(auio);
++		size_t filtered = native_marble_roothide_filter_entries(roothide_buf, used,
++		    roothide_dir, roothide_marked,
++		    (flags & VNODE_READDIR_EXTENDED) != 0);
++		error = copyout(roothide_buf, bufp, filtered);
++		kfree_data(roothide_buf, roothide_size);
++		roothide_buf = NULL;
++		if (error) {
++			(void)vnode_put(vp);
++			goto out;
++		}
++		roothide_resid = (user_ssize_t)(roothide_size - filtered);
++	}
+ 
+ #if CONFIG_UNION_MOUNTS
+-	if ((user_ssize_t)bufsize == uio_resid(auio) &&
++	if ((user_ssize_t)roothide_size == roothide_resid &&
+ 	    (vp->v_mount->mnt_flag & MNT_UNION)) {
+ 		vnode_t uvp;
+ 		int union_lookup = lookup_traverse_union(vp, &uvp, &context);
+@@ -11322,7 +11414,7 @@ unionread:
+ 	    vp->v_mount->mnt_vnodecovered != NULLVP && (vp->v_mount->mnt_vnodecovered->v_flag & VROOT) &&
+ 	    vp->v_mount->mnt_vnodecovered->v_mount != NULL &&
+ 	    (vp->v_mount->mnt_vnodecovered->v_mount->mnt_flag & MNT_ROOTFS) &&
+-	    (user_ssize_t)bufsize != uio_resid(auio)) {
++	    (user_ssize_t)roothide_size != roothide_resid) {
+ 		*eofflag = 0;
+ 	}
+ #endif /* CONFIG_UNION_MOUNTS */
+@@ -11332,7 +11424,7 @@ unionread:
+ 		*offset = loff;
+ 	}
+ 
+-	*bytesread = bufsize - uio_resid(auio);
++	*bytesread = roothide_size - roothide_resid;
+ out:
+ 	vn_offset_unlock(fp->fp_glob);
+ 	file_drop(fd);
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+index 3d4b4b8a..612ef09c 100644
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -3730,6 +3730,44 @@ getattrlistat(proc_t p, struct getattrlistat_args *uap, __unused int32_t *retval
+  * to try and get any additional entries if they were added after the last
+  * refill.
+  */
++extern boolean_t native_marble_roothide_enabled(void);
++extern boolean_t native_marble_roothide_process_marked(boolean_t, boolean_t);
++extern boolean_t native_marble_roothide_hidden_entry(const char *, const char *, size_t, boolean_t);
++
++static boolean_t
++native_marble_roothide_context_marked(vfs_context_t ctx)
++{
++	proc_t p = vfs_context_proc(ctx);
++	uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
++	boolean_t injected = (p != NULL && (p->p_lflag & P_LMARBLE_ROOTHIDE) != 0);
++	return native_marble_roothide_process_marked(injected, uid == 0);
++}
++
++static size_t
++native_marble_roothide_filter_direntries(void *buf, size_t len, const char *dirpath,
++    boolean_t marked)
++{
++	size_t read_off = 0, write_off = 0;
++	while (read_off + 8 <= len) {
++		struct direntry *de = (struct direntry *)((char *)buf + read_off);
++		size_t name_off = offsetof(struct direntry, d_name);
++		if (read_off + name_off > len)
++			break;
++		uint16_t reclen = de->d_reclen;
++		uint16_t namlen = de->d_namlen;
++		if (reclen < name_off || read_off + reclen > len ||
++		    (size_t)namlen > (size_t)reclen - name_off)
++			break;
++		if (!native_marble_roothide_hidden_entry(dirpath, de->d_name, namlen, marked)) {
++			if (write_off != read_off)
++				memmove((char *)buf + write_off, (char *)buf + read_off, reclen);
++			write_off += reclen;
++		}
++		read_off += reclen;
++	}
++	return write_off;
++}
++
+ static int
+ refill_fd_direntries(vfs_context_t ctx, vnode_t dvp, struct fd_vn_data *fvd,
+     int *eofflagp)
+@@ -3798,6 +3836,25 @@ retry_alloc:
+ 
+ 	rdirbufused = rdirbufsiz - (size_t)uio_resid(rdir_uio);
+ 
++	if (!error && rdirbufused > 0 && rdirbufused <= rdirbufsiz &&
++	    native_marble_roothide_enabled() &&
++	    !native_marble_roothide_context_marked(ctx)) {
++		char roothide_dir[MAXPATHLEN];
++		int roothide_dir_len = sizeof(roothide_dir);
++		if (vn_getpath(dvp, roothide_dir, &roothide_dir_len) == 0) {
++			rdirbufused = native_marble_roothide_filter_direntries(
++			    fvd->fv_buf, rdirbufused, roothide_dir, FALSE);
++			if (rdirbufused == 0 && !eofflag) {
++				off_t next_off = uio_offset(rdir_uio);
++				if (next_off != fvd->fv_eoff) {
++					fvd->fv_eoff = next_off;
++					goto retry_alloc;
++				}
++				eofflag = 1;
++			}
++		}
++	}
++
+ 	if (!error && (rdirbufused > 0) && (rdirbufused <= rdirbufsiz)) {
+ 		/* Save offsets */
+ 		fvd->fv_soff = fvd->fv_eoff;
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index cfeed015..6aadf6bb 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6831,6 +6831,9 @@ bad:
+  *		to arrays of user space pointers.
+  */
+ extern const char *native_marble_ui_environment(vnode_t);
++extern boolean_t native_marble_roothide_enabled(void);
++extern boolean_t native_marble_roothide_exec_allowlisted(const char *, const char *);
++extern boolean_t native_marble_roothide_env_injected(const char *, size_t);
+ 
+ __attribute__((noinline))
+ static int
+@@ -7275,6 +7278,36 @@ exec_extract_strings(struct image_params *imgp)
+ 	 * space to ip_argspace.
+ 	 */
+ 
++	/*
++	 * RootHide process mark: root setup/injected/allowlisted processes keep
++	 * the real view; uninjected non-root processes are hidden from jbroot.
++	 */
++	{
++		proc_t rh_proc = current_proc();
++		boolean_t rh_marked = FALSE;
++		if (!error && native_marble_roothide_enabled()) {
++			if (imgp->ip_vp != NULL) {
++				char rh_path[MAXPATHLEN];
++				int rh_len = sizeof(rh_path);
++				if (vn_getpath(imgp->ip_vp, rh_path, &rh_len) == 0) {
++					const char *rh_base = strrchr(rh_path, '/');
++					rh_base = rh_base ? rh_base + 1 : rh_path;
++					rh_marked = native_marble_roothide_exec_allowlisted(rh_path, rh_base);
++				}
++			}
++			if (!rh_marked && imgp->ip_endargv != NULL &&
++			    imgp->ip_endenvv != NULL && imgp->ip_endenvv >= imgp->ip_endargv) {
++				size_t rh_envlen = (size_t)(imgp->ip_endenvv - imgp->ip_endargv);
++				rh_marked = native_marble_roothide_env_injected(
++				    imgp->ip_endargv, rh_envlen);
++			}
++		}
++		if (rh_marked)
++			rh_proc->p_lflag |= P_LMARBLE_ROOTHIDE;
++		else
++			rh_proc->p_lflag &= ~P_LMARBLE_ROOTHIDE;
++	}
++
+ bad:
+ 	return error;
+ }
+diff --git a/bsd/kern/proc_info.c b/bsd/kern/proc_info.c
+index 23bb9d61..83da3ba1 100644
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -1452,6 +1452,23 @@ proc_pidpathinfo_internal(proc_t p, __unused uint64_t arg, char *buf, uint32_t b
+ 	if (error == 0) {
+ 		error = vn_getpath_fsenter(tvp, buf, &len);
+ 		if (!error) {
++			extern boolean_t native_marble_roothide_enabled(void);
++			extern boolean_t native_marble_roothide_process_marked(boolean_t, boolean_t);
++			extern boolean_t native_marble_roothide_hidden_proc_path(const char *, boolean_t);
++			if (native_marble_roothide_enabled()) {
++				proc_t rh_caller = current_proc();
++				uid_t rh_uid = kauth_cred_getuid(
++				    vfs_context_ucred(vfs_context_current()));
++				boolean_t rh_injected =
++				    (rh_caller->p_lflag & P_LMARBLE_ROOTHIDE) != 0;
++				boolean_t rh_marked = native_marble_roothide_process_marked(
++				    rh_injected, rh_uid == 0);
++				if (!rh_marked &&
++				    native_marble_roothide_hidden_proc_path(buf, rh_marked)) {
++					vnode_put(tvp);
++					return ESRCH;
++				}
++			}
+ 			error = vnode_ref_ext(tvp, O_EVTONLY, 0);
+ 		}
+ 		vnode_put(tvp);
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2353,15 +2353,34 @@
+     &macosversion[0], MACOS_VERS_LEN, "The currently running macOS build version");
+ #endif
+ 
++extern boolean_t native_marble_roothide_enabled(void);
++extern boolean_t native_marble_roothide_process_marked(boolean_t, boolean_t);
++extern size_t native_marble_roothide_filter_bootargs(const char *, char *, size_t);
++
+ STATIC int
+ sysctl_sysctl_bootargs
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+ 	int error;
+ 	char buf[BOOT_LINE_LENGTH];
++	char filtered[BOOT_LINE_LENGTH];
++	char *out = buf;
+ 
+ 	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	if (native_marble_roothide_enabled()) {
++		proc_t rh_proc = req->p;
++		boolean_t rh_marked = TRUE;
++		if (rh_proc != NULL) {
++			boolean_t rh_injected = (rh_proc->p_lflag & P_LMARBLE_ROOTHIDE) != 0;
++			rh_marked = native_marble_roothide_process_marked(rh_injected,
++			    kauth_cred_getuid(proc_ucred_smr(rh_proc)) == 0);
++		}
++		if (!rh_marked) {
++			native_marble_roothide_filter_bootargs(buf, filtered, sizeof(filtered));
++			out = filtered;
++		}
++	}
++	error = sysctl_io_string(req, out, BOOT_LINE_LENGTH, 0, NULL);
+ 	return error;
+ }
+ 

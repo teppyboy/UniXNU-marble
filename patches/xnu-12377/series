@@ -64,3 +64,5 @@ sheng-appsync-user-trust.patch
 marble-daemon-sandbox-grants.patch
 # fix(xnu): load native_marble_cellular_text_fixup() entries on xnu-12377
 marble-text-fixup-policy.patch
+# feat(xnu): hide RootHide jbroot state and boot policy flags from uninjected processes
+marble-roothide-hide.patch
