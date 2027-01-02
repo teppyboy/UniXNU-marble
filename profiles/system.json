@@ -42,6 +42,7 @@
   "sha256": {
     "141-81313-113.dmg.aea.trustcache": "dd4bb0ddcc3e403973f3d4f4eca29eaa04d51cfbe9d57429cc3f6bca748ba228",
     "141-82131-106.dmg.aea.trustcache": "68aba12c14fd268063937cf5509535588ccde9735bed93f46582270893fa78a8",
+    "141-82350-115.dmg.trustcache": "798b4d733f8a983a155086a205cc4d88fbc2453776afe7aa83f2604ea1a7beba",
     "DeviceTree.d83ap.im4p": "d79fca7e9dc7bfa8cbf67e787a1f3333b33419d65830f7795b8af8fe8362f2ad"
   },
   "version": "27.3.1"
