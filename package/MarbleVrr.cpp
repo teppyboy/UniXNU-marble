@@ -166,10 +166,11 @@ static void vrrWorker(void *, wait_result_t) {
         const IOReturn rc = native_marble_panel_set_refresh(target);
         __atomic_store_n(&gVrrLastErr, int32_t(rc), __ATOMIC_RELAXED);
         if (rc == kIOReturnSuccess) {
+            const uint32_t prevHz = policy.current_hz;
             const bool published = native_marble_publish_refresh(target);
             if (&native_legacy_refresh_changed) native_legacy_refresh_changed(target);
             marble_refresh_policy_note_result(&policy, target, true, absToMs(mach_absolute_time()));
-            IOLog("MarbleVrr: switch %u->%u published=%u\n", policy.current_hz, target, published ? 1u : 0u);
+            IOLog("MarbleVrr: switch %u->%u published=%u\n", prevHz, target, published ? 1u : 0u);
             const uint32_t sw = __atomic_add_fetch(&gVrrSwitches, 1u, __ATOMIC_RELAXED);
             marble_vrr_diag[0] = target;
             marble_vrr_diag[1] = sw;
