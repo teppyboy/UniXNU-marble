@@ -9,8 +9,8 @@ inline uint32_t channelToMhz(uint32_t flags, uint32_t channel) {
     if (flags & 0x2000u) return channel >= 1 && channel <= 233 ? 5950u + 5u * channel : 0;
     if ((flags & 0x08u) || (!(flags & 0x10u) && channel >= 1 && channel <= 13))
         return channel >= 1 && channel <= 13 ? 2407u + 5u * channel : 0;
-    if ((flags & 0x10u) || (channel >= 36 && channel <= 165))
-        return channel >= 36 && channel <= 165 ? 5000u + 5u * channel : 0;
+    if ((flags & 0x10u) || (channel >= 36 && channel <= 177))
+        return channel >= 36 && channel <= 177 ? 5000u + 5u * channel : 0;
     return 0;
 }
 inline void mhzToChannel(uint32_t mhz, uint32_t &channel, uint32_t &flags) {

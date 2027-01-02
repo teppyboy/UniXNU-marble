@@ -13,6 +13,11 @@ int main(void) {
     assert(ch == 1 && (flags & 0x08) && channelToMhz(flags, ch) == 2412);
     mhzToChannel(5180, ch, flags);
     assert(ch == 36 && (flags & 0x10) && channelToMhz(flags, ch) == 5180);
+    mhzToChannel(5500, ch, flags);
+    assert(ch == 100 && (flags & 0x10) && channelToMhz(flags, ch) == 5500);
+    mhzToChannel(5885, ch, flags);
+    assert(ch == 177 && (flags & 0x10) && channelToMhz(flags, ch) == 5885);
+    assert(channelToMhz(0x10, 178) == 0);
     mhzToChannel(5955, ch, flags);
     assert(ch == 1 && (flags & 0x2000) && channelToMhz(flags, ch) == 5955);
     mhzToChannel(6115, ch, flags);
