@@ -390,24 +390,42 @@ def main():
         os.symlink('../../.jbroot', irisin_jbl)
 
         # Relocate rootless /var/jb/* symlinks from bootstrap_1900.tar.zst into
-        # jbroot-relative paths before roothide_fixlinks.py normalizes & verifies.
-        for dirpath, dirnames, filenames in os.walk(prim, followlinks=False):
-            dp = Path(dirpath)
-            for name in [*dirnames, *filenames]:
-                p = dp / name
-                if not p.is_symlink():
-                    continue
-                target = os.readlink(p)
-                for pfx in ('/private/var/jb/', '/var/jb/'):
-                    if target.startswith(pfx):
-                        rel_target = '/' + target[len(pfx):]
-                        p.unlink()
-                        os.symlink(rel_target, p)
-                        break
+        # jbroot-relative paths (primary) or randomized primary container paths (secondary).
+        for root_dir, is_secondary in ((prim, False), (sec, True)):
+            for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+                dp = Path(dirpath)
+                for name in [*dirnames, *filenames]:
+                    p = dp / name
+                    if not p.is_symlink():
+                        continue
+                    target = os.readlink(p)
+                    for pfx in ('/private/var/jb/', '/var/jb/'):
+                        if target.startswith(pfx):
+                            suffix = target[len(pfx):]
+                            rel_target = (f'{apps_prefix}/{jbroot_name}/{suffix}'
+                                          if is_secondary else '/' + suffix)
+                            p.unlink()
+                            os.symlink(rel_target, p)
+                            break
 
         # Run Liter8's roothide_fixlinks.py on the primary container.
         run(['python3', str(l8dev / 'roothide_fixlinks.py'), str(prim)])
         run(['python3', str(l8dev / 'roothide_fixlinks.py'), '--check', str(prim)])
+
+        # Fail closed if any rootless /var/jb symlink leaked into either container.
+        leaked_links = []
+        for root_dir in (prim, sec):
+            for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+                dp = Path(dirpath)
+                for name in [*dirnames, *filenames]:
+                    p = dp / name
+                    if p.is_symlink():
+                        target = os.readlink(p)
+                        if target == '/var/jb' or target.startswith('/var/jb/') or \
+                           target == '/private/var/jb' or target.startswith('/private/var/jb/'):
+                            leaked_links.append(f'{p.relative_to(root_dir)} -> {target}')
+        if leaked_links:
+            raise RuntimeError(f'Leftover rootless symlinks in jbroot: {leaked_links[:10]}')
 
         # Archive primary & secondary containers.
         prim_tar = out / 'jbroot-primary.tar'
