@@ -1,0 +1,102 @@
+Authorize apsd read-only access to the AppleAuthStore APNs identity files
+(/private/var/db/unixnu-auth/apns_identity.{p12,pass} and the fallback under
+/private/var/mobile/Library/ApplePushService/) past stock Sandbox profiles.
+Ordinary UNIX ownership and mode checks (0600 mobile:mobile) still apply.
+
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -967,8 +967,44 @@
+ 
++static boolean_t
++native_apsd_identity_read_path(vfs_context_t ctx, vnode_t vp, struct componentname *cnp)
++{
++	proc_t p = vfs_context_proc(ctx);
++	uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
++	if (!p || !vp || (uid != 0 && uid != 501) || vnode_vtype(vp) == VLNK) return FALSE;
++	if (strcmp(p->p_name, "apsd") != 0) return FALSE;
++	char path[MAXPATHLEN];
++	int length = sizeof(path);
++	if (vn_getpath(vp, path, &length)) return FALSE;
++	if (cnp) {
++		if (!cnp->cn_namelen || cnp->cn_namelen >= MAXPATHLEN ||
++		    memchr(cnp->cn_nameptr, '/', cnp->cn_namelen) ||
++		    (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') ||
++		    (cnp->cn_namelen == 2 && !memcmp(cnp->cn_nameptr, "..", 2))) return FALSE;
++		size_t used = strlen(path);
++		if (used + 1 + cnp->cn_namelen >= sizeof(path)) return FALSE;
++		path[used++] = '/';
++		memcpy(path + used, cnp->cn_nameptr, cnp->cn_namelen);
++		path[used + cnp->cn_namelen] = 0;
++	}
++	const char *canonical = !strncmp(path, "/private/var/", 13) ? path + 8 : path;
++	static const char *const allowed[] = {
++		"/var/db/unixnu-auth",
++		"/var/db/unixnu-auth/apns_identity.p12",
++		"/var/db/unixnu-auth/apns_identity.pass",
++		"/var/mobile/Library/ApplePushService/apns_identity.p12",
++		"/var/mobile/Library/ApplePushService/apns_identity.pass",
++	};
++	for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++) {
++		if (!strcmp(canonical, allowed[i])) return TRUE;
++	}
++	return FALSE;
++}
++
+ int
+ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+     int acc_mode)
+ {
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
++	if (!(acc_mode & W_OK) && native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+ 	extern int native_marble_metadata_directory_access(proc_t, vnode_t, int);
+@@ -1215,6 +1249,7 @@
+     struct vnode *vp, struct vnode_attr *va)
+ {
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
++	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -1240,6 +1275,7 @@
+     struct attrlist *alist, uint64_t options)
+ {
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
++	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -1686,6 +1722,7 @@
+     struct componentname *cnp)
+ {
+ 	if (native_metal_cache_path(ctx, dvp, cnp)) return 0;
++	if (native_apsd_identity_read_path(ctx, dvp, cnp)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -1711,6 +1748,8 @@
+ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ {
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
++	if (!(acc_mode & (FWRITE | O_APPEND | O_TRUNC | O_CREAT)) &&
++	    native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -1737,6 +1776,7 @@
+     struct vnode *vp)
+ {
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
++	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -2109,6 +2149,7 @@
+     struct vnode *vp)
+ {
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
++	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;

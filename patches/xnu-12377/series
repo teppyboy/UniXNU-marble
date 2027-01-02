@@ -56,3 +56,5 @@ marble-spawn-fail-log.patch
 appleauth-csops-entitlements-teamid.patch
 # fix(xnu): honor KERN_MEMORY_ERROR on Apple-protected page decryption failure
 appleauth-vm-apple-protect-decrypt-err.patch
+# fix(xnu): grant apsd read-only access to AppleAuthStore APNs identity files
+marble-unixnu-auth-sandbox.patch
