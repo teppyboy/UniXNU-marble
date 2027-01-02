@@ -58,3 +58,5 @@ appleauth-csops-entitlements-teamid.patch
 appleauth-vm-apple-protect-decrypt-err.patch
 # fix(xnu): grant apsd read-only access to AppleAuthStore APNs identity files
 marble-unixnu-auth-sandbox.patch
+# feat(xnu): register validated user apps and RootHide jbroot code in engineering trust cache
+sheng-appsync-user-trust.patch

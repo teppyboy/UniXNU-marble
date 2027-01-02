@@ -16,7 +16,7 @@ typedef struct { uint32_t version; uint8_t uuid[16]; uint32_t numEntries; TrustC
 typedef struct Cache { struct Cache *next; TrustCacheModule2_t *module; } TrustCache_t;
 typedef struct { int unused; } TrustCacheQueryToken_t;
 typedef struct { int error; } TCReturn_t;
-static uint32_t enabled = 1;
+static uint32_t enabled = 1, roothide_enabled = 0;
 static bool fail_load, fail_query, fail_alloc;
 static atomic_int allocations;
 static unsigned loads;
@@ -35,7 +35,14 @@ static void release(void *p) { assert(p); atomic_fetch_sub(&allocations, 1); fre
 #define lck_rw_lock_exclusive(lock) assert(pthread_mutex_lock(lock) == 0)
 #define lck_rw_unlock_exclusive(lock) assert(pthread_mutex_unlock(lock) == 0)
 static void PE_parse_boot_argn(const char *arg, void *output, size_t size) {
-    assert(!strcmp(arg, "appsync") && size == sizeof(enabled)); memcpy(output, &enabled, size);
+    assert(size == sizeof(uint32_t));
+    if (!strcmp(arg, "appsync")) {
+        memcpy(output, &enabled, size);
+    } else if (!strcmp(arg, "marble-roothide")) {
+        memcpy(output, &roothide_enabled, size);
+    } else {
+        assert(!"unexpected boot arg");
+    }
 }
 static TCReturn_t query(int *rt, int type, const uint8_t *hash, TrustCacheQueryToken_t *token) {
     assert(rt == trust_cache_rt && type == kTCQueryTypeAll && token);
@@ -96,7 +103,34 @@ int main(void) {
     fail_alloc = false;
     assert(appsync_trust_user_code(user_path, hashes[3], 0) == KERN_INVALID_ARGUMENT);
     assert(loads == 3 && allocations == 6);
+    /* RootHide randomized dual-container paths require valid XOR checksum and no traversal. */
+    const char *jb_bin = "/private/var/containers/Bundle/Application/.jbroot-2B41EA74649BD4DF/usr/libexec/irisind";
+    const char *jb_app = "/private/var/containers/Bundle/Application/.jbroot-2B41EA74649BD4DF/Applications/irisin.app/irisin";
+    const char *jb_group = "/private/var/mobile/Containers/Shared/AppGroup/.jbroot-2B41EA74649BD4DF/var/lib/probe.dylib";
+    const char *jb_bad[] = {
+        "/private/var/containers/Bundle/Application/.jbroot-2B41EA74649BD4DE/usr/libexec/irisind",
+        "/private/var/containers/Bundle/Application/.jbroot-2b41ea74649bd4df/usr/libexec/irisind",
+        "/private/var/containers/Bundle/Application/.jbroot-0000000000000000/usr/libexec/irisind",
+        "/private/var/containers/Bundle/Application/.jbroot-2B41EA74649BD4DF/../other",
+        "/private/var/containers/Bundle/Application/.jbroot-2B41EA74649BD4DF/./bin/tool",
+        "/private/var/tmp/.jbroot-2B41EA74649BD4DF/bin/tool",
+    };
+    enabled = 0;
+    roothide_enabled = 0;
+    assert(appsync_trust_user_code(jb_bin, hashes[4], 2) == KERN_SUCCESS);
+    assert(loads == 3 && !appsync_is_user_code(jb_app));
+    roothide_enabled = 1;
+    for (unsigned i = 0; i < sizeof(jb_bad)/sizeof(*jb_bad); ++i) {
+        assert(appsync_trust_user_code(jb_bad[i], hashes[4], 2) == KERN_SUCCESS);
+        assert(!appsync_is_user_code(jb_bad[i]));
+    }
+    assert(loads == 3);
+    assert(appsync_trust_user_code(jb_bin, hashes[4], 2) == KERN_SUCCESS);
+    assert(loads == 4 && !appsync_is_user_code(jb_bin));
+    assert(appsync_is_user_code(jb_app));
+    assert(appsync_trust_user_code(jb_group, hashes[3], 2) == KERN_SUCCESS);
+    assert(loads == 5 && allocations == 10);
     while (head) { TrustCache_t *next = head->next; release(head->module); release(head); head = next; }
     assert(allocations == 0);
-    puts("PASS: dynamic user trust, unlisted apps/updates/frameworks, concurrency, disabled scope and failures");
+    puts("PASS: dynamic user + RootHide trust, unlisted apps/updates/frameworks, XOR validation, concurrency, disabled scope and failures");
 }
