@@ -437,7 +437,7 @@ STATIC EFI_STATUS RestartUsb(VOID)
     EFI_STATUS Status=mUsb->Stop();
     if (EFI_ERROR(Status)) ++mUsbErrors;
     mUsbStarted=FALSE;
-    if (mNativeTransport) gBS->Stall(NATIVE_USB_DISCONNECT_US);
+    if (!mServiceStarted && mNativeTransport) gBS->Stall(NATIVE_USB_DISCONNECT_US);
     else if (mServiceStarted && mUsbFrequency) {
       UINT64 Began=RootCounter();
       UINT64 Settle=mUsbFrequency/20;
@@ -457,6 +457,7 @@ STATIC EFI_STATUS RestartUsb(VOID)
     mUsbDetachedWait=5*mUsbFrequency;
     mUsbReattachPending=TRUE;
   }
+  if (mServiceStarted && (!mRx || !mTx)) return EFI_NOT_READY;
   if (!mRx) Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mRx);
   if (EFI_ERROR(Status)) return Status;
   if (!mTx) Status=mUsb->AllocateTransferBuffer(TRANSFER_BYTES,(VOID **)&mTx);
