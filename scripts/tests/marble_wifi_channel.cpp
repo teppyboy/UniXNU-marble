@@ -3,7 +3,9 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "MarbleWifiChannel.h"
+#include "MarbleWifi.h"
 
 int main(void) {
     using namespace marble_wifi;
@@ -31,6 +33,29 @@ int main(void) {
     assert(reportedPower(true, 6, 0) == 1);
     assert(reportedPower(true, 0, 0) == 0);
     assert(reportedPower(false, 6, 0) == 0);
-    puts("PASS: 6 GHz channel mapping and radio power reporting");
+    // RSN parsing: WPA2-PSK, WPA3-SAE, transition mode, and GCMP-256.
+    auto rsn = [](uint8_t pairwise, uint8_t akm, uint8_t *out) -> unsigned {
+        const uint8_t body[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, pairwise, 1, 0, 0x00, 0x0f, 0xac, akm, 0, 0};
+        out[0] = 48; out[1] = sizeof body; memcpy(out + 2, body, sizeof body); return 2 + sizeof body;
+    };
+    uint8_t ies[64];
+    unsigned len = rsn(4, 2, ies);
+    auto sec = marble_wifi::parseSecurity(ies, len);
+    assert(sec.auth == marble_wifi::kAuthWpa2Psk && sec.cipher == marble_wifi::kCipherAesCcm);
+    len = rsn(4, 8, ies); sec = marble_wifi::parseSecurity(ies, len);
+    assert(sec.auth == marble_wifi::kAuthWpa3Sae && sec.cipher == marble_wifi::kCipherAesCcm);
+    len = rsn(9, 8, ies); sec = marble_wifi::parseSecurity(ies, len);
+    assert(sec.auth == marble_wifi::kAuthWpa3Sae && sec.cipher == marble_wifi::kCipherAesGcm256);
+    const uint8_t transition[] = {48, 24, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 2, 0, 0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 8, 0, 0};
+    sec = marble_wifi::parseSecurity(transition, sizeof transition);
+    assert(sec.auth == marble_wifi::kAuthWpa2Psk && sec.cipher == marble_wifi::kCipherAesCcm);
+    // Country codes normalize and reject non-alpha2 input.
+    char cc[3] = {};
+    assert(marble_wifi::normalizeCountry("vn", 2, cc) && !strcmp(cc, "VN"));
+    assert(marble_wifi::normalizeCountry("VN\0", 3, cc) && !strcmp(cc, "VN"));
+    assert(marble_wifi::normalizeCountry("00", 2, cc) && !strcmp(cc, "00"));
+    assert(!marble_wifi::normalizeCountry("V1", 2, cc));
+    assert(!marble_wifi::normalizeCountry("V", 1, cc));
+    puts("PASS: 6 GHz channel mapping, radio power reporting, RSN security and country normalization");
     return 0;
 }
