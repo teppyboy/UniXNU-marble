@@ -4,7 +4,8 @@
 #include "MarbleModemTftp.h"
 constexpr unsigned kTftpPort=0x4300;
 struct MarbleTransfer {
-    uint32_t peer, last, total, span, offset, block, window, expires;
+    uint32_t peer, last, first, total, span, offset, block, window, expires;
+    uint8_t retries;
     const uint8_t *src;
     bool write, final;
 };
@@ -72,6 +73,8 @@ static void mft_error(unsigned port,unsigned peer,unsigned error) {
 }
 static void mft_window(MarbleTransfer &s,unsigned local,unsigned first) {
     auto *b=tftp->frame;
+    s.first=first;
+    s.expires=mft_ms()+2000;
     for (unsigned i=0;i<s.window;i++) {
         unsigned id=first+i,off=(id-1)*s.block;
         if (off>s.span || id>65535) { s={}; return; }
@@ -88,7 +91,14 @@ static void mft_window(MarbleTransfer &s,unsigned local,unsigned first) {
 static void mft_poll() {
     if (!tftp) return;
     const uint32_t now=mft_ms();
-    for (auto &s:tftp->transfer) if (s.peer && (int32_t)(now-s.expires)>=0) {
+    for (unsigned i=0;i<MftSessions;i++) {
+        auto &s=tftp->transfer[i];
+        if (!s.peer || (int32_t)(now-s.expires)<0) continue;
+        if (!s.write && s.first && s.retries<5) {
+            ++s.retries;
+            mft_window(s,kTftpPort+1+i,s.first);
+            continue;
+        }
         native_xigua_tftp[13]=native_xigua_tftp[13]+1;
         s={};
     }
@@ -162,6 +172,7 @@ static void mft_input(unsigned local,unsigned node,unsigned peer,const uint8_t *
         return;
     }
     if (op!=4 || n!=4 || id!=s.last) return;
+    s.retries=0;
     if (s.final) { native_xigua_tftp[9]=native_xigua_tftp[9]+1;s={};return; }
     mft_window(s,local,id+1);
 }
