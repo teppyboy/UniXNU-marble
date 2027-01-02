@@ -11,7 +11,7 @@
 //                  CAMERA_W_DVDD (GPIO2 fixed 1.1V), L6J (vaf)
 //   slot1 (front): L4H (vio), L7J (vana), L1J (vdig)
 //   slot2 (ultra): L4H (vio), L3J (vana), L2J (vdig)
-//   slot3 (macro): L5J (vana), L4J (vana)
+//   slot3 (macro): L5J (vio), L4J (vana)
 // Live hardware verification pending.
 
 #define MARBLE_CAMERA_SLOT_COUNT 4u
@@ -89,12 +89,12 @@ static void rollback_rails(struct marble_camera_power *p, uint8_t slot,
     const struct marble_rail_list *list = &slot_rails[slot];
     while (enabled_count > 0) {
         enabled_count--;
-        if (!newly_enabled[enabled_count])
-            continue;
         enum marble_camera_rail rail = list->rails[enabled_count];
+        /* Release this slot's reference even when another slot already owned
+         * the rail; only the 0 -> 1 transition enables it. */
         if (p->rail_users[rail] > 0)
             p->rail_users[rail]--;
-        if (p->rail_users[rail] == 0)
+        if (newly_enabled[enabled_count] && p->rail_users[rail] == 0)
             (void)rail_set(p, rail, false);
     }
 }

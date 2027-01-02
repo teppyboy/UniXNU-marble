@@ -39,31 +39,29 @@ static void cci_delay(const struct marble_camera_cci *c, unsigned us)
 static void cci_program_timing(const struct marble_camera_cci *c)
 {
     uint8_t m = c->master;
-    uint32_t scl;
-    uint32_t sda0;
-    uint32_t sda1;
 
-    /* SCL_CTL: scl_stretch_en[8], trdhld[7:4], tsp[3:0]. */
-    scl = ((MARBLE_CCI_400K_SCL_STRETCH_EN & 0x1u) << 8) |
-          ((MARBLE_CCI_400K_TRDHLD & 0xfu) << 4) |
-          (MARBLE_CCI_400K_TSP & 0xfu);
-
-    /* SDA_CTL_0: thigh[31:24], tlow[23:16], tsu_sto[15:8], tsu_sta[7:0]. */
-    sda0 = ((MARBLE_CCI_400K_THIGH & 0xffu) << 24) |
-           ((MARBLE_CCI_400K_TLOW & 0xffu) << 16) |
-           ((MARBLE_CCI_400K_TSU_STO & 0xffu) << 8) |
-           (MARBLE_CCI_400K_TSU_STA & 0xffu);
-
-    /* SDA_CTL_1: tbuf[31:24], thd_dat[23:16], thd_sta[15:8], tbuf[7:0]. */
-    sda1 = ((MARBLE_CCI_400K_TBUF & 0xffu) << 24) |
-           ((MARBLE_CCI_400K_THD_DAT & 0xffu) << 16) |
-           ((MARBLE_CCI_400K_THD_STA & 0xffu) << 8) |
-           (MARBLE_CCI_400K_TBUF & 0xffu);
-
-    cci_write32(c, MARBLE_CCI_SCL_CTL(m), scl);
-    cci_write32(c, MARBLE_CCI_SDA_CTL_0(m), sda0);
-    cci_write32(c, MARBLE_CCI_SDA_CTL_1(m), sda1);
-    cci_write32(c, MARBLE_CCI_RD_THRESHOLD(m), 0u);
+    /* Register packing follows cam_cci_set_clk_param():
+     *   SCL_CTL     = thigh << 16 | tlow
+     *   SDA_CTL_0   = tsu_sto << 16 | tsu_sta
+     *   SDA_CTL_1   = thd_dat << 16 | thd_sta
+     *   SDA_CTL_2   = tbuf
+     *   MISC_CTL    = scl_stretch_en << 8 | trdhld << 4 | tsp */
+    cci_write32(c, MARBLE_CCI_SCL_CTL(m),
+                ((uint32_t)MARBLE_CCI_400K_THIGH << 16) |
+                (uint32_t)MARBLE_CCI_400K_TLOW);
+    cci_write32(c, MARBLE_CCI_SDA_CTL_0(m),
+                ((uint32_t)MARBLE_CCI_400K_TSU_STO << 16) |
+                (uint32_t)MARBLE_CCI_400K_TSU_STA);
+    cci_write32(c, MARBLE_CCI_SDA_CTL_1(m),
+                ((uint32_t)MARBLE_CCI_400K_THD_DAT << 16) |
+                (uint32_t)MARBLE_CCI_400K_THD_STA);
+    cci_write32(c, MARBLE_CCI_SDA_CTL_2(m),
+                (uint32_t)MARBLE_CCI_400K_TBUF);
+    cci_write32(c, MARBLE_CCI_MISC_CTL(m),
+                ((uint32_t)MARBLE_CCI_400K_SCL_STRETCH_EN << 8) |
+                ((uint32_t)MARBLE_CCI_400K_TRDHLD << 4) |
+                (uint32_t)MARBLE_CCI_400K_TSP);
+    cci_write32(c, MARBLE_CCI_RD_THRESHOLD(m), 0x30u);
 
     /* Enable IRQ status bits for this master and clear stale status. */
     if (m == 0u) {
@@ -295,7 +293,8 @@ int marble_camera_cci_write(struct marble_camera_cci *c, uint8_t addr7,
 
     /* WRITE command byte + payload (reg address MSB..LSB, then data). */
     payload_len = (uint8_t)(reg_bytes + count);
-    bytes[0] = (uint8_t)(0x8u | ((uint32_t)payload_len << 4));
+    bytes[0] = (uint8_t)((uint32_t)MARBLE_CCI_CMD_WRITE |
+                         ((uint32_t)payload_len << 4));
     for (i = 0u; i < reg_bytes; i++) {
         bytes[1u + i] = (uint8_t)(reg >> (8u * (reg_bytes - 1u - i)));
     }
@@ -321,7 +320,9 @@ int marble_camera_cci_write(struct marble_camera_cci *c, uint8_t addr7,
     cci_load_words(c, 0u, words, nwords);
 
     cur = cci_read32(c, MARBLE_CCI_QUEUE_CUR_WORD_CNT(c->master, 0u));
-    cci_start_queue(c, 0u, cur + 1u);
+    (void)cur;
+    /* All words, including REPORT_CMD, were loaded above. */
+    cci_start_queue(c, 0u, (uint32_t)nwords);
 
     rc = cci_poll_irq(c, cci_report_bit(c->master, 0u),
                       cci_nack_bit(c->master, 0u), &status);
