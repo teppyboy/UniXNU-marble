@@ -383,21 +383,21 @@ def build(out: Path) -> dict:
         ],
         'components': {
             'libunixnu_apple_auth_store.dylib': {
-                'path': str(dylib),
+                'path': dylib.name,
                 'size': dylib.stat().st_size,
                 'cdhash': dylib_cdhash,
                 'sha256': sha256_of(dylib),
                 'identifier': 'org.unixnu.apple-auth-store',
             },
             'unixnu-anisetted': {
-                'path': str(exe),
+                'path': exe.name,
                 'size': exe.stat().st_size,
                 'cdhash': exe_cdhash,
                 'sha256': sha256_of(exe),
                 'identifier': 'org.unixnu.anisetted',
             },
             'org.unixnu.anisetted.plist': {
-                'path': str(plist),
+                'path': plist.name,
                 'size': plist.stat().st_size,
                 'sha256': sha256_of(plist),
             },

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 DEVICE = Path(__file__).resolve().parents[1]
 WORK = DEVICE.parent
 ROOT_WS = WORK.parent
-NM_REPO = WORK / 'upstream/NativeMetal'
+NM_REPO = Path(os.environ.get('MARBLE_NATIVE_METAL_REPO') or WORK / 'upstream/NativeMetal')
 UNIXNU_SOURCE = DEVICE / 'shared/source'
 from target import DEPLOYMENT_TARGET, INPUTS, IOS_TARGET, PAGE_SIZE  # noqa: E402
 

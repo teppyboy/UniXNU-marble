@@ -498,7 +498,7 @@ def build_sapd(src_root: Path, sdk: str, unicorn_lib: Path, unicorn_inc: Path, o
 
 def component(path: Path, cdhash, identifier: str) -> dict:
     return {
-        'path': str(path),
+        'path': path.name,
         'cdhash': cdhash,
         'sha256': sha256(path),
         'identifier': identifier,
