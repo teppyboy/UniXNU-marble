@@ -22,7 +22,8 @@ static const char cellular_jobs[] =
  * The stock thermal policy expects Apple SMC/HID thermal sensors absent on SM7475;
  * SM7475 hardware TSENS throttling stays active inside MarbleCpu and MarbleGmu.
  * powerexperienced expects AppleSMC/AppleCLPC and crashes on Protobox syscall-mig 207;
- * fitcore (Fitness+/SeymourServices) crashes without its system container.
+ * fitcore (Fitness+/SeymourServices) crashes without its system container;
+ * fskitd exits 1 every 10 s because the kernel has no FSKit personality.
  * gpsd stays disabled until a QMI LOC/GNSS provider is wired. */
 static const char board_bg_jobs[] =
  "org.unixnu.marble.haptics.probe,"
@@ -39,6 +40,7 @@ static const char board_bg_jobs[] =
  "com.apple.momentsd,com.apple.icloud.findmydeviced,"
  "com.apple.spotlightknowledged.updater,com.apple.tipsd,"
  "com.apple.aonsensed,com.apple.seld,"
+ "com.apple.filesystems.fskitd,"
  "com.apple.iomfb_bics_daemon,com.apple.iomfb_fdr_loader,com.apple.mtmergeprops";
 volatile int sheng_watchdog_policy_status=-1;
 extern uint32_t vm_compressor_mode __attribute__((weak_import));
