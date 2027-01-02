@@ -5,7 +5,7 @@ from kernel msgbuf.
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -5714,6 +5714,22 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -5714,6 +5714,24 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  		task_terminate_internal(new_task);
  	}
  
