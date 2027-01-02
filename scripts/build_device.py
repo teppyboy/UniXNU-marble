@@ -107,8 +107,8 @@ def stock_bindings(abi, family):
 
 
 RUNTIME_UNITS = ('runtime/MarbleExecutableDirectory27.c', 'runtime/MarbleImage4Monitor27.c',
-                 'runtime/MarbleTrustQuery27.c', 'runtime/MarbleVfsPolicy27.c',
-                 'MarbleSurfaceClock.c', 'MarbleSystemOS.c')
+                 'runtime/MarbleTrustQuery27.c', 'runtime/MarbleRootHidePolicy27.c',
+                 'runtime/MarbleVfsPolicy27.c', 'MarbleSurfaceClock.c', 'MarbleSystemOS.c')
 STORAGE_UNITS = ('MarbleRootDisk', 'MarbleUfs')
 
 
@@ -251,6 +251,7 @@ ANALYSIS_JOBS = {'com.apple.mediaanalysisd', 'com.apple.mediaanalysisd.service',
                  'com.apple.photoanalysisd',
                  'com.apple.bluetoothd', 'com.apple.bluetoothuserd',
                  'com.apple.bluetoothaudiod', 'com.apple.sensorkitd'}
+BLUETOOTH_JOBS = bt.JOBS | {'com.apple.BlueTool'}
 
 
 def register_posters(cache, files):
@@ -349,12 +350,17 @@ def configure_jobs(data, bluetooth=False):
         cache['LaunchDaemons'][key] = source[key]
     jobs = cache['LaunchDaemons']
     if bluetooth:
-        for label in bt.JOBS | {'com.apple.BlueTool'}:
+        for label in BLUETOOTH_JOBS:
             if sum(job.get('Label') == label for job in jobs.values()) != 1:
                 raise ValueError(f'Expected one Bluetooth service: {label}')
     for label in sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS):
         key = '/System/Library/LaunchDaemons/' + label + '.plist'
         if jobs.pop(key)['Label'] != label:
+            raise ValueError(key)
+    if not bluetooth:
+        # The stock BlueTool job must not run when the Bluetooth stack is disabled.
+        key = '/System/Library/LaunchDaemons/com.apple.BlueTool.plist'
+        if key in jobs and jobs.pop(key).get('Label') != 'com.apple.BlueTool':
             raise ValueError(key)
     return cache
 
@@ -728,7 +734,8 @@ def runtime_finish(files, info, compiler, bluetooth, added, bt_overrides=None):
     sig = launchd_cache(files, info, bluetooth, added, bt_overrides)
     for section in (info, info['cellular']):
         section['launchd'].update(output_sha256=digest(runtime/'launchd.plist'),
-                                  removed_jobs=sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS),
+                                  removed_jobs=sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth
+                                                      else ANALYSIS_JOBS | {'com.apple.BlueTool'}),
                                   original_entries_preserved=False)
     info['cellular']['signature'] = info['launchd_signature'] = sig
     if unsigned := [key for key, (mode, data) in sorted(files.items()) if unsigned_macho(data)]:

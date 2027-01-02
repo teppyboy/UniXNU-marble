@@ -152,7 +152,7 @@ class CompileRecords(unittest.TestCase):
                      'qbt_geni', 'qbt_linux', 'qbt_transport'}
         derived = (set(sources) | {Path(name).stem for name in build.RUNTIME_UNITS}
                    | cellular | bluetooth)
-        self.assertEqual(len(derived), 90)
+        self.assertEqual(len(derived), 91)
         self.assertLessEqual(set(records.load_recipes()['units']), derived)
         self.assertEqual([source.stem for _, source in build.storage_units(
             REPO, self.root / 'storage')],
