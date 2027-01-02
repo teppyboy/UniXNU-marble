@@ -20,6 +20,7 @@
 #include "MarbleWcnPower.h"
 #include "MarbleBluetoothFirmware.h"
 
+extern void IOLog(const char *, ...) __attribute__((format(printf, 1, 2)));
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
@@ -381,7 +382,7 @@ int firmware(void *,const char *name,const uint8_t **data,size_t *size) {
     uint8_t *bytes=nullptr;int e=marble_bt_firmware_read(name,&bytes,size);*data=bytes;return -e;
 }
 void firmwarePut(void *,const uint8_t *data,size_t size){marble_bt_firmware_release(const_cast<uint8_t *>(data),size);}
-void log(void *,int level,const char *line){if(level<=3 || bt.log)printf("[bluetooth] %s\n",line);}
+void log(void *,int level,const char *line){if(level<=3 || bt.log)IOLog("[bluetooth] %s\n",line);}
 bool address() {
     IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
     OSData *id=chosen?OSDynamicCast(OSData,chosen->getProperty("unique-chip-id")):nullptr;
@@ -440,11 +441,11 @@ int resources() {
     bt.domain=smmu_plan_bypass(&io,MARBLE_QUP2_SID,pa,kDmaBytes,78,120);
     const char *error=bt.domain.error?bt.domain.error:smmu_configure_bypass(&io,&bt.domain,MARBLE_QUP2_SID);
     if(error) {
-        printf("[bluetooth dma] slot=%u bank=%u result=%s\n",bt.domain.slot,bt.domain.bank,error);
+        IOLog("[bluetooth dma] slot=%u bank=%u result=%s\n",bt.domain.slot,bt.domain.bank,error);
         return -EIO;
     }
     bt.dma_address=pa;
-    printf("[bluetooth dma] bypass slot=%u bank=%u pa=%llx bytes=%u\n",bt.domain.slot,bt.domain.bank,pa,kDmaBytes);
+    IOLog("[bluetooth dma] bypass slot=%u bank=%u pa=%llx bytes=%u\n",bt.domain.slot,bt.domain.bank,pa,kDmaBytes);
     bt.resources=true;return 0;
 }
 int stopEngine() {
@@ -587,8 +588,8 @@ void powerResult(bool enabled,int error) {
     native_bluetooth_stats[20]=(unsigned)bt.powered|((unsigned)bt.gated<<1)|((unsigned)bt.clocked<<2);
     native_bluetooth_stats[21]=marble_wcn_power_owners();
     native_bluetooth_stats[0]=error?3:enabled?2:0;native_bluetooth_stats[1]=(uint64_t)(int64_t)error;
-    printf("[bluetooth] power=%u result=%d baud=%u\n",enabled,error,info.baud);
-    if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
+    IOLog("[bluetooth] power=%u result=%d baud=%u\n",enabled,error,info.baud);
+    if(error && bt.geni.error)IOLog("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
 }
 void sampleController() {
     struct qbt_stats stats;
@@ -623,7 +624,7 @@ void worker(void *, wait_result_t) {
     while ((addon = __atomic_load_n(&marble_addon_install_result, __ATOMIC_ACQUIRE)) == 0) {
         const uint64_t now = nowNs(nullptr);
         if (now >= nextLogNs) {
-            printf("[bluetooth] waiting for addon install (%llus elapsed)\n",
+            IOLog("[bluetooth] waiting for addon install (%llus elapsed)\n",
                    (unsigned long long)((now - startNs) / 1000000000ULL));
             nextLogNs = now + 15000000000ULL;
         }
@@ -633,7 +634,7 @@ void worker(void *, wait_result_t) {
     if (error) {
         native_bluetooth_stats[0] = 3;
         native_bluetooth_stats[1] = (uint64_t)(int64_t)-error;
-        printf("[bluetooth] configuration error=%d\n", error);
+        IOLog("[bluetooth] configuration error=%d\n", error);
         return;
     }
     native_bluetooth_stats[10] = 3;
@@ -646,12 +647,12 @@ void worker(void *, wait_result_t) {
         if (bt.core) qbt_destroy(bt.core);
         native_bluetooth_stats[0] = 3;
         native_bluetooth_stats[1] = (uint64_t)(int64_t)-error;
-        printf("[bluetooth] transport error=%d\n", error);
+        IOLog("[bluetooth] transport error=%d\n", error);
         return;
     }
     native_bluetooth_stats[0] = 0;
     native_bluetooth_stats[10] = 4;
-    printf("[bluetooth] UART.SK registered, awaiting native session\n");
+    IOLog("[bluetooth] UART.SK registered, awaiting native session\n");
     uint64_t closeAt = 0;
     uint64_t lastSession = 0;
     for (;;) {
