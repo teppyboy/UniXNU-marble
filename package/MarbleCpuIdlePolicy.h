@@ -37,6 +37,42 @@ public:
     }
 };
 
+// Per-domain EPSS CPU masks derived once from ml_get_topology_info() phys_id
+// affinities (phys_id >> 8): physical 0..3 -> domain 0, 4..6 -> domain 1,
+// 7 -> domain 2. EPSS per-core PERF_STATE lanes are domain-local (lane =
+// physical - domain base), matching qcom-cpufreq-hw's per_core_dcvs write loop
+// over the domain's related CPUs. Cores absent from the topology (e.g. the
+// firmware-owned affinity 0x100 in resident USB mode, or any missing core)
+// are never set.
+struct MarbleCpuDomainCpuMask {
+    uint32_t mask[3];   // domain-local per-core lane mask
+    unsigned count[3];  // number of XNU-owned CPUs in the domain
+    unsigned lanes[3];  // highest occupied lane + 1 (per-core register bound)
+};
+
+static inline void marble_cpu_domain_mask_add(MarbleCpuDomainCpuMask &m, uint32_t phys_id)
+{
+    const unsigned physical = (phys_id >> 8) & 0xffu;
+    if (physical >= 8u) return;
+    const unsigned d = MarbleCpuIdlePolicy::domain(physical);
+    const unsigned base = d == 0u ? 0u : d == 1u ? 4u : 7u;
+    const unsigned lane = physical - base;
+    const uint32_t bit = 1u << lane;
+    if (m.mask[d] & bit) return;
+    m.mask[d] |= bit;
+    ++m.count[d];
+    if (m.lanes[d] < lane + 1u) m.lanes[d] = lane + 1u;
+}
+
+static inline MarbleCpuDomainCpuMask marble_cpu_domain_cpu_masks(const uint32_t *phys_ids, unsigned num_cpus)
+{
+    MarbleCpuDomainCpuMask m = {};
+    if (!phys_ids) return m;
+    for (unsigned i = 0; i < num_cpus; ++i)
+        marble_cpu_domain_mask_add(m, phys_ids[i]);
+    return m;
+}
+
 // Sample the busiest XNU-owned CPU. A brief interruption between 20% and
 // 35% resets the quiet streak without toggling an already-low L3 vote.
 class MarbleL3IdlePolicy {

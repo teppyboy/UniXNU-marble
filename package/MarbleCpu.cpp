@@ -109,8 +109,10 @@ volatile uint32_t marble_cpu_thermal_diag[24];
 volatile uint32_t marble_cpu_thermal_safety_diag[8];
 }
 
-static const unsigned kDomainCpuCount[3] = {4, 3, 1};
-static unsigned gRuntimeUsbMode = 3;
+// Per-domain active CPU masks/counts derived once from the boot topology.
+static uint32_t domainCpuMask[3];
+static unsigned domainCpuCount[3];
+static unsigned domainCpuLanes[3];
 struct DomainLevels {
     unsigned count;
     uint8_t index[40];
@@ -196,11 +198,9 @@ static void epssDelayUs(void *, unsigned usec)
 
 static void writeDomainPerf(volatile uint32_t *base, unsigned domain, unsigned state)
 {
-    uint32_t mask = (1u << kDomainCpuCount[domain]) - 1u;
-    // Resident USB mode 3 keeps CPU 1 owned by UEFI firmware; do not vote on its per-core EPSS lane.
-    if (domain == 0 && gRuntimeUsbMode == 3)
-        mask &= ~(1u << 1);
-    marble_epss_write_vote_masked(base, domain, domainDcvsCtrl[domain], kDomainCpuCount[domain], mask, state);
+    if (domain >= 3u || !domainCpuMask[domain]) return;
+    // Topology-derived domain-local lane mask selects only lanes owned by XNU.
+    marble_epss_write_vote_masked(base, domain, domainDcvsCtrl[domain], domainCpuLanes[domain], domainCpuMask[domain], state);
 }
 
 static unsigned readDomainStateKHz(unsigned domain)
@@ -1269,7 +1269,18 @@ static void governorThread(void *, wait_result_t)
 
 extern "C" void native_marble_cpu_start(void) {
     if (__atomic_load_n(&votesReady, __ATOMIC_ACQUIRE)) return;
-    PE_parse_boot_argn("rootstage-runtime-usb", &gRuntimeUsbMode, sizeof(gRuntimeUsbMode));
+    const ml_topology_info_t *topology = ml_get_topology_info();
+    MarbleCpuDomainCpuMask topologyMasks = {};
+    for (unsigned cpu = 0; cpu < topology->num_cpus; ++cpu)
+        marble_cpu_domain_mask_add(topologyMasks, topology->cpus[cpu].phys_id);
+    for (unsigned domain = 0; domain < 3; ++domain) {
+        domainCpuMask[domain] = topologyMasks.mask[domain];
+        domainCpuCount[domain] = topologyMasks.count[domain];
+        domainCpuLanes[domain] = topologyMasks.lanes[domain];
+    }
+    IOLog("MarbleCPU: EPSS topology masks d0=%x d1=%x d2=%x counts=%u/%u/%u\n",
+        domainCpuMask[0], domainCpuMask[1], domainCpuMask[2],
+        domainCpuCount[0], domainCpuCount[1], domainCpuCount[2]);
     auto *memory = IODeviceMemory::withRange(0x17d90000, 0x4000);
     auto *mapping = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     OSSafeReleaseNULL(memory);
@@ -1292,6 +1303,10 @@ extern "C" void native_marble_cpu_start(void) {
         const uint32_t hwPreRaw = registers[kEpssHwStateOff / 4];
         const uint32_t hwPreKHz = marble_epss_hw_khz(hwPreRaw);
         domainDcvsCtrl[domain] = dcvs;
+        if (!domainCpuMask[domain]) {
+            IOLog("MarbleCPU: domain=%u has no topology CPUs; skipping EPSS setup\n", domain);
+            continue;
+        }
         DomainLevels &lvl = domLevels[domain];
         lvl.count = 0;
         unsigned previous = registers[kEpssPerfStateOff / 4], selected = 0, best = 0, last = 0;
@@ -1417,11 +1432,13 @@ extern "C" void native_marble_cpu_start(void) {
     marble_cpu_l3[1] = l3Index; marble_cpu_l3[2] = l3Frequency; marble_cpu_l3[3] = base[0x90 / 4];
     IOLog("MarbleCPU: L3 state=%u->%u frequency_khz=%u levels=%u readback=%u\n",
         marble_cpu_l3[0], l3Index, l3Frequency, l3Levels.count, marble_cpu_l3[3]);
-    const ml_topology_info_t *topology = ml_get_topology_info();
     uint32_t enabled = 0;
-    for (unsigned cpu = 0; cpu < topology->num_cpus; ++cpu) {
-        const unsigned physical = (topology->cpus[cpu].phys_id >> 8) & 0xff;
-        if (physical < 8) enabled |= 1u << physical;
+    for (unsigned domain = 0; domain < 3; ++domain) {
+        for (unsigned lane = 0; lane < domainCpuLanes[domain]; ++lane)
+            if (domainCpuMask[domain] & (1u << lane)) {
+                const unsigned physical = (domain == 0u ? 0u : domain == 1u ? 4u : 7u) + lane;
+                enabled |= 1u << physical;
+            }
     }
     idlePolicy.configure(enabled);
     for (unsigned domain = 0; domain < 3; ++domain)
