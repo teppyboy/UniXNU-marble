@@ -15,8 +15,35 @@
 volatile int marble_ls_store_status = -1;
 volatile int marble_ls_store_error;
 volatile int marble_ls_sem_error;
+volatile int marble_placeholders_pruned;
+volatile int marble_placeholders_error;
 extern void IOLog(const char *, ...);
 void native_marble_ls_store_rebuild(proc_t, user_addr_t);
+
+static int pathExists(const char *path, enum vtype *type_out)
+{
+    vnode_t vp = NULLVP;
+    int error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &vp, vfs_context_current());
+    if (error) return error;
+    if (type_out) *type_out = vnode_vtype(vp);
+    vnode_put(vp);
+    return 0;
+}
+
+static int unlinkOrRmdir(proc_t process, user_addr_t scratch, const char *path, int is_dir)
+{
+    size_t len = strlen(path) + 1;
+    if (len > 0x3ff) return ENAMETOOLONG;
+    int error = copyout(path, scratch + 0xc00, len);
+    if (error) return error;
+    int32_t result = 0;
+    if (is_dir) {
+        struct rmdir_args req = {.path = scratch + 0xc00};
+        return rmdir(process, &req, &result);
+    }
+    struct unlink_args req = {.path = scratch + 0xc00};
+    return unlink(process, &req, &result);
+}
 
 /* lsd checks this semaphore at startup; when it is absent it runs
  * _LSServerCleanEphemeralMobileContainersForFirstBoot() and deletes the
@@ -84,6 +111,113 @@ static int names(const char *path, const char *prefix, char (*result)[64], unsig
     return error;
 }
 
+static int removeTree(proc_t process, user_addr_t scratch, const char *target, unsigned depth)
+{
+    enum vtype kind = VNON;
+    int error = pathExists(target, &kind);
+    if (error) return error == ENOENT ? 0 : error;
+    if (kind != VDIR) return unlinkOrRmdir(process, scratch, target, 0);
+    if (depth >= 8) return ELOOP;
+    char (*entries)[64] = kalloc_data_tag(64 * 64, Z_WAITOK, VM_KERN_MEMORY_FILE);
+    char *child = kalloc_data_tag(512, Z_WAITOK, VM_KERN_MEMORY_FILE);
+    if (!entries || !child) {
+        error = ENOMEM;
+        goto out;
+    }
+    for (unsigned pass = 0; pass < 32; ++pass) {
+        unsigned count = 0;
+        error = names(target, "", entries, 64, &count);
+        if (error) break;
+        if (!count) break;
+        for (unsigned i = 0; i < count; ++i) {
+            int n = snprintf(child, 512, "%s/%s", target, entries[i]);
+            if (n <= 0 || n >= 512) { error = ENAMETOOLONG; break; }
+            error = removeTree(process, scratch, child, depth + 1);
+            if (error) break;
+        }
+        if (error || count < 64) break;
+    }
+    if (!error) error = unlinkOrRmdir(process, scratch, target, 1);
+out:
+    if (entries) kfree_data(entries, 64 * 64);
+    if (child) kfree_data(child, 512);
+    return error;
+}
+
+static unsigned prunePlaceholderContainers(proc_t process, user_addr_t scratch, int force_rebuild, int *err_out)
+{
+    static const char prune_marker[] = "/private/var/db/.marble-placeholders-pruned-v1";
+    static const char bundle_root[] = "/private/var/containers/Bundle/Application";
+    *err_out = 0;
+    if (!force_rebuild && pathExists(prune_marker, NULL) == 0) return 0;
+    char (*uuids)[64] = kalloc_data_tag(128 * 64, Z_WAITOK, VM_KERN_MEMORY_FILE);
+    char (*items)[64] = kalloc_data_tag(16 * 64, Z_WAITOK, VM_KERN_MEMORY_FILE);
+    char *probe = kalloc_data_tag(512, Z_WAITOK, VM_KERN_MEMORY_FILE);
+    char *container = kalloc_data_tag(256, Z_WAITOK, VM_KERN_MEMORY_FILE);
+    unsigned pruned = 0;
+    if (!uuids || !items || !probe || !container) {
+        *err_out = ENOMEM;
+        goto out;
+    }
+    unsigned ucount = 0;
+    int list_err = names(bundle_root, "", uuids, 128, &ucount);
+    if (list_err) {
+        if (list_err != ENOENT) *err_out = list_err;
+        goto out;
+    }
+    for (unsigned u = 0; u < ucount; ++u) {
+        /* Never touch hidden directories such as .jbroot-<HEX>. */
+        if (uuids[u][0] == '.') continue;
+        snprintf(container, 256, "%s/%s", bundle_root, uuids[u]);
+        enum vtype ckind = VNON;
+        if (pathExists(container, &ckind) != 0 || ckind != VDIR) continue;
+        unsigned icount = 0;
+        if (names(container, "", items, 16, &icount) != 0) continue;
+        int is_placeholder = 0;
+        for (unsigned i = 0; i < icount; ++i) {
+            size_t nlen = strlen(items[i]);
+            if (nlen <= 4 || strcmp(items[i] + nlen - 4, ".app") != 0) continue;
+            snprintf(probe, 512, "%s/%s", container, items[i]);
+            enum vtype akind = VNON;
+            if (pathExists(probe, &akind) != 0 || akind != VDIR) continue;
+            /* Must be a placeholder stub with no executable shadowed by a real
+             * bundle published under /Applications. */
+            snprintf(probe, 512, "%s/%s/PlaceholderEntitlements.plist", container, items[i]);
+            if (pathExists(probe, NULL) != 0) continue;
+            char app_stem[64];
+            memcpy(app_stem, items[i], nlen - 4);
+            app_stem[nlen - 4] = 0;
+            snprintf(probe, 512, "%s/%s/%s", container, items[i], app_stem);
+            if (pathExists(probe, NULL) != ENOENT) continue;
+            snprintf(probe, 512, "/Applications/%s/Info.plist", items[i]);
+            if (pathExists(probe, NULL) != 0) continue;
+            is_placeholder = 1;
+            break;
+        }
+        if (!is_placeholder) continue;
+        int rm_err = removeTree(process, scratch, container, 0);
+        if (rm_err) {
+            *err_out = rm_err;
+            IOLog("MarbleApps: failed to prune placeholder %s err=%d\n", uuids[u], rm_err);
+        } else {
+            ++pruned;
+        }
+    }
+    if (!*err_out) {
+        vnode_t mvp = NULLVP;
+        if (vnode_open(prune_marker, O_CREAT | FWRITE | O_TRUNC, 0600, 0, &mvp, vfs_context_current()) == 0 && mvp) {
+            (void)vnode_close(mvp, FWRITE, vfs_context_current());
+        }
+    }
+out:
+    if (uuids) kfree_data(uuids, 128 * 64);
+    if (items) kfree_data(items, 16 * 64);
+    if (probe) kfree_data(probe, 512);
+    if (container) kfree_data(container, 256);
+    IOLog("MarbleApps: placeholders pruned=%u error=%d\n", pruned, *err_out);
+    return pruned;
+}
+
 void native_marble_ls_store_rebuild(proc_t process, user_addr_t scratch)
 {
     /* Ensure the root-only persistent 4K code-signature cache directory exists
@@ -110,6 +244,11 @@ void native_marble_ls_store_rebuild(proc_t process, user_addr_t scratch)
     static const char ls_marker[] = "/private/var/db/.marble-ls-bindfs-v4";
     int force_rebuild = 0;
     (void)PE_parse_boot_argn("marble-rebuild-ls", &force_rebuild, sizeof(force_rebuild));
+    int prune_error = 0;
+    unsigned pruned = prunePlaceholderContainers(process, scratch, force_rebuild, &prune_error);
+    marble_placeholders_pruned = (int)pruned;
+    marble_placeholders_error = prune_error;
+    if (pruned > 0) force_rebuild = 1;
     if (!force_rebuild) {
         vnode_t mvp = NULLVP;
         if (vnode_lookup(ls_marker, VNODE_LOOKUP_NOFOLLOW, &mvp, vfs_context_current()) == 0) {

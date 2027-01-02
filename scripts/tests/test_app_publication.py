@@ -42,6 +42,19 @@ class LaunchServicesPolicy(unittest.TestCase):
         self.assertEqual(len(rewrite.group(1)), len(rewrite.group(2)),
                          'the in-place kernel rewrite needs equal-length markers')
 
+    def test_placeholder_pruning_protects_hidden_dirs_and_rebuilds_ls(self):
+        """Stale placeholder stubs are pruned without touching .jbroot or real apps."""
+        self.assertIn('"/private/var/db/.marble-placeholders-pruned-v1"', SOURCE)
+        self.assertIn('if (uuids[u][0] == \'.\') continue;', SOURCE)
+        self.assertIn('PlaceholderEntitlements.plist', SOURCE)
+        self.assertIn('/Applications/%s/Info.plist', SOURCE)
+        self.assertIn('if (pathExists(probe, NULL) != ENOENT) continue;', SOURCE)
+        self.assertIn('VNODE_LOOKUP_NOFOLLOW', SOURCE)
+        self.assertIn('if (pruned > 0) force_rebuild = 1;', SOURCE)
+        prune_call = SOURCE.index('prunePlaceholderContainers(process, scratch, force_rebuild, &prune_error)')
+        reuse_check = SOURCE.index('if (!force_rebuild)')
+        self.assertLess(prune_call, reuse_check)
+
 
 if __name__ == '__main__':
     unittest.main()
