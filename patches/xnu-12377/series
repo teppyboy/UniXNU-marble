@@ -42,3 +42,5 @@ marble-owner-dataprotect.patch
 marble-bindfs-vget.patch
 # fix(xnu): wire native_marble_poster_signature_query into mac_proc_check_get_cs_info
 marble-poster-cs-info.patch
+# fix(xnu): allow read-only hw.pagesize sysctl for WebKit GPU process
+marble-webkit-gpu-page-size.patch
