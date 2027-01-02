@@ -375,12 +375,24 @@ bool pm8008Init()
     IOSleep(5);
     if (!cam->se5Ready) {
         if (!mapWindow(cam->se5, MARBLE_SE5_BASE, MARBLE_SE5_SIZE)) return false;
-        /* SE5 clocks (same GCC vote MarbleUsb programs) and qup5 pinmux (f1). */
+        /* SE5 clocks (same GCC vote MarbleUsb programs). Preserve firmware
+         * pinmux on GPIO206/207 when already muxed; only program qup5 (f1)
+         * if a pin is still left in plain GPIO mode. */
         update(cam->gcc, MARBLE_GCC_QUPV3_SE5_CLOCKS,
                (1u << 15) | (1u << 9) | (1u << 8) | (1u << 7) | (1u << 6),
                (1u << 15) | (1u << 9) | (1u << 8) | (1u << 7) | (1u << 6));
-        wr(cam->tlmm, kSe5SclGpio * 0x1000u, ((uint32_t)kQuP5Function << 2) | 3u);
-        wr(cam->tlmm, kSe5SdaGpio * 0x1000u, ((uint32_t)kQuP5Function << 2) | 3u);
+        const uint32_t sclCfg = rd(cam->tlmm, kSe5SclGpio * 0x1000u);
+        const uint32_t sdaCfg = rd(cam->tlmm, kSe5SdaGpio * 0x1000u);
+        const uint32_t sclIo = rd(cam->tlmm, kSe5SclGpio * 0x1000u + 4u);
+        const uint32_t sdaIo = rd(cam->tlmm, kSe5SdaGpio * 0x1000u + 4u);
+        IOLog("MarbleCamera: SE5 pre-mux gpio206=0x%x/%u gpio207=0x%x/%u gpio11=0x%x/%u\n",
+              sclCfg, sclIo & 1u, sdaCfg, sdaIo & 1u,
+              rd(cam->tlmm, kPm8008EnableGpio * 0x1000u),
+              rd(cam->tlmm, kPm8008EnableGpio * 0x1000u + 4u) & 1u);
+        if (((sclCfg >> 2) & 0xfu) == 0u)
+            wr(cam->tlmm, kSe5SclGpio * 0x1000u, ((uint32_t)kQuP5Function << 2) | 3u);
+        if (((sdaCfg >> 2) & 0xfu) == 0u)
+            wr(cam->tlmm, kSe5SdaGpio * 0x1000u, ((uint32_t)kQuP5Function << 2) | 3u);
         GeniIo io = {se5Read, se5Write, nullptr};
         uint32_t config = 0;
         if (geni_i2c_prepare(&cam->se5Bus, &io, MARBLE_PM8008_ADDR_LDO, &config) != 0) {
@@ -391,11 +403,19 @@ bool pm8008Init()
     }
     cam->pm8008Io = {nullptr, pm8008Write, pm8008Read, pm8008Delay};
     marble_camera_pm8008_init(&cam->pm8008, &cam->pm8008Io);
-    uint8_t rev[4] = {};
-    if (pm8008Read(nullptr, MARBLE_PM8008_ADDR_CHIP, MARBLE_PM8008_REG_REVID, rev, 4) == 0)
-        IOLog("MarbleCamera: pm8008j revid=%02x.%02x.%02x.%02x\n", rev[0], rev[1], rev[2], rev[3]);
-    else
-        IOLog("MarbleCamera: pm8008j revid read failed\n");
+    static const uint8_t probeAddrs[] = {0x4fu, 0x08u, 0x0cu};
+    for (uint8_t addr : probeAddrs) {
+        uint8_t b = 0;
+        const uint16_t reg = addr == 0x4fu ? 0x0800u : MARBLE_PM8008_REG_REVID;
+        const uint8_t cmdLen = addr == 0x4fu ? 1u : 2u;
+        const uint8_t cmd[2] = {addr == 0x4fu ? (uint8_t)0x08u : (uint8_t)(reg >> 8),
+                                (uint8_t)(reg & 0xffu)};
+        cam->se5Bus.address = addr;
+        int rc = geni_i2c_start_read_bytes(&cam->se5Bus, cmd, cmdLen, 1u);
+        if (!rc) rc = se5Transaction();
+        if (!rc) b = (uint8_t)(cam->se5Bus.rx & 0xffu);
+        IOLog("MarbleCamera: SE5 probe addr=0x%02x rc=%d val=0x%02x\n", addr, rc, b);
+    }
     return true;
 }
 int mclkSet(void *, uint8_t index, uint32_t hz, bool on)
