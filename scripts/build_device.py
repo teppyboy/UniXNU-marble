@@ -365,6 +365,14 @@ def configure_jobs(data, bluetooth=False):
         key = '/System/Library/LaunchDaemons/com.apple.BlueTool.plist'
         if key in jobs and jobs.pop(key).get('Label') != 'com.apple.BlueTool':
             raise ValueError(key)
+    # 24C101 ships servicesintelligenced with a debug /tmp log path under mobile,
+    # causing xpcproxy to fail opening stderr and exit 78 (0x4e00) every 10s.
+    si_key = '/System/Library/LaunchDaemons/com.apple.servicesintelligenced.plist'
+    if si_key in jobs:
+        si_job = jobs[si_key]
+        for field in ('StandardErrorPath', 'StandardOutPath'):
+            if si_job.get(field) == '/tmp/servicesintelligenced.log':
+                si_job[field] = '/dev/null'
     return cache
 
 

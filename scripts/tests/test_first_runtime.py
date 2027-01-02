@@ -92,6 +92,20 @@ class BoardJobs(unittest.TestCase):
                 self.assertRaises(KeyError):
             build.configure_jobs(plistlib.dumps(jobs))
 
+    def test_servicesintelligenced_debug_stdio_redirected_to_dev_null(self):
+        stock = stock_jobs()
+        stock['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.servicesintelligenced.plist'] = {
+            'Label': 'com.apple.servicesintelligenced',
+            'UserName': 'mobile',
+            'StandardErrorPath': '/tmp/servicesintelligenced.log',
+            'StandardOutPath': '/tmp/servicesintelligenced.log',
+        }
+        with patch.object(build, 'stock_launchd', return_value=stock):
+            cache = build.configure_jobs(plistlib.dumps(board_jobs()))
+        si = cache['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.servicesintelligenced.plist']
+        self.assertEqual(si['StandardErrorPath'], '/dev/null')
+        self.assertEqual(si['StandardOutPath'], '/dev/null')
+
 
 class FirstRuntime(unittest.TestCase):
     def test_unsigned_macho_finds_only_unsigned_board_binaries(self):
