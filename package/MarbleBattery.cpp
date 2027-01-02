@@ -1001,8 +1001,9 @@ public:
             loop->addEventSource(authTimer) != kIOReturnSuccess ||
             loop->addEventSource(ucsiTimer) != kIOReturnSuccess)
             return false;
-        unsigned hudArg = 0;
-        hudFastPoll = PE_parse_boot_argn("marble-hud", &hudArg, sizeof(hudArg)) && hudArg == 1;
+        unsigned hudArg = 1;
+        PE_parse_boot_argn("marble-hud", &hudArg, sizeof(hudArg));
+        hudFastPoll = hudArg == 1;
         if (hudFastPoll) {
             hudPowerTimer = IOTimerEventSource::timerEventSource(this, &MarbleBattery::hudPowerAction);
             if (!hudPowerTimer || loop->addEventSource(hudPowerTimer) != kIOReturnSuccess) {

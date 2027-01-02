@@ -81,9 +81,10 @@ static int refreshDisplayCache(proc_t process, user_addr_t scratch, int force)
     unsigned refresh = 0;
     if (!force && (!PE_parse_boot_argn("marble-refresh-display-cache", &refresh, sizeof(refresh)) || refresh != 1))
         return 0;
-    unsigned scale = 0;
-    if (!PE_parse_boot_argn("marble-display-scale", &scale, sizeof(scale)) || !scale) return 0;
-    unsigned identity = 0;
+    unsigned scale = 3;
+    PE_parse_boot_argn("marble-display-scale", &scale, sizeof(scale));
+    if (!scale) return 0;
+    unsigned identity = 1601;
     PE_parse_boot_argn("marble-ui-identity", &identity, sizeof(identity));
     static const char *paths[] = {
         "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
@@ -105,8 +106,8 @@ static int refreshDisplayCache(proc_t process, user_addr_t scratch, int force)
 
 static int migrateNativeDisplay(proc_t process, user_addr_t scratch)
 {
-    unsigned identity = 0;
-    unsigned scale = 2;
+    unsigned identity = 1601;
+    unsigned scale = 3;
     PE_parse_boot_argn("marble-ui-identity", &identity, sizeof(identity));
     PE_parse_boot_argn("marble-display-scale", &scale, sizeof(scale));
     const char *marker = "/private/var/db/marble-display-d83-1179x2556-v3";
@@ -171,8 +172,9 @@ int native_marble_setup_policy(proc_t process, user_addr_t scratch)
     int display_error = migrateNativeDisplay(process, scratch);
     if (!display_error) display_error = refreshDisplayCache(process, scratch, 0);
     if (display_error) return display_error;
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("marble-skip-setup", &enabled, sizeof(enabled)) || enabled != 1) return 0;
+    unsigned enabled = 1;
+    PE_parse_boot_argn("marble-skip-setup", &enabled, sizeof(enabled));
+    if (enabled != 1) return 0;
     const char *marker = "/private/var/db/marble-setup-complete";
     int error = exists(marker);
     if (!error) { marble_setup_policy_status = 0; return 0; }

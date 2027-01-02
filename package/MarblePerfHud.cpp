@@ -735,7 +735,7 @@ extern "C" bool marble_hud_detach_layer(volatile uint32_t *mdp) {
 }
 
 extern "C" void native_marble_hud_start(void) {
-    unsigned enabled = 0;
+    unsigned enabled = 1;
     PE_parse_boot_argn("marble-hud", &enabled, sizeof(enabled));
     if (enabled != 1) return;
     unsigned x = 24, y = 172;

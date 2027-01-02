@@ -21,11 +21,12 @@ static uint32_t refusedOpens, openedClients, clientCalls;
 
 extern "C" void native_keyevents_open_refused(void) { refusedOpens++; }
 extern "C" bool native_aks_state_enabled(void) {
-    unsigned enabled = 0;
-    return PE_parse_boot_argn("sheng-aks", &enabled, sizeof(enabled)) && enabled == 1;
+    unsigned enabled = 1;
+    PE_parse_boot_argn("sheng-aks", &enabled, sizeof(enabled));
+    return enabled == 1;
 }
 extern "C" uint32_t native_aks_lock_state(void) {
-    unsigned state = 0;
+    unsigned state = 3;
     PE_parse_boot_argn("sheng-aks-sls", &state, sizeof(state));
     if (state > 7) state = 0;
     if (state == 0) return 0;
@@ -57,8 +58,9 @@ extern "C" void native_keyevents_report(char *out, unsigned size) {
 }
 
 extern "C" void native_keyevents_start(void) {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1) return;
+    unsigned enabled = 1;
+    PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled));
+    if (enabled != 1) return;
     if (!native_root_block_has_data()) panic("RootStage: KeyStoreEvents Data volume unavailable");
     const OSSymbol *name = OSSymbol::withCString("AppleKeyStore");
     bool present = name && OSMetaClass::getMetaClassWithName(name);

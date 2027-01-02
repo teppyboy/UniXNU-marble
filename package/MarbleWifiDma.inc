@@ -18,8 +18,9 @@ extern "C" void marble_wifi_dma_capture(void) {
     native_marble_wifi_fault[7]=read32(gWifiSmmu,0x54);
 }
 static void marbleWifiDma(const uint32_t report[3]) {
-    unsigned requested=0;
-    if (!PE_parse_boot_argn("marble-wifi",&requested,sizeof(requested)) || requested<3) return;
+    unsigned requested=4;
+    PE_parse_boot_argn("marble-wifi",&requested,sizeof(requested));
+    if (requested<3) return;
     static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
     uint32_t extraReport[3] = { 0, 0, 0 };
     smmuBypassStream (0x1c01, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20);

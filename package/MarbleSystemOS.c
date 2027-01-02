@@ -210,8 +210,9 @@ volatile unsigned marble_app_union_visible;
 
 static vnode_t captureStagedAppsRoot(void)
 {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) return NULLVP;
+    unsigned enabled = 1;
+    PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled));
+    if (enabled != 1) return NULLVP;
     vnode_t node = NULLVP;
     if (vnode_lookup("/private/var/staged_system_apps", 0, &node, vfs_context_current())) return NULLVP;
     int error = vnode_ref(node);
@@ -221,8 +222,9 @@ static vnode_t captureStagedAppsRoot(void)
 
 static void publishSystemApps(proc_t process, user_addr_t scratch, vnode_t staged_root)
 {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) return;
+    unsigned enabled = 1;
+    PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled));
+    if (enabled != 1) return;
     struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
                                 .flags = MNT_RDONLY | MNT_UNION, .data = scratch + 0x200};
     int error = staged_root ? 0 : ENOENT;

@@ -329,8 +329,9 @@ extern "C" int marble_wcn_xo_latch(unsigned radio, volatile unsigned int *tlmm,
     return 0;
 }
 extern "C" void marble_wifi_start(void) {
-    unsigned stage=0;
-    if (!PE_parse_boot_argn("marble-wifi",&stage,sizeof(stage)) || stage<1 || stage>4) return;
+    unsigned stage=4;
+    PE_parse_boot_argn("marble-wifi",&stage,sizeof(stage));
+    if (stage<1 || stage>4) return;
     if (native_marble_wifi_stats[23]) return;
     native_marble_wifi_stats[23]=stage;
     thread_t thread=THREAD_NULL;
