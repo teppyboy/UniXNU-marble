@@ -6,8 +6,25 @@ import subprocess
 from target import BUILD, DEVICE, INPUTS, IOS_TARGET, PAGE_SIZE, digest
 
 
-def install_ssh(files, cache, hashes):
+def _sign_runtime_binary(path, identifier):
+    """Sign a root launchd runtime binary with no-container access.
+
+    Both dropbear and the root shell it execs live in /usr/libexec and are
+    started outside any app container; the same entitlement is used by the
+    Wi-Fi supplicant (scripts/marble_wifi_userspace.py).
+    """
     from marble_native_metal import sign_binary
+    entitlements = path.with_name(path.name + '.entitlements')
+    entitlements.write_bytes(plistlib.dumps(
+        {'com.apple.private.security.no-container': True}))
+    try:
+        return sign_binary(path, identifier, pagesize=PAGE_SIZE,
+                           entitlements=entitlements)
+    finally:
+        entitlements.unlink(missing_ok=True)
+
+
+def install_ssh(files, cache, hashes):
     source = INPUTS / 'ssh'
     public = source / 'id_ed25519.pub'
     if not public.is_file():
@@ -29,7 +46,8 @@ def install_ssh(files, cache, hashes):
         build.parent.mkdir(exist_ok=True)
         subprocess.run(['bash', builder, build, *archives], check=True)
     for name, path in programs.items():
-        hashes.add(bytes.fromhex(sign_binary(path, 'org.unixnu.' + name, pagesize=PAGE_SIZE)))
+        hashes.add(bytes.fromhex(
+            _sign_runtime_binary(path, 'org.unixnu.' + name)))
         files['bin/' + name] = (0o755, path.read_bytes())
     files['bin/marble-ssh-keys/authorized_keys'] = (0o600, (key + '\n').encode())
     label = 'org.unixnu.marble.ssh'
