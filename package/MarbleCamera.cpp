@@ -34,7 +34,9 @@ constexpr uint64_t kTlmmGpioSize = 0x00100000;
 constexpr uint8_t kPm8008EnableGpio = 11;   /* pm8008j_active */
 constexpr uint8_t kSe5SclGpio = 206;        /* qupv3_se5_i2c_active */
 constexpr uint8_t kSe5SdaGpio = 207;
-constexpr uint8_t kQuP5Function = 96;       /* pinctrl-sm8450 qup5 */
+constexpr uint8_t kQuP5Function = 1;        /* PINGROUP(206/207, qup5, ...) f1 */
+constexpr uint8_t kCamMclkFunction = 1;     /* PINGROUP(100..105, cam_mclk, ...) f1 */
+constexpr uint8_t kCciI2cFunction = 1;      /* PINGROUP(110..113, cci_i2c, ...) f1 */
 
 struct Window {
     IOMemoryMap *map;
@@ -332,6 +334,8 @@ int se5Transaction()
             const int result = geni_i2c_poll(&cam->se5Bus);
             if (result == GeniDone) return 0;
             if (result == GeniFailed) {
+                IOLog("MarbleCamera: SE5 I2C failed addr=0x%02x err=%d status=0x%x\n",
+                      cam->se5Bus.address, cam->se5Bus.error, cam->se5Bus.error_status);
                 geni_i2c_recover(&cam->se5Bus, se5Delay);
                 return -1;
             }
@@ -365,12 +369,13 @@ int pm8008Read(void *, uint8_t addr, uint16_t reg, uint8_t *data, uint8_t len)
 void pm8008Delay(void *, unsigned us) { se5Delay(us); }
 bool pm8008Init()
 {
-    /* pm8008j_active: TLMM GPIO11 output high. */
+    /* pm8008j_active: TLMM GPIO11 output high, then wait for internal I2C boot. */
     wr(cam->tlmm, kPm8008EnableGpio * 0x1000u, 1u << 9);
     wr(cam->tlmm, kPm8008EnableGpio * 0x1000u + 4u, 2u);
+    IOSleep(5);
     if (!cam->se5Ready) {
         if (!mapWindow(cam->se5, MARBLE_SE5_BASE, MARBLE_SE5_SIZE)) return false;
-        /* SE5 clocks (same GCC vote MarbleUsb programs) and qup5 pinmux. */
+        /* SE5 clocks (same GCC vote MarbleUsb programs) and qup5 pinmux (f1). */
         update(cam->gcc, MARBLE_GCC_QUPV3_SE5_CLOCKS,
                (1u << 15) | (1u << 9) | (1u << 8) | (1u << 7) | (1u << 6),
                (1u << 15) | (1u << 9) | (1u << 8) | (1u << 7) | (1u << 6));
@@ -386,6 +391,11 @@ bool pm8008Init()
     }
     cam->pm8008Io = {nullptr, pm8008Write, pm8008Read, pm8008Delay};
     marble_camera_pm8008_init(&cam->pm8008, &cam->pm8008Io);
+    uint8_t rev[4] = {};
+    if (pm8008Read(nullptr, MARBLE_PM8008_ADDR_CHIP, MARBLE_PM8008_REG_REVID, rev, 4) == 0)
+        IOLog("MarbleCamera: pm8008j revid=%02x.%02x.%02x.%02x\n", rev[0], rev[1], rev[2], rev[3]);
+    else
+        IOLog("MarbleCamera: pm8008j revid read failed\n");
     return true;
 }
 int mclkSet(void *, uint8_t index, uint32_t hz, bool on)
@@ -413,8 +423,8 @@ int pinmuxSet(void *, uint8_t gpio, uint8_t function)
 {
     if (gpio > 209u) return -1;
     if (function == 1u) {
-        /* cam_mclk is TLMM function index 5 (pinctrl-sm8450.c), 4 mA, no pull. */
-        wr(cam->tlmm, gpio * 0x1000u, (5u << 2) | (1u << 6));
+        /* cam_mclk is TLMM PINGROUP f1 (pinctrl-sm8450.c), 4 mA, no pull. */
+        wr(cam->tlmm, gpio * 0x1000u, ((uint32_t)kCamMclkFunction << 2) | (1u << 6));
     } else {
         /* gpio mode, no pull, 2 mA, output enabled. */
         wr(cam->tlmm, gpio * 0x1000u, 1u << 9);
@@ -444,9 +454,9 @@ void cciDelay(void *, unsigned us) { IODelay(us); }
 
 bool cciPins()
 {
-    /* CCI0 GPIO110/111, CCI1 GPIO112/113: function cci_i2c=7, pull-up, 2 mA. */
+    /* CCI0 GPIO110/111, CCI1 GPIO112/113: cci_i2c is TLMM PINGROUP f1, pull-up, 2 mA. */
     for (unsigned gpio = 110; gpio <= 113; ++gpio)
-        wr(cam->tlmm, gpio * 0x1000u, (7u << 2) | 3u);
+        wr(cam->tlmm, gpio * 0x1000u, ((uint32_t)kCciI2cFunction << 2) | 3u);
     return true;
 }
 
