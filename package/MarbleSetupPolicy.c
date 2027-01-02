@@ -6,6 +6,7 @@
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <pexpert/pexpert.h>
+extern void IOLog(const char *, ...);
 
 int native_marble_setup_policy(proc_t, user_addr_t);
 volatile int marble_setup_policy_status = -1;
@@ -98,7 +99,7 @@ static int refreshDisplayCache(proc_t process, user_addr_t scratch, int force)
         int error = exists(paths[i]);
         if (error == ENOENT) continue;
         if (!error) error = move(process, scratch, paths[i], backup);
-        printf("MarbleDisplay: scale=%u cache=%s status=%d\n", scale, paths[i], error);
+        IOLog("MarbleDisplay: scale=%u cache=%s status=%d\n", scale, paths[i], error);
         if (error) return error;
     }
     return 0;
@@ -150,7 +151,7 @@ static int migrateNativeDisplay(proc_t process, user_addr_t scratch)
     error = fsync(process, &sync, &result);
     struct close_args close_request = {.fd = fd};
     int close_error = sys_close(process, &close_request, &result);
-    printf("MarbleDisplay: id=%u scale=%u migration=%d/%d\n", identity, scale, error, close_error);
+    IOLog("MarbleDisplay: id=%u scale=%u migration=%d/%d\n", identity, scale, error, close_error);
     return error ? error : close_error;
 }
 
@@ -197,7 +198,7 @@ int native_marble_setup_policy(proc_t process, user_addr_t scratch)
     };
     for (unsigned i = 0; i < sizeof(preferences) / sizeof(preferences[0]); ++i) {
         error = writePreference(process, scratch, preferences[i].name, preferences[i].body);
-        printf("MarbleSetup: %s status=%d\n", preferences[i].name, error);
+        IOLog("MarbleSetup: %s status=%d\n", preferences[i].name, error);
         if (error) { marble_setup_policy_status = error; return error; }
     }
     error = copyout(marker, scratch, strlen(marker) + 1);

@@ -8,6 +8,7 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
+extern void IOLog(const char *, ...);
 
 static const char policy_head[] =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -87,7 +88,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  int sw_files=&vm_num_swap_files?vm_num_swap_files:-1;
  uint32_t frozen=&memorystatus_frozen_count?memorystatus_frozen_count:0;
  uint64_t thaw=&memorystatus_thaw_count_since_boot?memorystatus_thaw_count_since_boot:0;
- printf("marble-freezer: vm_dir=%d vm_comp=%u freeze=%d swap=%d frozen=%u thaw=%llu\n",
+ IOLog("marble-freezer: vm_dir=%d vm_comp=%u freeze=%d swap=%d frozen=%u thaw=%llu\n",
         vm_err,comp_mode,frz_en,sw_files,frozen,(unsigned long long)thaw);
  PE_parse_boot_argn("sheng-disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("sheng-disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;
@@ -174,6 +175,6 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   }
  }
  sheng_watchdog_policy_status=error;
- printf("RootStage launch policy status=%d watchdog=%d jobs=%s\n",error,enabled==1,jobs);
+ IOLog("RootStage launch policy status=%d watchdog=%d jobs=%s\n",error,enabled==1,jobs);
  return error;
 }
