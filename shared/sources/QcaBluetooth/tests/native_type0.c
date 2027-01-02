@@ -151,6 +151,33 @@ int main(int argc, char **argv)
     publish();
     assert(!observed.submit_calls && observed.advances == 1 && observed.status == 0);
     assert(!state()->ext_adv && !state()->ext_scan && !state()->phy_2m);
+    assert(!observed.ext_adv && !observed.scan_hci && !observed.connection && !observed.count);
+    consistent(); ++cases;
+
+    /* WCN6855 extended scan commands present select the extended scan HCI path. */
+    reset(FULL_FEATURES, true);
+    publish();
+    assert(observed.submit_calls == 1 && observed.advances == 0);
+    response(0, 6);
+    assert(state()->ext_scan && observed.scan_hci && !observed.scan);
+    consistent(); ++cases;
+
+    /* Missing 0x2041/0x2042 keeps legacy scan commands selected. */
+    reset(FULL_FEATURES, true);
+    support(0x2041, false);
+    support(0x2042, false);
+    publish();
+    assert(observed.submit_calls == 1);
+    response(0, 6);
+    assert(!state()->ext_scan && !observed.scan_hci && !observed.scan);
+    consistent(); ++cases;
+
+    /* Advertising-set query is submitted only when extended advertising is supported. */
+    reset(FULL_FEATURES, true);
+    support(0x2035, false);
+    publish();
+    assert(!observed.submit_calls && observed.advances == 1 && !state()->ext_adv);
+    assert(!observed.ext_adv);
     consistent(); ++cases;
 
     for (unsigned kind = 0; kind < 2; ++kind) {

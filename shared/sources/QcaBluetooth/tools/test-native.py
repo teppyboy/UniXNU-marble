@@ -3,6 +3,7 @@
 """Execute the native routing and capability patches against an external original bluetoothd."""
 import argparse
 import hashlib
+import importlib
 import json
 import struct
 from pathlib import Path
@@ -12,7 +13,8 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn.arm64_const import (UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X8,
     UC_ARM64_REG_X9, UC_ARM64_REG_X19, UC_ARM64_REG_X20, UC_ARM64_REG_X29,
     UC_ARM64_REG_X30, UC_ARM64_REG_PC, UC_ARM64_REG_SP)
-import native_ios27 as n
+n = None
+module_file = None
 
 STACK = 0x20000000
 STACK_BYTES = 0x10000
@@ -41,6 +43,7 @@ class Machine:
         self.indirect_calls = []
         self.publish_calls = []
         self.prepare_calls = []
+        self.submit_calls = []
         self.mock_publish = STACK + 0x8000
         self.mock_prepare = STACK + 0x8100
         self.write(n.NATIVE_STATE, struct.pack('<QQ', self.mock_publish, self.mock_prepare))
@@ -51,14 +54,27 @@ class Machine:
             uc.emu_stop()
             return
         self.visited.append(address - self.slide)
-        if address == self.mock_publish:
+        if address == n.COMMAND_SUBMIT + self.slide:
+            w0 = uc.reg_read(UC_ARM64_REG_X0)
+            x1 = uc.reg_read(UC_ARM64_REG_X1)
+            sp = uc.reg_read(UC_ARM64_REG_SP)
+            entry = dict(desc=w0, callback=x1)
+            if w0 == n.SET_RANDOM_ADDRESS:
+                pointer = struct.unpack('<Q', bytes(uc.mem_read(sp, 8)))[0]
+                entry['pointer'] = pointer
+                entry['address'] = bytes(uc.mem_read(pointer, 6))
+            else:
+                entry['params'] = bytes(uc.mem_read(sp, 24))
+            self.submit_calls.append(entry)
+            uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
+        elif address == self.mock_publish:
             self.publish_calls.append(struct.unpack('<IIQ', self.read(n.NATIVE_STATE + 64, 16)))
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
         elif address == self.mock_prepare:
             self.prepare_calls.append(uc.reg_read(UC_ARM64_REG_X0))
             uc.reg_write(UC_ARM64_REG_X0, 0xdeadbeef)
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
-        elif address == 0x10000d938 + self.slide:
+        elif address == getattr(n, 'VARIANT_STUB', 0x10000d938) + self.slide:
             uc.reg_write(UC_ARM64_REG_X0, 0)
             uc.reg_write(UC_ARM64_REG_PC, uc.reg_read(UC_ARM64_REG_X30))
         elif address == n.BZERO + self.slide:
@@ -117,8 +133,10 @@ def check(image):
     slots = image.capability_slots()
     assert len(slots) == 11
     assert all(v['address_diversity'] for v in slots.values())
-    assert slots['periodic_sync']['target'] == '0x1004a5c2c'
-    assert slots['adv_sets']['target'] == '0x1004c6234'
+    expected_targets = getattr(n, 'EXPECTED_SLOT_TARGETS',
+                               dict(periodic_sync='0x1004a5c2c', adv_sets='0x1004c6234'))
+    for name, target in expected_targets.items():
+        assert slots[name]['target'] == target
     cases = 0
     for slide in (0, 0x5a000000):
         # Check both newly accepted zero and every registration boundary. Native
@@ -165,7 +183,7 @@ def check(image):
             m = Machine(image, slide)
             m.uc.reg_write(UC_ARM64_REG_X0, chip)
             m.uc.reg_write(UC_ARM64_REG_X1, CONTEXT)
-            m.run(n.VENDOR_INIT, (0x100377b84,))
+            m.run(n.VENDOR_INIT, (getattr(n, 'VENDOR_INIT_SITE', 0x100377b80) + 4,))
             assert m.uc.reg_read(UC_ARM64_REG_X8) == chip - 1
             assert m.uc.reg_read(UC_ARM64_REG_X0) == chip
             assert not m.bzero_calls
@@ -184,9 +202,10 @@ def check(image):
                     assert m.uc.reg_read(UC_ARM64_REG_SP) == m.initial_sp and m.pac == 0
                 cases += 1
 
+        support_byte = image.descriptor(0x0c5b)[1] >> 8
         for byte in (0, 1, 7, 8, 0xff):
             m = Machine(image, slide)
-            m.write(n.SUPPORT_TABLE + 18, bytes([byte]))
+            m.write(n.SUPPORT_TABLE + support_byte, bytes([byte]))
             m.write(n.CHAIN_CONTEXT, struct.pack('<Q', CONTEXT))
             m.run(n.OPTIONAL_STEP, (n.OPTIONAL_STEP + 8,))
             if byte & 8:
@@ -196,6 +215,32 @@ def check(image):
                 assert m.uc.reg_read(UC_ARM64_REG_SP) == m.initial_sp
                 assert m.next_calls == [CONTEXT] and m.pac == 0
             cases += 1
+
+        for desc in (0xac, 0xd8):
+            for has_address in (True, False):
+                m = Machine(image, slide)
+                m.write(n.ADDRESS_INDEX, bytes([0]))
+                m.write(n.ADDRESS_ENTRIES, bytes([1 if has_address else 0]) + bytes(range(1, 7)))
+                sp = m.uc.reg_read(UC_ARM64_REG_SP)
+                m.uc.mem_write(sp, bytes([0x11]) * 24)
+                m.uc.reg_write(UC_ARM64_REG_X0, desc)
+                m.uc.reg_write(UC_ARM64_REG_X1, 0x1234)
+                m.run(n.SCAN_ENABLE_SUBMIT, (n.SCAN_ENABLE_RETURN,))
+                if has_address:
+                    assert len(m.submit_calls) == 2
+                    first, second = m.submit_calls
+                    assert first['desc'] == n.SET_RANDOM_ADDRESS and first['callback'] == 0
+                    assert first['pointer'] == n.ADDRESS_ENTRIES + 1 + slide
+                    assert first['address'] == bytes(range(1, 7))
+                    assert second['desc'] == desc and second['callback'] == 0x1234
+                    assert second['params'][:24] == bytes([0x11]) * 24
+                else:
+                    assert len(m.submit_calls) == 1
+                    only = m.submit_calls[0]
+                    assert only['desc'] == desc and only['callback'] == 0x1234
+                    assert only['params'][:24] == bytes([0x11]) * 24
+                assert m.uc.reg_read(UC_ARM64_REG_SP) == m.initial_sp
+                cases += 1
 
         for transport in (0, 1, 2, 3, 11):
             m = Machine(image, slide)
@@ -209,11 +254,12 @@ def check(image):
             assert m.uc.reg_read(UC_ARM64_REG_SP) == m.initial_sp and m.pac == 0
             cases += 1
 
-        for binding, destination in (
-                ('SET_EXT_ADV', 0x100c313f0), ('SET_SPEC_ADV', 0x100c313a9),
-                ('SET_ADV_HANDLES', 0x100c2c4b0), ('SET_ENH_CONNECTION', 0x100c3225a),
-                ('SET_EXT_SCAN', 0x100c37f85), ('SET_EXT_SCAN_HCI', 0x100c37f87), ('SET_CODED_SCAN', 0x100c37f81),
-                ('SET_PERIODIC_ADV', 0x100c32120), ('SET_PERIODIC_SYNC', 0x100c263b0)):
+        setter_destinations = getattr(n, 'SETTER_DESTINATIONS', dict(
+                SET_EXT_ADV=0x100c313f0, SET_SPEC_ADV=0x100c313a9,
+                SET_ADV_HANDLES=0x100c2c4b0, SET_ENH_CONNECTION=0x100c3225a,
+                SET_EXT_SCAN=0x100c37f85, SET_EXT_SCAN_HCI=0x100c37f87, SET_CODED_SCAN=0x100c37f81,
+                SET_PERIODIC_ADV=0x100c32120, SET_PERIODIC_SYNC=0x100c263b0))
+        for binding, destination in setter_destinations.items():
             for value in (0, 6 if binding == 'SET_ADV_HANDLES' else 1):
                 m = Machine(image, slide)
                 m.write(destination, b'\xa5')
@@ -236,7 +282,9 @@ def check(image):
             assert n.BASE + (raw & 0xffffffff) == getter
             cases += 1
 
-        for kind, entry in enumerate((0x10032a91c, 0x10032a784)):
+        feature_callbacks = getattr(n, 'FEATURE_CALLBACKS',
+                ((0, 0x10032a91c, 0, 0, 1), (1, 0x10032a784, 0, 0, 2)))
+        for kind, entry, *_ in feature_callbacks:
             for status, parameters in ((0, STACK + 0x100), (0x12, STACK + 0x100), (0, 0)):
                 m = Machine(image, slide)
                 features = (1 << 12) | (1 << 11) | (1 << 8)
@@ -285,6 +333,8 @@ def check(image):
     assert image.word(n.HOST_FLOW_UNSUPPORTED) == 0xd503201f
     assert n.struct.unpack_from('<HH', image.data, image.offset(n.DESCRIPTORS + n.SET_RANDOM_ADDRESS * 24) + 2)[0] == 0x2005
     assert image.word(n.ADDRESS_REFRESH) >> 26 == 5
+    assert image.word(n.SCAN_ENABLE_SUBMIT) >> 26 == 5
+    assert 'scan_enable_guard' in image.entries
     assert image.word(n.ADV_ADDRESS_CACHED) == 0xd503201f
     assert image.word(n.ADDRESS_FALLBACK) == n.branch(n.ADDRESS_FALLBACK, n.ADDRESS_FINISH)
     cases += 1
@@ -298,16 +348,21 @@ def check(image):
 
 
 def main():
+    global n, module_file
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
     parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parents[1] / 'out/native-test')
+    parser.add_argument('--os', choices=('ios27', 'ios27-24c101', 'macos27'), default='ios27')
     args = parser.parse_args()
+    modules = {'ios27': 'native_ios27', 'ios27-24c101': 'native_ios27_24c101', 'macos27': 'native_macos27'}
+    n = importlib.import_module(modules[args.os])
+    module_file = Path(n.__file__).resolve()
     image = n.NativeImage(args.image).vendor_routing().volatile_root_keys().h4_shutdown().capability_adapter()
     cases = check(image)
     with TemporaryDirectory() as directory:
         wrong = Path(directory) / 'bluetoothd'
         bad = bytearray(image.original)
-        bad[0x50a9dc] ^= 1
+        bad[0x100] ^= 1
         wrong.write_bytes(bad)
         try:
             n.NativeImage(wrong)
@@ -316,7 +371,9 @@ def main():
         else:
             raise AssertionError('accepted a changed target')
     args.output.mkdir(parents=True, exist_ok=True)
-    report = dict(passed=True, cases=cases, input_sha256=hashlib.sha256(image.original).hexdigest(),
+    report = dict(passed=True, cases=cases, os=args.os,
+                  module_sha256=hashlib.sha256(module_file.read_bytes()).hexdigest(),
+                  input_sha256=hashlib.sha256(image.original).hexdigest(),
                   simulated='actual original and patched AArch64 instructions at two ASLR slides',
                   pointer_authentication='PAC operations modeled without target keys', hardware_verified=False)
     (args.output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')

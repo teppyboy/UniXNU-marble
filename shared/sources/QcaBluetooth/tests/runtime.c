@@ -373,4 +373,47 @@ static void refused_write(void){
     qbt_get_stats(f->q,&stats);assert(stats.tx_refused==5);
     destroy(f);free(f);
 }
-int main(void){initialization();tlv_error_prompt();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
+static void send_command(struct fixture *f, const uint8_t *command, size_t length) {
+    for (size_t i = 0; i < length; i++) assert(!qbt_transmit(f->q, command + i, 1));
+    drive(f, 30);
+}
+/* Legacy 0x200b/0x200c scan state mirrors the extended 0x2041/0x2042 rewrites. */
+static void scan_state(void) {
+    struct fixture *f = calloc(1, sizeof(*f));
+    make(f, 3); assert(!boot(f)); qbt_set_service(f->q, true);
+    f->q->ops.controller_family = QBT_WCN6855;
+
+    f->q->classic_inquiry_active = true;
+    const uint8_t legacy_params[] = {1, 0x0b, 0x20, 7, 0, 0x10, 0, 0x10, 0, 0, 0};
+    send_command(f, legacy_params, sizeof(legacy_params));
+    assert(f->tx_frame[0] == 1 && f->tx_frame[1] == 0x0b && f->tx_frame[2] == 0x20);
+    assert(f->tx_frame[4] == 1);  /* passive scan upgraded for foreground discovery */
+    assert(f->q->scan_active && !f->q->scan_params_pending);
+
+    const uint8_t legacy_enable[] = {1, 0x0c, 0x20, 2, 1, 1};
+    send_command(f, legacy_enable, sizeof(legacy_enable));
+    assert(f->tx_frame[4] == 1 && f->tx_frame[5] == 0);  /* duplicate filter aged */
+
+    f->q->classic_inquiry_active = false;
+    const uint8_t passive_params[] = {1, 0x0b, 0x20, 7, 0, 0x10, 0, 0x10, 0, 0, 0};
+    send_command(f, passive_params, sizeof(passive_params));
+    assert(f->tx_frame[4] == 0);
+    assert(!f->q->scan_active && !f->q->scan_params_pending);
+    const uint8_t passive_enable[] = {1, 0x0c, 0x20, 2, 1, 1};
+    send_command(f, passive_enable, sizeof(passive_enable));
+    assert(f->tx_frame[5] == 1);  /* passive filtering preserved */
+
+    f->q->classic_inquiry_active = true;
+    const uint8_t ext_params[] = {1, 0x41, 0x20, 8, 0, 0, 1, 0, 0x10, 0, 0x10, 0};
+    send_command(f, ext_params, sizeof(ext_params));
+    assert(f->tx_frame[7] == 1);
+    assert(f->q->scan_active && !f->q->scan_params_pending);
+    const uint8_t ext_enable[] = {1, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0};
+    send_command(f, ext_enable, sizeof(ext_enable));
+    assert(f->tx_frame[4] == 1 && f->tx_frame[5] == 0);
+
+    qbt_set_service(f->q, false);
+    assert(!f->q->scan_active && !f->q->scan_params_pending && !f->q->scan_pending_active);
+    destroy(f); free(f);
+}
+int main(void){initialization();scan_state();tlv_error_prompt();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes, legacy/extended scan state and bounded discovery trace callbacks");}
