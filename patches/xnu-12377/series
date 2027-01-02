@@ -46,3 +46,5 @@ marble-poster-cs-info.patch
 marble-webkit-gpu-page-size.patch
 # fix(xnu): allow VideoToolbox user client past sandbox kobject filter
 marble-vt-kobj-grant.patch
+# fix(xnu): authorize same-user persistent Metal shader cache directory
+marble-metal-cache-access.patch
