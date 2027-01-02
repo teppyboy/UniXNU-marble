@@ -60,6 +60,36 @@ bool waitBits(volatile uint32_t *reg,uint32_t mask,uint32_t value,unsigned ms){
  for(unsigned i=0;i<ms*10;++i){if((*reg&mask)==value)return true;IODelay(100);}
  return (*reg&mask)==value;
 }
+// One event buffer and interrupter; the Linux driver has one as well.
+// 24B119 AppleUSBXDCI parameter block at kXdciParameters: four uint32 words.
+// The ABI profile (profiles/abi/kernel/appleusbxdci.json) pins the instance size
+// 0x2650 and vtable slots but not ivar offsets; the field meanings follow the
+// dwc3 gadget setup the original driver wraps:
+//   [0] event buffer count (one interrupter/event buffer on this board)
+//   [1] GCTL.PWRDNSCALE (bits 19..31), the scale the hardware resets to
+//   [2] dwc3_gadget_setup_nump from GHWPARAMS0/6/7 RAM2 size, clamped to 1..16
+//   [3] 4 KiB setup/TRB allocation parameter (constant, preserved by reset)
+static constexpr uint32_t kXdciParameterEventBuffers = 1u;
+static constexpr uint32_t kXdciParameterSetupUnit = 4u;
+static constexpr uint32_t kXdciMaxNumP = 16u;
+static uint32_t xdciPowerDownScale(uint32_t gctl) { return gctl >> 19; }
+static uint32_t xdciNumP(uint32_t hw0,uint32_t hw6,uint32_t hw7) {
+    const uint32_t mdwidth = ((hw0 >> 8) & 0xffu) | ((hw6 >> 8) & 3u) << 8;
+    const uint32_t ram2 = hw7 >> 16;
+    uint32_t nump = ram2 * mdwidth / 8 > 40 ? (ram2 * mdwidth / 8 - 40) / 1024 : 1;
+    return nump > kXdciMaxNumP ? kXdciMaxNumP : nump ? nump : 1u;
+}
+static void xdciComputeParameters(uint32_t gctl,uint32_t hw0,uint32_t hw6,uint32_t hw7,uint32_t fields[4]) {
+    fields[0] = kXdciParameterEventBuffers;
+    fields[1] = xdciPowerDownScale(gctl);
+    fields[2] = xdciNumP(hw0,hw6,hw7);
+    fields[3] = kXdciParameterSetupUnit;
+}
+static void xdciUpdateResetParameters(uint32_t gctl,uint32_t hw0,uint32_t hw6,uint32_t hw7,uint32_t fields[4]) {
+    // Reset refreshes only the hardware-derived fields; [0] and [3] belong to XDCI_PARAMETERS.
+    fields[1] = xdciPowerDownScale(gctl);
+    fields[2] = xdciNumP(hw0,hw6,hw7);
+}
 void vbusOverride(bool on){
     auto *hs=gScratch.va+kHsPhyControl;
     auto *ss=gScratch.va+kSsPhyControl;
@@ -84,6 +114,11 @@ void restoreUsbStreams(){
   gSmmu.va[(0x800+4*gSavedStreams[i].index)/4]=gSavedStreams[i].smr;
  barrier();
 }
+void restoreUsbStreamEntry(unsigned index,uint32_t smr,uint32_t s2cr){
+ gSmmu.va[(0xc00+4*index)/4]=s2cr;
+ gSmmu.va[(0x800+4*index)/4]=smr;
+ barrier();
+}
 void readUsbStreams(){
  gSavedCount=0;
  unsigned groups=gSmmu.va[0x20/4]&255;if(groups>128)groups=128;
@@ -103,7 +138,8 @@ void clearSavedUsbStreams(){
 // Normal write-back inner shareable. The bypass bank keeps device attributes and leaves this master non-coherent. No IOMapper:
 // IODMACommand hands the physical address to the core, which the identity map turns back into the same address.
 IOBufferMemoryDescriptor *gSmmuTable;
-unsigned gSmmuBank, gSmmuPages, gSmmuAsid;
+unsigned gSmmuBank, gSmmuPages, gSmmuAsid, gSmmuSlot;
+uint32_t gSmmuSlotSmr, gSmmuSlotS2cr, gSmmuOldCbar, gSmmuOldCba2r;
 constexpr uint32_t kCbSctlr = 0x0, kCbTcr2 = 0x10, kCbTtbr0 = 0x20, kCbTtbr1 = 0x28, kCbTcr = 0x30, kCbMair0 = 0x38, kCbMair1 = 0x3c, kCbFsr = 0x58,
     kCbTlbiAsid = 0x610, kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4;
 bool smmuIdentity() {
@@ -120,9 +156,13 @@ bool smmuIdentity() {
         if(((route>>16)&3)==0)used[(route&127)/64]|=1ull<<((route&127)%64);
     }
     unsigned slot = 0xffffffffu;
+    uint32_t slotSmr = 0, slotS2cr = 0;
     for (unsigned i = 0; i < groups; ++i) {
         const uint32_t smr = gSmmu.va[(0x800 + 4 * i) / 4];
-        if (!(smr & 0x80000000u)) {if (slot == 0xffffffffu) slot = i; continue;}
+        if (!(smr & 0x80000000u)) {
+            if (slot == 0xffffffffu) { slot = i; slotSmr = smr; slotS2cr = gSmmu.va[(0xc00 + 4 * i) / 4]; }
+            continue;
+        }
         const uint32_t s2cr = gSmmu.va[(0xc00 + 4 * i) / 4];
         if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {IOLog("qcom-dwc3: stream already mapped %x %x\n", smr, s2cr); return false;}
         if (((s2cr >> 16) & 3) == 0) used[(s2cr & 127) / 64] |= 1ull << ((s2cr & 127) % 64);
@@ -150,7 +190,8 @@ bool smmuIdentity() {
         if(asid==65535)return false;
     }
     gSmmuTable = IOBufferMemoryDescriptor::withOptions((IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, 4096, 4096);
-    if (!gSmmuTable || gSmmuTable->prepare() != kIOReturnSuccess) return false;
+    if (!gSmmuTable) return false;
+    if (gSmmuTable->prepare() != kIOReturnSuccess) { OSSafeReleaseNULL(gSmmuTable); return false; }
     uint64_t *table = static_cast<uint64_t *>(gSmmuTable->getBytesNoCopy());
     bzero(table, 4096);
     // T0SZ 28: 64 GiB, the walk starts at level 1. Blocks: AF, inner shareable, AP unprivileged read/write, attribute 0. Below 2 GiB
@@ -160,6 +201,8 @@ bool smmuIdentity() {
     barrier();
     const uint64_t tablePa = gSmmuTable->getPhysicalSegment(0, nullptr, 0);
     volatile uint32_t *cb = gSmmu.va + (pages + bank) * 1024;
+    const uint32_t oldCba2r = gSmmu.va[(0x1800 + 4 * bank) / 4];
+    const uint32_t oldCbar = gSmmu.va[(0x1000 + 4 * bank) / 4];
     gSmmu.va[(0x1800 + 4 * bank) / 4] = 1;                                      // CBA2R: AArch64
     gSmmu.va[(0x1000 + 4 * bank) / 4] = 1u << 16 | 0xfu << 12 | 3u << 8;        // CBAR: stage 1 with stage 2 bypass
     cb[kCbTcr2 / 4] = 2u | 7u << 15;                                            // 40-bit output, upstream sign extension
@@ -171,7 +214,14 @@ bool smmuIdentity() {
     cb[kCbTlbiAsid / 4] = asid;
     cb[kCbTlbSync / 4] = 0;
     barrier();
-    if(!waitBits(cb+kCbTlbStatus/4,1u,0,10))return false;
+    if(!waitBits(cb+kCbTlbStatus/4,1u,0,10)){
+        cb[kCbSctlr / 4] = 0;
+        gSmmu.va[(0x1000 + 4 * bank) / 4] = oldCbar;
+        gSmmu.va[(0x1800 + 4 * bank) / 4] = oldCba2r;
+        barrier();
+        gSmmuTable->complete(); OSSafeReleaseNULL(gSmmuTable);
+        return false;
+    }
     cb[kCbFsr / 4] = cb[kCbFsr / 4];
     cb[kCbSctlr / 4] = 1u | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12;             // M, TRE, AFE, CFRE, ASIDPNE
     barrier();
@@ -182,12 +232,23 @@ bool smmuIdentity() {
     barrier();
     native_usb_stats[7] = slot | bank << 16;
     gSmmuBank = bank; gSmmuPages = pages;gSmmuAsid=asid;native_usb_stats[37]=asid;
+    gSmmuSlot = slot; gSmmuSlotSmr = slotSmr; gSmmuSlotS2cr = slotS2cr;
+    gSmmuOldCbar = oldCbar; gSmmuOldCba2r = oldCba2r;
     gSmmuInstalled = true;
     const bool ok = (cb[kCbSctlr / 4] & 1u) && (gSmmu.va[(0xc00 + 4 * slot) / 4] & 255) == bank &&
                     gSmmu.va[(0x800 + 4 * slot) / 4] == (0x80000000u | kSid);
     if (!ok) {
         IOLog("qcom-dwc3: SMMU context readback %x %x %x\n", cb[kCbSctlr / 4], gSmmu.va[(0xc00 + 4 * slot) / 4], gSmmu.va[(0x800 + 4 * slot) / 4]);
+        // Undo the new stream entry, the firmware entries cleared above, and the context bank setup.
+        restoreUsbStreamEntry(slot, slotSmr, slotS2cr);
         restoreUsbStreams();
+        cb[kCbSctlr / 4] = 0; barrier();
+        cb[kCbTlbiAsid / 4] = asid; cb[kCbTlbSync / 4] = 0; barrier();
+        waitBits(cb+kCbTlbStatus/4,1u,0,10);
+        gSmmu.va[(0x1000 + 4 * bank) / 4] = oldCbar;
+        gSmmu.va[(0x1800 + 4 * bank) / 4] = oldCba2r;
+        barrier();
+        gSmmuTable->complete(); OSSafeReleaseNULL(gSmmuTable);
         gSmmuInstalled = false;
     }
     return ok;
@@ -329,14 +390,22 @@ class QcomDwc3Xdci : public AppleUSBXDCI {
             return result;
         }
         resetPhy(true);
-        if (gStopping) return result;
+        if (gStopping) {
+            vbusOverride(present);
+            return result;
+        }
         initializePhy();
         wakePipes();
-        if (gStopping) return result;
+        if (gStopping) {
+            vbusOverride(present);
+            return result;
+        }
         vbusOverride(present);
         const IOReturn retry = AppleUSBXDCI::XDCI_CONTROLLER_RESET();
         if (retry == kIOReturnTimeout && waitBits(dctl, DWC3_DCTL_CSFTRST, 0, 10))
             return kIOReturnSuccess;
+        if (retry != kIOReturnSuccess)
+            vbusOverride(present);
         return retry;
     }
 public:
@@ -369,10 +438,14 @@ public:
         if (!gStopping) vbusOverride(false);
         return kIOReturnSuccess;
     }
-    // One event buffer and interrupter; the Linux driver has one as well. The scale and the periodic count are read in the reset.
+    // One event buffer and interrupter; the Linux driver has one as well.
+    // Compute the full 24B119 parameter block deterministically. Before the register window is
+    // mapped, use the same helper with zero hardware inputs so fields are still consistent.
     void XDCI_PARAMETERS() override {
         uint32_t *fields = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + kXdciParameters);
-        fields[0] = 1; fields[1] = 0; fields[2] = 4; fields[3] = 4;
+        auto *regs = *reinterpret_cast<volatile uint32_t **>(reinterpret_cast<uint8_t *>(this) + kXdciRegisters);
+        if (regs) xdciComputeParameters(read(0x110), read(0x140), read(0x158), read(0x15c), fields);
+        else xdciComputeParameters(0, 0, 0, 0, fields);
     }
     IOReturn XDCI_CONTROLLER_RESET() override {
         const IOReturn result = resetController();
@@ -382,14 +455,9 @@ public:
         uint32_t *fields = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + kXdciParameters);
         // dwc3_core_setup_global_control keeps the power down scale the hardware resets to when there is no suspend clock.
         const uint32_t gctl = read(0x110);
-        fields[1] = gctl >> 19;
-        write(0x110, (gctl & ~((3u << 12)|(1u<<1))) | (2u << 12) | 1u);
-        // dwc3_gadget_setup_nump: RAM2 bytes less 24 for the event overhead and 16 per setup, in 1 KiB packets, at most 16.
         const uint32_t hw0 = read(0x140), hw6 = read(0x158), hw7 = read(0x15c);
-        const uint32_t mdwidth = ((hw0 >> 8) & 0xffu) | ((hw6 >> 8) & 3u) << 8;
-        const uint32_t ram2 = hw7 >> 16;
-        uint32_t nump = ram2 * mdwidth / 8 > 40 ? (ram2 * mdwidth / 8 - 40) / 1024 : 1;
-        fields[2] = nump > 16 ? 16 : nump ? nump : 1;
+        xdciUpdateResetParameters(gctl, hw0, hw6, hw7, fields);
+        write(0x110, (gctl & ~((3u << 12)|(1u<<1))) | (2u << 12) | 1u);
         native_usb_stats[2] = hw0; native_usb_stats[3] = read(0x14c); native_usb_stats[4] = hw7;
         // snps,dis_u2_susphy_quirk, snps,dis_enblslpm_quirk: this board never suspends the eUSB2 PHY clock from the core.
         wakePipes();
@@ -581,6 +649,22 @@ bool repeater() {
                   programRepeater();
     return repeaterReady;
 }
+void undoUsbSmmuIdentity() {
+    if (!gSmmu.va) return;
+    if (gSmmuInstalled) {
+        restoreUsbStreamEntry(gSmmuSlot, gSmmuSlotSmr, gSmmuSlotS2cr);
+        auto *cb = gSmmu.va + (gSmmuPages + gSmmuBank) * 1024;
+        cb[kCbSctlr / 4] = 0; barrier();
+        cb[kCbTlbiAsid / 4] = gSmmuAsid; cb[kCbTlbSync / 4] = 0; barrier();
+        waitBits(cb + kCbTlbStatus / 4, 1u, 0, 10);
+        gSmmu.va[(0x1000 + 4 * gSmmuBank) / 4] = gSmmuOldCbar;
+        gSmmu.va[(0x1800 + 4 * gSmmuBank) / 4] = gSmmuOldCba2r;
+        barrier();
+        gSmmuInstalled = false;
+    }
+    restoreUsbStreams();
+    if (gSmmuTable) { gSmmuTable->complete(); OSSafeReleaseNULL(gSmmuTable); }
+}
 void resetCore() {
     // gcc-waipio.c GCC_USB30_PRIM_BCR. The block reset stops DMA independently
     // of the PHY clock; DCTL.CSFTRST requires the initialized PHY clocks.
@@ -730,9 +814,9 @@ extern "C" void native_marble_usb_start(void) {
     gRoleLock=IOLockAlloc();
     if (!gRoleLock) { stage(-1); return; }
     // Establish the USB stream before starting asynchronous controller publication.
-    if (!hardwareStart()) { stage(-int(native_usb_stats[0])); return; }
+    if (!hardwareStart()) { undoUsbSmmuIdentity(); stage(-int(native_usb_stats[0])); return; }
     thread_t thread;
-    if(kernel_thread_start(startWorker,nullptr,&thread)!=KERN_SUCCESS){stage(-17);return;}
+    if(kernel_thread_start(startWorker,nullptr,&thread)!=KERN_SUCCESS){undoUsbSmmuIdentity();stage(-17);return;}
     thread_deallocate(thread);
 }
 extern "C" bool native_marble_usb_configured(void){return controller&&!gStopping&&controller->getPowerState()>=4;}
@@ -757,17 +841,20 @@ extern "C" void native_marble_usb_stop(void) {
     }
     if(gSmmu.va) {
         if(gSmmuInstalled) {
-            const unsigned slot=native_usb_stats[7]&65535;
-            gSmmu.va[(0x800+4*slot)/4]=0;barrier();
+            restoreUsbStreamEntry(gSmmuSlot,gSmmuSlotSmr,gSmmuSlotS2cr);
             auto *cb=gSmmu.va+(gSmmuPages+gSmmuBank)*1024;
             cb[kCbSctlr/4]=0;barrier();
             cb[kCbTlbiAsid/4]=gSmmuAsid;cb[kCbTlbSync/4]=0;barrier();
             waitBits(cb+kCbTlbStatus/4,1u,0,10);
+            gSmmu.va[(0x1000+4*gSmmuBank)/4]=gSmmuOldCbar;
+            gSmmu.va[(0x1800+4*gSmmuBank)/4]=gSmmuOldCba2r;
+            barrier();
             gSmmuInstalled=false;
         }
         for(unsigned i=0;i<gSavedCount;++i){const auto &s=gSavedStreams[i];
             gSmmu.va[(0xc00+4*s.index)/4]=s.s2cr;barrier();gSmmu.va[(0x800+4*s.index)/4]=s.smr;}
         barrier();
+        if(gSmmuTable){gSmmuTable->complete();OSSafeReleaseNULL(gSmmuTable);}
     }
     if(gpioChanged){
         // Hold the external repeater in reset long enough for the host to
