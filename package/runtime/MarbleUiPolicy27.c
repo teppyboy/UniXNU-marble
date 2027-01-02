@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/vnode.h>
 #include <sys/vnode_internal.h>
+#include <sys/uio.h>
+#include <sys/fcntl.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/codesign.h>
 #include <sys/systm.h>
 #include <pexpert/pexpert.h>
+#include "MarbleRootHidePolicy27.h"
 
 extern void IOLog(const char *, ...);
 
@@ -220,14 +226,21 @@ static bool launch_services_executable(const char *path)
 
 int native_marble_ui_dyld_policy(proc_t process, int call, user_addr_t argument, int error)
 {
-    if (error || call != 0x5a || !csproc_get_platform_binary(process)) return error;
+    if (error || call != 0x5a) return error;
     vnode_t executable = proc_getexecutablevnode(process);
     if (!executable) return error;
     char path[MAXPATHLEN];
     int length = sizeof(path);
     int path_error = vn_getpath(executable, path, &length);
     vnode_put(executable);
-    if (path_error || (!phone_ui_executable(path) && !appsync_executable(path) && !launch_services_executable(path))) return error;
+    if (path_error) return error;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    bool platform = csproc_get_platform_binary(process) ? true : false;
+    bool ui_target = platform && (phone_ui_executable(path) || appsync_executable(path) ||
+                                  launch_services_executable(path));
+    bool roothide_target = native_marble_roothide_should_inject(path, base) ? true : false;
+    if (!ui_target && !roothide_target) return error;
     struct {uint64_t input; user_addr_t output;} request;
     uint64_t flags = 0;
     if (copyin(argument, &request, sizeof(request)) || copyin(request.output, &flags, sizeof(flags))) return error;
@@ -236,7 +249,8 @@ int native_marble_ui_dyld_policy(proc_t process, int call, user_addr_t argument,
     // The original AMFI result and code-signature/library validation remain in force.
     flags |= 1u << 1;
     error = copyout(&flags, request.output, sizeof(flags));
-    IOLog("MarbleUI dyld path=%s flags=%llx->%llx error=%d\n", path, previous, flags, error);
+    IOLog("MarbleUI dyld path=%s flags=%llx->%llx error=%d roothide=%d\n",
+          path, previous, flags, error, roothide_target ? 1 : 0);
     return error;
 }
 
@@ -253,48 +267,167 @@ static bool marble_ui_dylib_exists(const char *env_entry)
     return regular;
 }
 
+#define MARBLE_RH_JBRAND_PATH "/private/var/db/marble/jbrand"
+#define MARBLE_RH_PRIMARY_PREFIX "/private/var/containers/Bundle/Application/"
+#define MARBLE_RH_HOOK_PATH "/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleRootHideHook.dylib"
+
+static bool marble_rh_regular_file(const char *path)
+{
+    vnode_t node = NULLVP;
+    if (!path || vnode_lookup(path, 0, &node, vfs_context_current())) return false;
+    bool regular = vnode_vtype(node) == VREG;
+    vnode_put(node);
+    return regular;
+}
+
+static bool marble_rh_read_jbrand(uint64_t *brand_out)
+{
+    vnode_t vp = NULLVP;
+    vfs_context_t ctx = vfs_context_kernel();
+    if (vnode_open(MARBLE_RH_JBRAND_PATH, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx) != 0)
+        return false;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    int error = vnode_getattr(vp, &va, ctx);
+    if (error || vnode_vtype(vp) != VREG || va.va_data_size < 16 || va.va_data_size > 32) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+    char buffer[33];
+    size_t size = (size_t)va.va_data_size;
+    int resid = 0;
+    error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH,
+                    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+    vnode_close(vp, FREAD, ctx);
+    if (error || resid != 0) return false;
+    uint64_t brand = 0;
+    if (!marble_roothide_parse_jbrand(buffer, size, &brand)) return false;
+    *brand_out = brand;
+    return true;
+}
+
+static bool marble_rh_environment_ready(const char *jbroot)
+{
+    if (!native_marble_roothide_marker_path_valid(jbroot)) return false;
+    char marker[96];
+    int n = snprintf(marker, sizeof(marker), "%s/.marble-roothide", jbroot);
+    if (n <= 0 || (size_t)n >= sizeof(marker)) return false;
+    return marble_rh_regular_file(marker) && marble_rh_regular_file(MARBLE_RH_HOOK_PATH);
+}
+
+/* Resolve /private/var/db/marble/jbrand into the primary jbroot container.
+ * Caches the validated brand after the first successful Data mount lookup and
+ * re-resolves whenever the marker or hook dylib disappears. Fails closed. */
+static const char *marble_rh_jbroot_path(void)
+{
+    static uint64_t cached_brand = 0;
+    static char cached_path[64];
+    if (!native_marble_roothide_enabled()) return NULL;
+    if (cached_brand != 0) {
+        if (marble_rh_environment_ready(cached_path)) return cached_path;
+        cached_brand = 0;
+        cached_path[0] = '\0';
+    }
+    uint64_t brand = 0;
+    if (!marble_rh_read_jbrand(&brand)) return NULL;
+    char name[MARBLE_JBROOT_NAME_LEN + 1];
+    if (marble_roothide_format_jbroot(brand, name, sizeof(name)) != MARBLE_JBROOT_NAME_LEN)
+        return NULL;
+    char path[64];
+    int n = snprintf(path, sizeof(path), "%s%s", MARBLE_RH_PRIMARY_PREFIX, name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return NULL;
+    if (!marble_rh_environment_ready(path)) return NULL;
+    memcpy(cached_path, path, (size_t)n + 1);
+    cached_brand = brand;
+    return cached_path;
+}
+
+static const char *marble_rh_merge_hook_env(const char *env)
+{
+    static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
+    static const char hook[] = MARBLE_RH_HOOK_PATH;
+    static char buffer[512];
+    if (env && strncmp(env, prefix, sizeof(prefix) - 1) != 0) return env;
+    if (!marble_rh_regular_file(hook)) return env;
+    const char *existing = env ? env + sizeof(prefix) - 1 : "";
+    if (existing[0] && strstr(existing, hook)) return env;
+    int n;
+    if (existing[0])
+        n = snprintf(buffer, sizeof(buffer), "%s%s:%s", prefix, existing, hook);
+    else
+        n = snprintf(buffer, sizeof(buffer), "%s%s", prefix, hook);
+    if (n <= 0 || (size_t)n >= sizeof(buffer)) return env;
+    return buffer;
+}
+
 const char *native_marble_ui_environment(vnode_t executable);
 const char *native_marble_ui_environment(vnode_t executable)
 {
     char path[MAXPATHLEN];
     int length = sizeof(path);
     if (!executable || vn_getpath(executable, path, &length)) return NULL;
+    const char *env = NULL;
     // On 24B119 locationd retargets live queues while its motion, Wi-Fi and
     // client services make synchronous calls. Use LocationSupport's separate
     // service queues from process start, before the first CLClient request.
     if (!strcmp(path, "/usr/libexec/locationd"))
-        return "FEATUREFLAGS_DISABLED=CoreLocation/CLAutoCohort";
+        env = "FEATUREFLAGS_DISABLED=CoreLocation/CLAutoCohort";
     // Use WiFiKit's CoreWiFi monitor for the primary Settings list. It
     // updates the display name and power state together on the main actor.
-    if (!strcmp(path, "/Applications/Preferences.app/Preferences"))
-        return "FEATUREFLAGS_ENABLED=WiFiKit/WiFiUIStatus";
-    if (launch_services_executable(path)) {
+    else if (!strcmp(path, "/Applications/Preferences.app/Preferences"))
+        env = "FEATUREFLAGS_ENABLED=WiFiKit/WiFiUIStatus";
+    else if (launch_services_executable(path)) {
         static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleSystemContent.dylib";
-        return marble_ui_dylib_exists(entry) ? entry : NULL;
-    }
-    if (power_thread_profile(path)) {
+        env = marble_ui_dylib_exists(entry) ? entry : NULL;
+    } else if (power_thread_profile(path)) {
         static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePowerThreads.dylib";
-        return marble_ui_dylib_exists(entry) ? entry : NULL;
-    }
-    if (!strcmp(path, "/usr/libexec/audiomxd")) {
+        env = marble_ui_dylib_exists(entry) ? entry : NULL;
+    } else if (!strcmp(path, "/usr/libexec/audiomxd")) {
         unsigned wired = 0;
-        if (PE_parse_boot_argn("marble-power", &wired, sizeof(wired)) && wired) return NULL;
-        static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleAudioRetry.dylib";
-        return marble_ui_dylib_exists(entry) ? entry : NULL;
-    }
-    if (!strcmp(path, "/usr/libexec/driverkitd")) {
+        if (!(PE_parse_boot_argn("marble-power", &wired, sizeof(wired)) && wired)) {
+            static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleAudioRetry.dylib";
+            env = marble_ui_dylib_exists(entry) ? entry : NULL;
+        }
+    } else if (!strcmp(path, "/usr/libexec/driverkitd")) {
         static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleExecutablePath.dylib";
-        return marble_ui_dylib_exists(entry) ? entry : NULL;
+        env = marble_ui_dylib_exists(entry) ? entry : NULL;
+    } else {
+        bool layout = phone_ui_executable(path), appsync = appsync_executable(path);
+        static const char phone_ui[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePhoneUI.dylib";
+        if (layout && !marble_ui_dylib_exists(phone_ui)) layout = false;
+        if (layout || appsync) {
+            IOLog("MarbleUI environment path=%s\n", path);
+            if (appsync) {
+                env = layout ? "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePhoneUI.dylib:/usr/lib/UniXNUAppSync.dylib" :
+                    "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNUAppSync.dylib";
+            } else {
+                env = phone_ui;
+            }
+        }
     }
-    bool layout = phone_ui_executable(path), appsync = appsync_executable(path);
-    if (!layout && !appsync) return NULL;
-    static const char phone_ui[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePhoneUI.dylib";
-    if (layout && !marble_ui_dylib_exists(phone_ui)) layout = false;
-    if (!layout && !appsync) return NULL;
-    IOLog("MarbleUI environment path=%s\n", path);
-    if (appsync) {
-        return layout ? "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePhoneUI.dylib:/usr/lib/UniXNUAppSync.dylib" :
-            "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNUAppSync.dylib";
-    }
-    return phone_ui;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!native_marble_roothide_should_inject(path, base)) return env;
+    if (!marble_rh_jbroot_path()) return env;
+    return marble_rh_merge_hook_env(env);
+}
+
+/* Stable jbroot environment entry for marked RootHide inject targets. */
+const char *native_marble_roothide_environment(vnode_t executable);
+const char *native_marble_roothide_environment(vnode_t executable)
+{
+    if (!executable) return NULL;
+    char path[MAXPATHLEN];
+    int length = sizeof(path);
+    if (vn_getpath(executable, path, &length)) return NULL;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (!native_marble_roothide_should_inject(path, base)) return NULL;
+    const char *jbroot = marble_rh_jbroot_path();
+    if (!jbroot) return NULL;
+    static char env[128];
+    int n = snprintf(env, sizeof(env), "__MARBLE_JBROOT=%s", jbroot);
+    if (n <= 0 || (size_t)n >= sizeof(env)) return NULL;
+    return env;
 }

@@ -1,0 +1,241 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 6aadf6b..cadb083 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6834,6 +6834,7 @@ extern const char *native_marble_ui_environment(vnode_t);
+ extern boolean_t native_marble_roothide_enabled(void);
+ extern boolean_t native_marble_roothide_exec_allowlisted(const char *, const char *);
+ extern boolean_t native_marble_roothide_env_injected(const char *, size_t);
++extern const char *native_marble_roothide_environment(vnode_t);
+ 
+ __attribute__((noinline))
+ static int
+@@ -7252,6 +7253,85 @@ exec_extract_strings(struct image_params *imgp)
+ 		}
+ 	}
+ 
++	/* RootHide targeted tweak injection: merge the board-signed hook dylib
++	 * into DYLD_INSERT_LIBRARIES and export the stable jbroot for allowlisted
++	 * targets when <jbroot>/.marble-roothide and the hook dylib exist. */
++	{
++		const char *rh_root_env = native_marble_roothide_environment(imgp->ip_vp);
++		if (rh_root_env != NULL &&
++		    !((imgp->ip_vattr->va_mode | imgp->ip_origvattr->va_mode) & (VSUID | VSGID))) {
++			static const char rh_prefix[] = "DYLD_INSERT_LIBRARIES=";
++			static const char rh_hook[] =
++			    "/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleRootHideHook.dylib";
++			const size_t rh_key_len = sizeof(rh_prefix) - 1;
++			const size_t rh_hook_len = sizeof(rh_hook) - 1;
++			/* Add the __MARBLE_JBROOT=<primary container> environment entry. */
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(rh_root_env), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++
++			bool rh_already_present = false;
++			for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
++				size_t slen = strlen(cur);
++				if (strncmp(cur, rh_prefix, rh_key_len) == 0 &&
++				    strnstr(cur + rh_key_len, rh_hook, slen - rh_key_len) != NULL) {
++					rh_already_present = true;
++					break;
++				}
++				cur += slen + 1;
++			}
++			if (!rh_already_present) {
++				const size_t capacity = (size_t)(imgp->ip_strendp - imgp->ip_endargv) +
++				    sizeof(rh_prefix) + rh_hook_len + 2;
++				char *value = kalloc_data(capacity, Z_WAITOK);
++				if (value == NULL) {
++					error = ENOMEM;
++					goto bad;
++				}
++				memcpy(value, rh_prefix, sizeof(rh_prefix));
++				char *entry = imgp->ip_endargv;
++				while (entry < imgp->ip_strendp) {
++					const size_t size = strlen(entry) + 1;
++					if (strncmp(entry, rh_prefix, rh_key_len) != 0) {
++						entry += size;
++						continue;
++					}
++					if (value[rh_key_len] != '\0' && entry[rh_key_len] != '\0') {
++						strlcat(value, ":", capacity);
++					}
++					strlcat(value, entry + rh_key_len, capacity);
++					memmove(entry, entry + size, (size_t)(imgp->ip_strendp - entry) - size);
++					imgp->ip_strendp -= size;
++					imgp->ip_strspace += size;
++					imgp->ip_argspace += size + new_ptr_size;
++					imgp->ip_envc--;
++				}
++				if (value[rh_key_len] != '\0') {
++					strlcat(value, ":", capacity);
++				}
++				strlcat(value, rh_hook, capacity);
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(value), UIO_SYSSPACE, TRUE);
++				kfree_data(value, capacity);
++				if (error) {
++					goto bad;
++				}
++				if (imgp->ip_argspace < new_ptr_size) {
++					error = E2BIG;
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++			}
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index 2933c5e..58a11a1 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -94,6 +94,7 @@ extern boolean_t native_marble_haptics_vnode(vfs_context_t, vnode_t, struct comp
+ extern boolean_t native_marble_roothide_enabled(void);
+ extern boolean_t native_marble_roothide_process_marked(boolean_t, boolean_t);
+ extern boolean_t native_marble_roothide_hidden_path(const char *, boolean_t);
++extern boolean_t native_marble_roothide_allow_path(const char *, boolean_t);
+ 
+ static boolean_t
+ native_marble_roothide_marked(vfs_context_t ctx)
+@@ -136,6 +137,41 @@ native_marble_roothide_vnode_check(vfs_context_t ctx, vnode_t vp,
+ 	return 0;
+ }
+ 
++static boolean_t
++native_marble_roothide_injected_mark(vfs_context_t ctx)
++{
++	proc_t p = vfs_context_proc(ctx);
++	return (p != NULL && (p->p_lflag & P_LMARBLE_ROOTHIDE) != 0) ? TRUE : FALSE;
++}
++
++static boolean_t
++native_marble_roothide_vnode_allow(vfs_context_t ctx, vnode_t vp,
++    struct componentname *cnp, boolean_t write_ok)
++{
++	if (!native_marble_roothide_enabled() ||
++	    !native_marble_roothide_injected_mark(ctx) || vp == NULLVP)
++		return FALSE;
++	char path[MAXPATHLEN];
++	int length = sizeof(path);
++	if (vn_getpath(vp, path, &length) != 0)
++		return FALSE;
++	if (cnp != NULL) {
++		if (!cnp->cn_namelen || cnp->cn_namelen >= MAXPATHLEN ||
++		    memchr(cnp->cn_nameptr, '/', cnp->cn_namelen) ||
++		    (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') ||
++		    (cnp->cn_namelen == 2 && cnp->cn_nameptr[0] == '.' &&
++		     cnp->cn_nameptr[1] == '.'))
++			return FALSE;
++		size_t used = strlen(path);
++		if (used + 1 + cnp->cn_namelen >= sizeof(path))
++			return FALSE;
++		path[used++] = '/';
++		memcpy(path + used, cnp->cn_nameptr, cnp->cn_namelen);
++		path[used + cnp->cn_namelen] = '\0';
++	}
++	return native_marble_roothide_allow_path(path, write_ok);
++}
++
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
+ 
+@@ -1098,6 +1134,7 @@ mac_vnode_check_access(vfs_context_t ctx, struct vnode *vp,
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, (acc_mode & W_OK) ? TRUE : FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (!(acc_mode & W_OK) && native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+@@ -1348,6 +1385,7 @@ mac_vnode_check_getattr(vfs_context_t ctx, struct ucred *file_cred,
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 	if (native_jetpack_cache_metadata_path(ctx, vp, NULL)) return 0;
+@@ -1377,6 +1415,7 @@ mac_vnode_check_getattrlist(vfs_context_t ctx, struct vnode *vp,
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 	if (native_jetpack_cache_metadata_path(ctx, vp, NULL)) return 0;
+@@ -1482,6 +1521,7 @@ mac_vnode_check_fsgetpath(vfs_context_t ctx, struct vnode *vp)
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, FALSE)) return 0;
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -1829,6 +1869,7 @@ mac_vnode_check_lookup(vfs_context_t ctx, struct vnode *dvp,
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, dvp, cnp);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, dvp, cnp, FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, dvp, cnp)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, dvp, cnp)) return 0;
+ 	if (native_jetpack_cache_metadata_path(ctx, dvp, cnp)) return 0;
+@@ -1858,6 +1899,8 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL,
++	    (acc_mode & (FWRITE | O_APPEND | O_TRUNC | O_CREAT)) ? TRUE : FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (!(acc_mode & (FWRITE | O_APPEND | O_TRUNC | O_CREAT)) &&
+ 	    native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+@@ -1886,6 +1929,7 @@ int
+ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+@@ -1913,6 +1957,7 @@ mac_vnode_check_read(vfs_context_t ctx, struct ucred *file_cred,
+ int
+ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
+ {
++	if (native_marble_roothide_vnode_allow(ctx, dvp, NULL, FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, dvp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+@@ -1939,6 +1984,7 @@ mac_vnode_check_readlink(vfs_context_t ctx, struct vnode *vp)
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, FALSE)) return 0;
+ 	kauth_cred_t cred;
+ 	int error;
+ 
+@@ -2265,6 +2311,7 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+ {
+ 	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
+ 	if (rh_error) return rh_error;
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, FALSE)) return 0;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 
+@@ -2342,6 +2389,7 @@ int
+ mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,
+     struct vnode *vp)
+ {
++	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, TRUE)) return 0;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;

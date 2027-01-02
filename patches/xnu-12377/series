@@ -68,3 +68,5 @@ marble-text-fixup-policy.patch
 marble-roothide-hide.patch
 # fix(xnu): allow AppStore metadata checks on JetPackCache assets
 marble-jetpack-cache-sandbox.patch
+# feat(xnu): inject the RootHide hook and allow marked jbroot reads
+marble-roothide-inject.patch
