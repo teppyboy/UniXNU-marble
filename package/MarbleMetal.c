@@ -47,6 +47,7 @@ boolean_t native_marble_haptics_vnode(vfs_context_t context, vnode_t vnode, stru
         (!strcmp(path, "/dev/marble-haptics") || !strcmp(path, "/dev/marble-speaker"));
 }
 #include "display/AddonPaths.h"
+#include "MarbleOverlayRegistry.h"
 extern volatile int native_bindfs_boot_mount;
 extern thread_t native_bindfs_boot_thread;
 volatile int native_gpu_addon_stage = 0;
@@ -543,6 +544,7 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
     printf("MarbleMetal: wallpaper mount=%d/%d\n", native_gpu_addon2_stage, native_gpu_addon2_status);
     if (native_gpu_addon2_status) return native_gpu_addon2_status;
     if (local_posters) marble_publish_posters(process, scratch);
+    int overlay_enabled = 0, overlay_failed = 0;
     uint32_t bluetooth = 0;
     PE_parse_boot_argn("bluetooth", &bluetooth, sizeof(bluetooth));
     uint32_t appsync = 0;
@@ -550,6 +552,7 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
     uint32_t auth_compat = 1;
     PE_parse_boot_argn("ios-auth-compat", &auth_compat, sizeof(auth_compat));
     if (bluetooth == 1) {
+        ++overlay_enabled;
         static const char library[] = "/private/var/ngpu/bluetooth-lib";
         static const char binaries[] = "/private/var/ngpu/bluetooth-bin";
         native_gpu_addon_mount(process, scratch, 0x400, library, sizeof(library),
@@ -560,11 +563,14 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
                 "/usr/sbin", sizeof("/usr/sbin"), "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime",
                 &marble_bluetooth_overlay_stage[1], &marble_bluetooth_overlay_status[1]);
         }
+        if (marble_bluetooth_overlay_status[0] || marble_bluetooth_overlay_status[1])
+            ++overlay_failed;
         printf("MarbleBluetooth: library=%d/%d services=%d/%d\n",
             marble_bluetooth_overlay_stage[0], marble_bluetooth_overlay_status[0],
             marble_bluetooth_overlay_stage[1], marble_bluetooth_overlay_status[1]);
     }
     if (appsync == 1) {
+        ++overlay_enabled;
         static const char library[] = "/private/var/ngpu/appsync/lib";
         static const char libexec[] = "/private/var/ngpu/appsync/libexec";
         static const char helper[] = "/private/var/ngpu/appsync/helper";
@@ -588,10 +594,13 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
                 "/System/Library/CoreServices/SystemVersion.plist",
                 "/System/Library/CoreServices/SpringBoard.app/UniXNUAppSync.runtime", &stages[3], &status[3]);
         }
+        if (status[0] || status[1] || status[2] || status[3])
+            ++overlay_failed;
         printf("MarbleAppSync: library=%d/%d installd=%d/%d helper=%d/%d SpringBoard=%d/%d\n",
             stages[0], status[0], stages[1], status[1], stages[2], status[2], stages[3], status[3]);
     }
     if (auth_compat == 1) {
+        ++overlay_enabled;
         static const char auth_library[] = "/private/var/ngpu/appleauth-lib";
         static volatile int auth_stage = 0, auth_status = -1;
         native_gpu_addon_mount(process, scratch, 0x400, auth_library, sizeof(auth_library),
@@ -603,8 +612,26 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
             ldid_status = vnode_lookup("/usr/lib/libunixnu-ldid.dylib", 0, &ldid_vp, vfs_context_current());
             if (!ldid_status) vnode_put(ldid_vp);
         }
-        printf("MarbleAppleAuth: library=%d/%d ldid=%d\n", auth_stage, auth_status, ldid_status);
+        if (auth_status || ldid_status)
+            ++overlay_failed;
+        IOLog("MarbleAppleAuth: library=%d/%d ldid=%d\n", auth_stage, auth_status, ldid_status);
     }
+    /* Verify stacked /usr/lib union visibility after all /usr/lib overlays finish. */
+    if (bluetooth == 1) {
+        int bt_vis = marble_bb_lookup("/usr/lib/QcaBTType0.dylib");
+        if (bt_vis) {
+            ++overlay_failed;
+            IOLog("MarbleOverlay: post-stack missing /usr/lib/QcaBTType0.dylib rc=%d\n", bt_vis);
+        }
+    }
+    if (appsync == 1) {
+        int as_vis = marble_bb_lookup("/usr/lib/UniXNUAppSync.dylib");
+        if (as_vis) {
+            ++overlay_failed;
+            IOLog("MarbleOverlay: post-stack missing /usr/lib/UniXNUAppSync.dylib rc=%d\n", as_vis);
+        }
+    }
+    IOLog("MarbleOverlay: enabled=%d failed=%d\n", overlay_enabled, overlay_failed);
     uint32_t wifi_service = 0;
     PE_parse_boot_argn("marble-wifi-service", &wifi_service, sizeof(wifi_service));
     if (wifi_service) {
@@ -641,8 +668,7 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
             "/System/Library/Audio/Plug-Ins/HAL/AirPlayHalogen.driver/Info.plist",
             "/System/Library/Audio/Plug-Ins/HAL/MarbleHaptics.driver/Info.plist",
             &marble_haptics_overlay_stage[0], &marble_haptics_overlay_status[0]);
-        if (marble_haptics_overlay_status[0]) return marble_haptics_overlay_status[0];
-        printf("MarbleHaptics: HAL overlay=%d/%d\n",
+        IOLog("MarbleHaptics: HAL overlay=%d/%d\n",
             marble_haptics_overlay_stage[0], marble_haptics_overlay_status[0]);
     }
     if (native_marble_video_start) native_marble_video_start();
