@@ -202,6 +202,9 @@ class LiveFeatureMatrixTests(unittest.TestCase):
         self.assertEqual(results['power_thermal'].evidence['power_w'], -0.836)
         self.assertEqual(results['xpcproxy_4e00'].evidence['xpcproxy_4e00'], 0)
         self.assertIn('write_completions', results['speaker'].evidence)
+        self.assertIn('write_submitted', results['speaker'].evidence)
+        self.assertIn('zero_fill_periods', results['speaker'].evidence)
+        self.assertEqual(results['speaker'].evidence['write_status'], 0)
 
     def test_panel_parked_auto_wake_retries_side_button(self):
         device = make_device()
@@ -329,6 +332,26 @@ class LiveFeatureMatrixTests(unittest.TestCase):
         results = self.run_matrix(device)
         self.assertEqual(results['vrr_brightness'].status, lfm.blocked('TELEMETRY_MISSING'))
         self.assertEqual(results['vrr_brightness'].evidence['missing'], ['marble_vrr_diag'])
+
+    def test_bl_final_normalization_and_vrr_wake_resample(self):
+        device = make_device()
+        bl = device.telemetry_data.pop('marble_backlight_stats')
+        device.telemetry_data['bl_final'] = {'backlight_stats': bl + [0] * 8}
+        device.telemetry_data['marble_vrr_diag'] = device.telemetry_data['marble_vrr_diag'] + [22, 0, 22, 1]
+        # Start parked; first wake input brings panel_on to 1.
+        device.telemetry_data['bl_final']['backlight_stats'][7] = 0
+        orig_ui_input = device.ui_input
+
+        def wake_input(operation, x=0, y=0):
+            orig_ui_input(operation, x, y)
+            device.telemetry_data['bl_final']['backlight_stats'][7] = 1
+
+        device.ui_input = wake_input
+        results = self.run_matrix(device)
+        self.assertEqual(results['vrr_brightness'].status, lfm.PASS)
+        self.assertTrue(results['vrr_brightness'].evidence['panel_woken'])
+        self.assertEqual(results['vrr_brightness'].evidence['backlight_panel_on'], 1)
+        self.assertEqual(device.inputs[0], (5, 2, 1))
 
     def test_screenshot_writes_png_when_enabled(self):
         device = make_device()

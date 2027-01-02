@@ -48,6 +48,7 @@ SYMBOL_SPECS: dict[str, tuple[int, str]] = {
     'native_charger_auth_stats': (8, 'i'),
     'marble_charge_source_stats_v2': (20, 'I'),
     'marble_audio_stats': (64, 'I'),
+    'marble_speaker_ioa2': (20, 'I'),
     'native_xigua_input_mics': (48, 'I'),
     'marble_haptics_stats': (64, 'I'),
     'marble_haptics_runtime_stats': (32, 'I'),
@@ -298,6 +299,16 @@ def _parse_probe_summary(text: str) -> tuple[int, int] | None:
     return (int(match.group(1)), int(match.group(2))) if match else None
 
 
+def _normalize_telemetry(tel: dict) -> dict:
+    tel = dict(tel)
+    bl = tel.get('bl_final')
+    if isinstance(bl, dict) and 'backlight_stats' in bl:
+        tel.setdefault('marble_backlight_stats', list(bl['backlight_stats'][:8]))
+    if 'marble_vrr_diag' in tel:
+        tel['marble_vrr_diag'] = list(tel['marble_vrr_diag'][:8])
+    return tel
+
+
 class FeatureMatrix:
     def __init__(self, device, output_dir: Path, *, take_screenshots: bool = True):
         self.device = device
@@ -321,7 +332,7 @@ class FeatureMatrix:
         return result
 
     def run(self) -> list[Result]:
-        self.telemetry = self.device.telemetry()
+        self.telemetry = _normalize_telemetry(self.device.telemetry())
         checks = (
             self.check_gpu, self.check_display_wb2, self.check_vrr_brightness,
             self.check_touch, self.check_speaker, self.check_microphone,
@@ -400,15 +411,32 @@ class FeatureMatrix:
         return Result('display_wb2', blocked('PANEL_PARKED'), {'attempts': attempts, 'last': last})
 
     def check_vrr_brightness(self) -> Result:
-        missing = self.need('marble_vrr_diag', 'marble_backlight_stats')
+        state = _normalize_telemetry(self.telemetry)
+        missing = [name for name in ('marble_vrr_diag', 'marble_backlight_stats')
+                   if name not in state]
         if missing:
-            return Result('vrr_brightness', missing.status, missing.evidence)
-        vrr = self.tel('marble_vrr_diag')
-        backlight = self.tel('marble_backlight_stats')
+            return Result('vrr_brightness', blocked('TELEMETRY_MISSING'), {'missing': missing})
+        attempts = []
+        for attempt in range(1, self.device.wake_attempts + 1):
+            backlight = state.get('marble_backlight_stats', [0] * 8)
+            attempts.append({'attempt': attempt, 'panel_on': backlight[7], 'writes': backlight[4]})
+            if backlight[7] == 1:
+                break
+            if attempt == 1:
+                self.device.ui_input(5, 2, 1)
+            else:
+                self.device.ui_input(1, 540, 1200)
+            self.device.sleep(1.0)
+            state = _normalize_telemetry(self.device.telemetry())
+        else:
+            return Result('vrr_brightness', blocked('PANEL_PARKED'), {'attempts': attempts})
+        vrr = state['marble_vrr_diag']
+        backlight = state['marble_backlight_stats']
         evidence = {'vrr_hz': vrr[0], 'vrr_switches': vrr[1], 'vrr_fails': vrr[4],
                     'vrr_last_error': vrr[5], 'backlight_status': backlight[6],
                     'backlight_panel_on': backlight[7], 'backlight_writes': backlight[4],
-                    'panel_mode': self.tel('marble_panel_mode_state')}
+                    'panel_mode': state.get('marble_panel_mode_state'),
+                    'panel_woken': len(attempts) > 1, 'attempts': attempts}
         ok = (vrr[0] in (60, 90, 120) and vrr[4] == 0 and backlight[7] == 1 and
               backlight[4] > 0)
         return Result('vrr_brightness', PASS if ok else FAIL, evidence)
@@ -429,10 +457,15 @@ class FeatureMatrix:
         if missing:
             return Result('speaker', missing.status, missing.evidence)
         audio = self.tel('marble_audio_stats')
+        speaker = self.tel('marble_speaker_ioa2')
         evidence = {'stage': audio[0], 'error': audio[1], 'commands': audio[30],
                     'output_started': audio[48], 'output_stopped': audio[49],
-                    'write_completions': audio[51]}
-        ok = audio[0] == AUDIO_OUTPUT_STARTED and audio[1] == 0 and audio[48] > 0
+                    'write_submitted': audio[50], 'write_completions': audio[51],
+                    'zero_fill_periods': audio[52], 'write_status': audio[57],
+                    'feed_calls': audio[54], 'feed_frames': audio[55],
+                    'speaker_ioa2_latency_clamps': speaker[14] if speaker else None}
+        ok = (audio[0] == AUDIO_OUTPUT_STARTED and audio[1] == 0 and
+              audio[48] > 0 and audio[57] == 0)
         return Result('speaker', PASS if ok else FAIL, evidence)
 
     def check_microphone(self) -> Result:
