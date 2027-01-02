@@ -64,11 +64,42 @@ def run(cmd, cwd=None):
 
 
 def extract_deb(deb: Path, dest: Path):
+    deb = deb.resolve()
     with tempfile.TemporaryDirectory(prefix='deb-') as td:
         tmp = Path(td)
         run(['ar', '-x', deb], cwd=tmp)
+        control_tar = next((p for p in tmp.iterdir() if p.name.startswith('control.tar')), None)
         data_tar = next(p for p in tmp.iterdir() if p.name.startswith('data.tar'))
         run(['tar', '-xf', data_tar, '-C', dest])
+        if control_tar is not None:
+            control = subprocess.check_output(['tar', '-xOf', str(control_tar), './control'], text=True).strip()
+            pkg_m = re.search(r'^Package:\s*(\S+)\s*$', control, re.MULTILINE)
+            if pkg_m:
+                pkg = pkg_m.group(1)
+                dpkg_dir = dest / 'Library/dpkg'
+                info_dir = dpkg_dir / 'info'
+                info_dir.mkdir(parents=True, exist_ok=True)
+                status_path = dpkg_dir / 'status'
+                existing = status_path.read_text() if status_path.is_file() else ''
+                if not re.search(rf'^Package:\s*{re.escape(pkg)}\s*$', existing, re.MULTILINE):
+                    stanza = control
+                    if not re.search(r'^Status:', stanza, re.MULTILINE):
+                        stanza += '\nStatus: install ok installed'
+                    sep = '\n\n' if existing.strip() else ''
+                    status_path.write_text(existing.rstrip() + sep + stanza + '\n')
+                members = subprocess.check_output(['tar', '-tf', str(data_tar)], text=True).splitlines()
+                paths = []
+                for entry in members:
+                    clean = entry.rstrip('/')
+                    if clean in ('', '.'):
+                        paths.append('/.')
+                    elif clean.startswith('./'):
+                        paths.append('/' + clean[2:])
+                    elif clean.startswith('/'):
+                        paths.append(clean)
+                    else:
+                        paths.append('/' + clean)
+                (info_dir / f'{pkg}.list').write_text('\n'.join(paths) + '\n')
 
 
 def rewrite_var_jb_rpath(macho: Path, is_irisin: bool = False) -> bool:
