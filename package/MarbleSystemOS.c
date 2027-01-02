@@ -161,7 +161,9 @@ void native_marble_ui_exit(proc_t process, const char *name, uint32_t reason_nam
 static int preparePreboot(proc_t process, user_addr_t scratch)
 {
     static const char *const paths[] = {
-        "/private/var/preboot", "/private/var/preboot/Cryptexes", "/private/var/preboot/Cryptexes/OS",
+        "/private/var/preboot", "/private/var/preboot/Cryptexes",
+        "/private/var/preboot/Cryptexes/App",
+        "/private/var/preboot/Cryptexes/OS",
         "/private/var/preboot/Cryptexes/OS/System", "/private/var/preboot/Cryptexes/OS/usr"};
     int error;
     int32_t result = 0;
