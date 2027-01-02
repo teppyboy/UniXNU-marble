@@ -32,3 +32,5 @@ apple-auth-store-inject.patch
 marble-phone-ui-startup.patch
 # feat(xnu): opt-in in-kernel FairPlay pager (unixnu-fp-pager=1) from AppleAuthStore
 fairplay-pager.patch
+# fix(xnu): admit sandboxed Metal clients to AGXDeviceUserClient and self-task mach_vm RPCs
+marble-adreno-sandbox.patch

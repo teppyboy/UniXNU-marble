@@ -633,7 +633,7 @@ class CommandProcessor {
         accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
         accelerator->setProperty("IOGLESDefaultUseMetal", kOSBooleanTrue);
         accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
-        accelerator->setProperty("NativeSandboxGrantProcess", "backboardd,SpringBoard,PosterBoard,audiomxd,mediaplaybackd,videocodecd,cameracaptured,avconferenced,replayd,splashboardd,airplayd,iconservicesagent");
+        accelerator->setProperty("NativeSandboxGrantProcess", "*");
         if (!accelerator->attach(IOService::getPlatform())) return kIOReturnNotAttached;
         native_marble_gpu_checkpoint(MarbleGpuRegister);
         accelerator->registerService();
