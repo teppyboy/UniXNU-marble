@@ -534,7 +534,7 @@ static void sampleTsens()
     auto maxRange = [](unsigned ctrlIdx, unsigned first, unsigned last) -> int32_t {
         int32_t best = MARBLE_THERM_NONE;
         for (unsigned s = first; s <= last; ++s) {
-            const int32_t v = readTsensSensor(ctrlIdx, s);
+            const int32_t v = __atomic_load_n(&marble_tsens_zones[ctrlIdx * 16 + s], __ATOMIC_RELAXED);
             if (v != MARBLE_THERM_NONE && (best == MARBLE_THERM_NONE || v > best)) best = v;
         }
         return best;
@@ -543,7 +543,7 @@ static void sampleTsens()
     const int32_t d1 = maxRange(0, 5, 10);
     const int32_t d2 = maxRange(0, 11, 13);
     const int32_t gpu = maxRange(0, 14, 15);
-    const int32_t ddr = readTsensSensor(1, 9);
+    const int32_t ddr = __atomic_load_n(&marble_tsens_zones[1 * 16 + 9], __ATOMIC_RELAXED);
     __atomic_store_n(&marble_thermal_now[0], d0, __ATOMIC_RELAXED);
     __atomic_store_n(&marble_thermal_now[1], d1, __ATOMIC_RELAXED);
     __atomic_store_n(&marble_thermal_now[2], d2, __ATOMIC_RELAXED);
