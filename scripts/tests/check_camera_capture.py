@@ -1,4 +1,5 @@
 """Feed independent HackiOS camera records through the actual capture executable."""
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -6,9 +7,17 @@ import sys
 import tempfile
 
 repo = Path(__file__).resolve().parents[2]
-isp = repo.parent / 'hackios/components/camera/src'
+sys.path.insert(0, str(repo / 'scripts'))
+from marble_workspace import WORKSPACE
+
+candidates = [
+    *([Path(os.environ['MARBLE_HACKIOS']) / 'components/camera/src'] if os.environ.get('MARBLE_HACKIOS') else []),
+    repo.parent / 'hackios/components/camera/src',
+    WORKSPACE / 'work/hackios/components/camera/src',
+]
+isp = next((c for c in candidates if c.is_dir()), candidates[0])
 if not isp.is_dir():
-    print(f'SKIP camera_capture: sibling HackiOS checkout missing at {isp}')
+    print(f'SKIP camera_capture: HackiOS checkout missing at {candidates}')
     sys.exit(0)
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp)/'capture'
