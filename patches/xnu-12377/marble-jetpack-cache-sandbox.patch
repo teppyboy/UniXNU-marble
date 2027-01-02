@@ -52,8 +52,8 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	if (strncmp(rest, suffix, suffix_len) != 0) return FALSE;
 +	const char *tail = rest + suffix_len;
 +	if (*tail != '\0' && *tail != '/') return FALSE;
-+	if (strstr(tail, "/../") != NULL || strstr(tail, "//") != NULL) return FALSE;
 +	size_t tlen = strlen(tail);
++	if (strnstr(tail, "/../", tlen) != NULL || strnstr(tail, "//", tlen) != NULL) return FALSE;
 +	if (tlen >= 3 && strcmp(tail + tlen - 3, "/..") == 0) return FALSE;
 +	return TRUE;
  }
