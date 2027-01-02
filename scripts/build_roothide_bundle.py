@@ -911,7 +911,14 @@ def main():
                                           if is_secondary else '/' + suffix)
                             p.unlink()
                             os.symlink(rel_target, p)
+                            target = rel_target
                             break
+                    # Collapse duplicate slashes in relative symlink targets
+                    # (e.g. upstream liblzma.5.dylib -> ..//local/lib/liblzma.5.dylib).
+                    if not target.startswith('/') and '//' in target:
+                        clean = re.sub(r'/+', '/', target)
+                        p.unlink()
+                        os.symlink(clean, p)
 
         # Run Liter8's roothide_fixlinks.py on the primary container (normalizes
         # internal symlinks and synthesizes .jbroot links for Mach-O directories).
