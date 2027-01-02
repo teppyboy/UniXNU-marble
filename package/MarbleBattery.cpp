@@ -875,14 +875,14 @@ public:
         auto *self = const_cast<MarbleBattery *>(this);
         self->setProperty("MarbleSLPI",marble_slpi_stats,sizeof(marble_slpi_stats));
         self->setProperty("MarbleSlpiChannels",marble_slpi_channels);
-        int32_t adsp[16], qrtr[16], slpi[16], ssc[16], samples[28];
+        int32_t adsp[16], qrtr[16], slpi[16], ssc[16], samples[35];
         for (unsigned i = 0; i < 16; ++i) {
             adsp[i] = native_adsp_stats[i];
             qrtr[i] = native_qrtr_stats[i];
             slpi[i] = native_slpi_stats[i];
             ssc[i] = native_ssc_stats[i];
         }
-        for (unsigned i = 0; i < 28; ++i) samples[i] = native_ssc_samples[i];
+        for (unsigned i = 0; i < 35; ++i) samples[i] = native_ssc_samples[i];
         self->setProperty("NativeAdspStats", adsp, sizeof(adsp));
         self->setProperty("NativeAdspText", native_adsp_text);
         self->setProperty("NativeQrtrStats", qrtr, sizeof(qrtr));
