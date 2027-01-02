@@ -405,14 +405,15 @@ def configure_jobs(data, bluetooth=False):
         key = '/System/Library/LaunchDaemons/com.apple.BlueTool.plist'
         if key in jobs and jobs.pop(key).get('Label') != 'com.apple.BlueTool':
             raise ValueError(key)
-    # 24C101 ships servicesintelligenced with a debug /tmp log path under mobile,
-    # causing xpcproxy to fail opening stderr and exit 78 (0x4e00) every 10s.
+    # 24C101 ships servicesintelligenced with debug /tmp stdio paths. xpcproxy's
+    # mkpath_np wrapper derives an empty parent from /dev/null (and rejects the
+    # /tmp debug paths), exiting EX_CONFIG (78/0x4e00) every 10s. Removing both
+    # keys lets xpcproxy use its built-in /dev/null default without mkpath.
     si_key = '/System/Library/LaunchDaemons/com.apple.servicesintelligenced.plist'
     if si_key in jobs:
         si_job = jobs[si_key]
         for field in ('StandardErrorPath', 'StandardOutPath'):
-            if si_job.get(field) == '/tmp/servicesintelligenced.log':
-                si_job[field] = '/dev/null'
+            si_job.pop(field, None)
     disable_unrunnable_jobs(jobs)
     return cache
 

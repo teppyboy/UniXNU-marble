@@ -92,7 +92,7 @@ class BoardJobs(unittest.TestCase):
                 self.assertRaises(KeyError):
             build.configure_jobs(plistlib.dumps(jobs))
 
-    def test_servicesintelligenced_debug_stdio_redirected_to_dev_null(self):
+    def test_servicesintelligenced_debug_stdio_keys_removed(self):
         stock = stock_jobs()
         stock['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.servicesintelligenced.plist'] = {
             'Label': 'com.apple.servicesintelligenced',
@@ -103,8 +103,8 @@ class BoardJobs(unittest.TestCase):
         with patch.object(build, 'stock_launchd', return_value=stock):
             cache = build.configure_jobs(plistlib.dumps(board_jobs()))
         si = cache['LaunchDaemons']['/System/Library/LaunchDaemons/com.apple.servicesintelligenced.plist']
-        self.assertEqual(si['StandardErrorPath'], '/dev/null')
-        self.assertEqual(si['StandardOutPath'], '/dev/null')
+        self.assertNotIn('StandardErrorPath', si)
+        self.assertNotIn('StandardOutPath', si)
 
     def test_missing_daemon_executables_are_disabled(self):
         stock = stock_jobs()
