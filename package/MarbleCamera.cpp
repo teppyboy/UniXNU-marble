@@ -114,7 +114,7 @@ int railSet(void *, enum marble_camera_rail rail, bool on)
         return 0;
     }
     static const char *const names[] = {
-        "ldo4h", "ldo5j", "ldo1j", "ldo2j", "ldo3j", "ldo4j", "ldo6j", "ldo7j",
+        "ldoh4", "ldoj5", "ldoj1", "ldoj2", "ldoj3", "ldoj4", "ldoj6", "ldoj7",
     };
     static const uint32_t mv[] = {1800, 1800, 1000, 1200, 2800, 2800, 2800, 2800};
     if ((unsigned)rail >= sizeof(names) / sizeof(names[0])) return -1;
@@ -334,8 +334,11 @@ bool start()
         cam = nullptr;
         return false;
     }
-    IOLog("MarbleCamera: CCI hwver cci0=0x%08x cci1=0x%08x\n",
-          rd(cam->cci[0], 0u), rd(cam->cci[1], 0u));
+    IOLog("MarbleCamera: CCI hwver cci0=0x%08x cci1=0x%08x gdsc=0x%08x cci0_cbcr=0x%08x cci1_cbcr=0x%08x\n",
+          rd(cam->cci[0], 0u), rd(cam->cci[1], 0u),
+          rd(cam->camcc, MARBLE_CAMCC_TITAN_TOP_GDSC + CamccGdscCfg),
+          rd(cam->camcc, MARBLE_CAMCC_CCI0_BRANCH),
+          rd(cam->camcc, MARBLE_CAMCC_CCI1_BRANCH));
     return true;
 }
 
