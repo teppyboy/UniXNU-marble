@@ -135,12 +135,13 @@ class CompileRecords(unittest.TestCase):
             os.environ.pop('MARBLE_RECORDS', None)
             pairs = list(board.board_sources())
         sources = {source.stem: source for _, source in pairs}
-        self.assertEqual(len(sources), 77)
+        self.assertEqual(len(sources), 78)
         self.assertEqual(sources['MarbleAdsp'], out / 'MarbleAdsp.cpp')
         self.assertIn('MarbleCamera', sources)
         self.assertIn('MarbleCameraCci', sources)
         self.assertIn('MarbleCameraCsi', sources)
         self.assertIn('MarbleCameraPower', sources)
+        self.assertIn('MarbleCameraPm8008', sources)
         self.assertEqual(sources['NativeResident'], out / 'NativeResident.cpp')
         self.assertIn('MarbleVideoCc', sources)
         self.assertIn('IrisVpu', sources)
@@ -156,7 +157,7 @@ class CompileRecords(unittest.TestCase):
                      'qbt_geni', 'qbt_linux', 'qbt_transport'}
         derived = (set(sources) | {Path(name).stem for name in build.RUNTIME_UNITS}
                    | cellular | bluetooth)
-        self.assertEqual(len(derived), 95)
+        self.assertEqual(len(derived), 96)
         self.assertLessEqual(set(records.load_recipes()['units']), derived)
         self.assertEqual([source.stem for _, source in build.storage_units(
             REPO, self.root / 'storage')],

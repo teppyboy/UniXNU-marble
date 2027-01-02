@@ -1022,6 +1022,232 @@ int main(void)
 }
 '''
 
+PM8008_C = r'''
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "MarbleCameraPm8008.h"
+
+static int failures;
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { \
+        failures++; \
+        fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+        fprintf(stderr, __VA_ARGS__); \
+        fputc('\n', stderr); \
+    } \
+} while (0)
+
+struct pm_txn {
+    uint8_t addr;
+    uint16_t reg;
+    uint8_t len;
+    uint8_t data[4];
+    bool write;
+};
+
+struct pm_mock {
+    struct pm_txn log[64];
+    int nlog;
+    uint8_t chip_en;
+    uint8_t ldo_en[7];
+    uint8_t mode[7];
+    uint16_t vset[7];
+    uint8_t status[7];
+    unsigned delay_total;
+    int delays;
+    bool fail_write;
+};
+
+static int pm_ldo_index(uint16_t reg)
+{
+    if (reg >= 0x4000u && reg < 0x4700u)
+        return (int)((reg - 0x4000u) / 0x100u);
+    return -1;
+}
+
+static struct pm_txn *pm_record(struct pm_mock *m, uint8_t addr, uint16_t reg,
+                                const uint8_t *data, uint8_t len, bool write)
+{
+    struct pm_txn *t = &m->log[m->nlog++];
+    memset(t, 0, sizeof(*t));
+    t->addr = addr;
+    t->reg = reg;
+    t->len = len;
+    t->write = write;
+    if (data)
+        for (uint8_t i = 0; i < len && i < 4u; ++i)
+            t->data[i] = data[i];
+    return t;
+}
+
+static int pm_mock_write(void *ctx, uint8_t addr, uint16_t reg, const uint8_t *data, uint8_t len)
+{
+    struct pm_mock *m = ctx;
+    pm_record(m, addr, reg, data, len, true);
+    if (m->fail_write)
+        return -1;
+    if (addr == MARBLE_PM8008_ADDR_CHIP && reg == MARBLE_PM8008_REG_CHIP_EN && len == 1u)
+        m->chip_en = data[0];
+    const int idx = pm_ldo_index(reg);
+    if (addr == MARBLE_PM8008_ADDR_LDO && idx >= 0) {
+        if (reg == (uint16_t)(0x4000u + (unsigned)idx * 0x100u + MARBLE_PM8008_LDO_MODE_CTL1) && len == 1u)
+            m->mode[idx] = data[0];
+        if (reg == (uint16_t)(0x4000u + (unsigned)idx * 0x100u + MARBLE_PM8008_LDO_ENABLE) && len == 1u)
+            m->ldo_en[idx] = data[0];
+        if (reg == (uint16_t)(0x4000u + (unsigned)idx * 0x100u + MARBLE_PM8008_LDO_VSET) && len == 2u)
+            m->vset[idx] = (uint16_t)(data[0] | ((uint16_t)data[1] << 8));
+    }
+    return 0;
+}
+
+static int pm_mock_read(void *ctx, uint8_t addr, uint16_t reg, uint8_t *data, uint8_t len)
+{
+    struct pm_mock *m = ctx;
+    pm_record(m, addr, reg, NULL, len, false);
+    memset(data, 0, len);
+    if (addr == MARBLE_PM8008_ADDR_CHIP && reg == MARBLE_PM8008_REG_CHIP_EN && len == 1u)
+        data[0] = m->chip_en;
+    const int idx = pm_ldo_index(reg);
+    if (addr == MARBLE_PM8008_ADDR_LDO && idx >= 0 && len == 1u) {
+        switch (reg & 0xffu) {
+        case MARBLE_PM8008_LDO_MODE_CTL1: data[0] = m->mode[idx]; break;
+        case MARBLE_PM8008_LDO_ENABLE: data[0] = m->ldo_en[idx]; break;
+        case MARBLE_PM8008_LDO_STATUS1: data[0] = m->status[idx]; break;
+        default: break;
+        }
+    }
+    return 0;
+}
+
+static void pm_mock_delay(void *ctx, unsigned us)
+{
+    struct pm_mock *m = ctx;
+    m->delay_total += us;
+    m->delays++;
+}
+
+static struct marble_camera_pm8008_io pm_io_for(struct pm_mock *m)
+{
+    struct marble_camera_pm8008_io io = {
+        .context = m,
+        .write = pm_mock_write,
+        .read = pm_mock_read,
+        .delay_us = pm_mock_delay,
+    };
+    return io;
+}
+
+static void test_pm8008_enable_disable(void)
+{
+    struct pm_mock m;
+    memset(&m, 0, sizeof(m));
+    m.status[0] = MARBLE_PM8008_VREG_READY_BIT;
+    struct marble_camera_pm8008_io io = pm_io_for(&m);
+    struct marble_camera_pm8008 p;
+    marble_camera_pm8008_init(&p, &io);
+
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_L1J, 1000u) == 0,
+          "L1J enable");
+    CHECK(m.chip_en == MARBLE_PM8008_CHIP_ENABLE_BIT, "chip enable 0x%02x", m.chip_en);
+    CHECK(m.vset[0] == 1000u, "L1J vset %u", m.vset[0]);
+    CHECK(m.mode[0] == MARBLE_PM8008_MODE_NPM, "L1J mode 0x%02x", m.mode[0]);
+    CHECK(m.ldo_en[0] == MARBLE_PM8008_ENABLE_BIT, "L1J enable 0x%02x", m.ldo_en[0]);
+    CHECK(marble_camera_pm8008_ldo_is_on(&p, MARBLE_PM8008_LDO_L1J), "L1J on");
+
+    /* Wire format: chip at 0x0c, LDOs at 0x0d, 16-bit BE register address. */
+    CHECK(m.nlog == 8, "txn count %d", m.nlog);
+    CHECK(m.log[0].write == false && m.log[0].addr == 0x0cu && m.log[0].reg == 0x950u,
+          "chip read 0x%04x", m.log[0].reg);
+    CHECK(m.log[1].write && m.log[1].addr == 0x0cu && m.log[1].reg == 0x950u &&
+          m.log[1].data[0] == 0x01u, "chip write");
+    CHECK(m.log[2].write && m.log[2].addr == 0x0du && m.log[2].reg == 0x4040u &&
+          m.log[2].len == 2u && m.log[2].data[0] == 0xe8u && m.log[2].data[1] == 0x03u,
+          "L1J VSET write 0x%02x%02x", m.log[2].data[1], m.log[2].data[0]);
+    /* 20 us + 1000 mV * 1000 / 38400 = 47 us. */
+    CHECK(m.delay_total == 2000u + 47u, "delay total %u", m.delay_total);
+
+    /* Second enable is a no-op. */
+    int before = m.nlog;
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_L1J, 1000u) == 0, "repeat enable");
+    CHECK(m.nlog == before, "repeat enable emitted %d", m.nlog - before);
+
+    CHECK(marble_camera_pm8008_ldo_disable(&p, MARBLE_PM8008_LDO_L1J) == 0, "L1J disable");
+    CHECK(m.ldo_en[0] == 0u, "L1J enable reg 0x%02x", m.ldo_en[0]);
+    CHECK(m.chip_en == 0u, "chip disabled with last LDO 0x%02x", m.chip_en);
+    CHECK(!marble_camera_pm8008_ldo_is_on(&p, MARBLE_PM8008_LDO_L1J), "L1J off");
+    CHECK(marble_camera_pm8008_ldo_disable(&p, MARBLE_PM8008_LDO_L1J) == 0, "repeat disable");
+}
+
+static void test_pm8008_voltage_rounding_and_ready(void)
+{
+    struct pm_mock m;
+    memset(&m, 0, sizeof(m));
+    m.status[2] = MARBLE_PM8008_VREG_READY_BIT;
+    struct marble_camera_pm8008_io io = pm_io_for(&m);
+    struct marble_camera_pm8008 p;
+    marble_camera_pm8008_init(&p, &io);
+
+    /* 1002 mV rounds up to the 1008 mV stepper grid. */
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_L3J, 1002u) == 0,
+          "L3J enable");
+    CHECK(m.vset[2] == 1008u, "L3J vset %u", m.vset[2]);
+    CHECK(m.log[2].reg == 0x4240u, "L3J VSET reg 0x%04x", m.log[2].reg);
+
+    /* Invalid arguments are rejected before any transfer. */
+    int before = m.nlog;
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_COUNT, 1000u) == MARBLE_PM8008_ERR_LDO,
+          "invalid ldo");
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_L5J, 100u) == MARBLE_PM8008_ERR_VOLTAGE,
+          "low voltage");
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_L5J, 4000u) == MARBLE_PM8008_ERR_VOLTAGE,
+          "high voltage");
+    CHECK(m.nlog == before, "rejected calls emitted %d", m.nlog - before);
+}
+
+static void test_pm8008_ready_timeout(void)
+{
+    struct pm_mock m;
+    memset(&m, 0, sizeof(m)); /* STATUS1 never reports VREG_READY */
+    struct marble_camera_pm8008_io io = pm_io_for(&m);
+    struct marble_camera_pm8008 p;
+    marble_camera_pm8008_init(&p, &io);
+
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_L2J, 1200u) ==
+          MARBLE_PM8008_ERR_READY, "ready timeout rc");
+    CHECK(m.ldo_en[1] == 0u, "L2J left enabled 0x%02x", m.ldo_en[1]);
+    CHECK(m.chip_en == 0u, "chip left enabled 0x%02x", m.chip_en);
+    CHECK(!marble_camera_pm8008_ldo_is_on(&p, MARBLE_PM8008_LDO_L2J), "L2J off");
+    /* 2000 us chip delay + 10 attempts * (20 + 1200 * 1000 / 38400 = 52 us). */
+    CHECK(m.delays == 11, "delays %d", m.delays);
+    CHECK(m.delay_total == 2000u + 10u * 52u, "delay total %u", m.delay_total);
+
+    /* A write error is reported and the chip stays off. */
+    memset(&m, 0, sizeof(m));
+    m.fail_write = true;
+    io = pm_io_for(&m);
+    marble_camera_pm8008_init(&p, &io);
+    CHECK(marble_camera_pm8008_ldo_enable(&p, MARBLE_PM8008_LDO_L1J, 1000u) ==
+          MARBLE_PM8008_ERR_IO, "write error rc");
+    CHECK(!p.chip_on, "chip_on after write error");
+}
+
+int main(void)
+{
+    test_pm8008_enable_disable();
+    test_pm8008_voltage_rounding_and_ready();
+    test_pm8008_ready_timeout();
+    if (failures) {
+        fprintf(stderr, "PM8008 harness: %d failure(s)\n", failures);
+        return 1;
+    }
+    puts("PM8008 harness: PASS");
+    return 0;
+}
+'''
+
 
 CSI_C = r"""
 #include <stdbool.h>
@@ -1486,6 +1712,7 @@ def main():
     required = [repo / 'package' / name for name in (
         'MarbleCameraRegs.h', 'MarbleCameraCci.h', 'MarbleCameraCci.c',
         'MarbleCameraPower.h', 'MarbleCameraPower.c',
+        'MarbleCameraPm8008.h', 'MarbleCameraPm8008.c',
         'MarbleCameraCsi.h', 'MarbleCameraCsi.c')]
     missing = [str(p) for p in required if not p.exists()]
     if missing:
@@ -1496,12 +1723,15 @@ def main():
         compile_run(tmp, 'cci_power', CCI_POWER_C,
                     [repo / 'package/MarbleCameraCci.c',
                      repo / 'package/MarbleCameraPower.c'])
+        compile_run(tmp, 'pm8008', PM8008_C,
+                    [repo / 'package/MarbleCameraPm8008.c'])
         record_path = tmp / 'frame.rwframe'
         compile_run(tmp, 'csi', CSI_C,
                     [repo / 'package/MarbleCameraCsi.c'], args=(str(record_path),))
         check_capture_end_to_end(tmp, record_path)
     print('PASS marble camera driver host tests (CCI probe/recover, power '
-          'sequencing/rollback, CSI pipeline/RWFRAME1, capture end-to-end)')
+          'sequencing/rollback, PM8008J LDO protocol, CSI pipeline/RWFRAME1, '
+          'capture end-to-end)')
     return 0
 
 

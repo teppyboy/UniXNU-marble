@@ -45,6 +45,7 @@ BOOT_UNITS = (
     'package/MarbleCamera.cpp',
     'package/MarbleCameraCci.c',
     'package/MarbleCameraCsi.c',
+    'package/MarbleCameraPm8008.c',
     'package/MarbleCameraPower.c',
     'package/MarbleCharging.cpp',
     'package/MarbleCpu.cpp',
