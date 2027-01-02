@@ -11,7 +11,7 @@ struct fixture {
     uint8_t received[70000], tx_frame[70000]; unsigned tx_count, tx_need;
     uint8_t patch[1001], nvm[603], downloaded[2048]; size_t downloaded_length, download_size;
     bool progress_acks, progress_loss, speed_reply; unsigned progress_sent; uint64_t progress_delay, speed_settle, speed_command_at;
-    unsigned download_mode, failed_opcode; bool missing_replies, missing_wake, board_specific;
+    unsigned download_mode, failed_opcode; bool missing_replies, missing_wake, board_specific, tlv_error;
     bool nvm_edited, address_written, wake_armed, hardware_fault, clock_fault, wake_in_stop, uart_stopped;
     unsigned trace_tx, trace_rx; uint8_t trace_type, trace_bytes[258]; size_t trace_length;
 };
@@ -49,6 +49,7 @@ static void controller(struct fixture *f,const uint8_t *p,unsigned n){
             if(!f->downloaded_length){assert(bytes>=28);f->download_size=(le32(param+2)>>8)+4;f->download_mode=param[2]==1?param[16]:0;}
             assert(f->downloaded_length+bytes<=sizeof(f->downloaded));memcpy(f->downloaded+f->downloaded_length,param+2,bytes);f->downloaded_length+=bytes;
             if(f->downloaded_length==f->download_size){
+                if(f->tlv_error)response[0]=0x10;
                 if(f->downloaded[0]==2){
                     const uint8_t *tag=f->downloaded+4;assert(le16(tag)==17);assert((tag[12]&0x80)&&tag[13]==17);
                     tag+=15;assert(le16(tag)==27&&(tag[12]&1));f->nvm_edited=true;
@@ -176,6 +177,19 @@ static void speed_settle(void){
     assert(!boot(f));assert(f->address_written);destroy(f);
     make(f,3);f->speed_settle=50000000;
     assert(!boot(f));assert(f->address_written);destroy(f);free(f);
+}
+/* A nonzero TLV status must complete the waiting command promptly with an
+ * error instead of waiting for QBT_COMMAND_TIMEOUT. */
+static void tlv_error_prompt(void){
+    /* Non-skip download: every segment waits for its own reply. */
+    struct fixture *f=calloc(1,sizeof(*f));make(f,0);f->tlv_error=true;
+    uint64_t start=f->now;assert(boot(f)==-EIO&&f->q->info.state==3);
+    assert(f->now-start<1000000000ULL);destroy(f);
+    /* Skip download: earlier-segment progress reports are consumed first, then
+     * the final segment error returns promptly. */
+    make(f,3);f->tlv_error=true;f->progress_acks=true;
+    start=f->now;assert(boot(f)==-EIO&&f->q->info.state==3);
+    assert(f->now-start<1000000000ULL);destroy(f);free(f);
 }
 static void failures(void){
     struct fixture *f=calloc(1,sizeof(*f));make(f,3);f->failed_opcode=0xfc17;assert(boot(f)==-EIO&&f->q->info.state==3);
@@ -359,4 +373,4 @@ static void refused_write(void){
     qbt_get_stats(f->q,&stats);assert(stats.tx_refused==5);
     destroy(f);free(f);
 }
-int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
+int main(void){initialization();tlv_error_prompt();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}

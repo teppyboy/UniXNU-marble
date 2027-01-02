@@ -41,6 +41,7 @@ struct qbt {
     uint8_t control[16]; unsigned control_length;
     uint8_t command[259]; unsigned command_length, command_offset;
     bool waiting, complete, speed_reply;
+    unsigned tlv_pending_earlier;
     uint16_t wait_opcode;
     uint8_t wait_event;
     uint8_t reply[258]; unsigned reply_length;

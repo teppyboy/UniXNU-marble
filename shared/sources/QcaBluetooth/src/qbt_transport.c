@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: APSL-2.0 */
 /* Copyright (c) 2026 daimile2 and contributors.
- * Adapted for WCN7850 and XNU arm64e. See qbt_transport.c.license. */
+ * Adapted for WCN6855 and XNU arm64e. See qbt_transport.c.license. */
 #include "qbt_transport.h"
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -11,6 +11,7 @@
 #include <sys/mbuf.h>
 #include <sys/mcache.h>
 #include <sys/proc.h>
+#include <kern/clock.h>
 #include <uuid/uuid.h>
 #include <skywalk/os_skywalk.h>
 #include <mach/mach_interface.h>
@@ -441,20 +442,51 @@ static errno_t bt_sk_getopt(kern_ctl_ref ref __unused,u_int32_t unit __unused,vo
     return e;
 }
 
+/* Firmware download spans hundreds of TLV segments plus NVM; allow a slow
+ * controller to finish while reporting progress and waking on completion. */
+#define BT_SK_WAIT_CHUNK_SECONDS 1
+#define BT_SK_STARTUP_TIMEOUT_SECONDS 180
+static int bt_sk_wait_locked(bool boot)
+{
+    uint64_t deadline;
+    clock_interval_to_deadline(BT_SK_STARTUP_TIMEOUT_SECONDS, 1000000000u, &deadline);
+    unsigned logged = 0;
+    for (;;) {
+        if (!(boot ? bt_sk.boot < 0 : bt_sk.power_pending)) return 0;
+        uint64_t now = mach_absolute_time();
+        if (now >= deadline) {
+            printf("[bluetooth sk] %s timed out after %us\n",
+                boot ? "boot" : "power", BT_SK_STARTUP_TIMEOUT_SECONDS);
+            return ETIMEDOUT;
+        }
+        uint64_t left_ns = 0;
+        absolutetime_to_nanoseconds(deadline - now, &left_ns);
+        uint64_t elapsed = (uint64_t)BT_SK_STARTUP_TIMEOUT_SECONDS * 1000000000ULL - left_ns;
+        if (elapsed / 1000000000ULL >= logged + 10) {
+            logged = (unsigned)(elapsed / 1000000000ULL);
+            printf("[bluetooth sk] %s still pending (%us)\n",
+                boot ? "boot" : "power", logged);
+        }
+        struct timespec chunk = { BT_SK_WAIT_CHUNK_SECONDS, 0 };
+        void *chan = boot ? (void *)&bt_sk.boot : (void *)&bt_sk.power_pending;
+        int error = msleep(chan, &bt_sk_lock, PZERO|PCATCH,
+            boot ? "btboot" : "btpower", &chunk);
+        if (error && error != EWOULDBLOCK) return error;
+    }
+}
 static int bt_sk_boot_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)
     int error=0,value;
     bt_sk_count(1);
     lck_mtx_lock(&bt_sk_lock);
-    struct timespec timeout={30,0};
-    while(bt_sk.boot<0 && !error) error=msleep(&bt_sk.boot,&bt_sk_lock,PZERO|PCATCH,"btboot",&timeout);
+    error=bt_sk_wait_locked(true);
     value=bt_sk.boot;
     lck_mtx_unlock(&bt_sk_lock);
     return error?error:SYSCTL_OUT(req,&value,sizeof(value));
 }
-SYSCTL_PROC(_kern,OID_AUTO,qbt_boot,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_boot_sysctl,"I","WCN7850 kernel bring-up result");
-SYSCTL_STRING(_kern,OID_AUTO,qbt_firmware,CTLFLAG_RD|CTLFLAG_LOCKED,bt_sk.firmware,sizeof(bt_sk.firmware),"WCN7850 firmware build label");
+SYSCTL_PROC(_kern,OID_AUTO,qbt_boot,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_boot_sysctl,"I","WCN6855 kernel bring-up result");
+SYSCTL_STRING(_kern,OID_AUTO,qbt_firmware,CTLFLAG_RD|CTLFLAG_LOCKED,bt_sk.firmware,sizeof(bt_sk.firmware),"WCN6855 firmware build label");
 
 /* BlueTool's sandbox denies sysctl writes, so reading this value requests startup
  * and waits for the worker's result. The worker keeps a running controller as it is. */
@@ -468,12 +500,11 @@ static int bt_sk_power_on_sysctl SYSCTL_HANDLER_ARGS
     bt_sk_count(0);
     lck_mtx_lock(&bt_sk_lock);
     error = bt_sk_request_power_locked();
-    struct timespec timeout={30,0};
-    while(bt_sk.power_pending && !error)error=msleep(&bt_sk.power_pending,&bt_sk_lock,PZERO|PCATCH,"btpower",&timeout);
+    if (!error) error = bt_sk_wait_locked(false);
     result=bt_sk.power_result;lck_mtx_unlock(&bt_sk_lock);
     return error?error:SYSCTL_OUT(req,&result,sizeof(result));
 }
-SYSCTL_PROC(_kern,OID_AUTO,qbt_power_on,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_power_on_sysctl,"I","WCN7850 startup request");
+SYSCTL_PROC(_kern,OID_AUTO,qbt_power_on,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_power_on_sysctl,"I","WCN6855 startup request");
 
 int qbt_transport_init(const struct qbt_transport_ops *ops, uint32_t speed)
 {
