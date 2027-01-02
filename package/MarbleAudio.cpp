@@ -463,6 +463,27 @@ static void testReceiver() {
         pin(kReceiverPin,0x201,0);
     }
 }
+static void logProbeCounters()
+{
+    unsigned stage=0;
+    if (!PE_parse_boot_argn("marble-ipa-stage",&stage,sizeof stage) ||
+        stage<38 || stage>kLastIpaStage) return;
+    IOLog("MarbleAudio: probe stage=%u graph=%d forte=%d/%d/%d dual=%d/%d prepare=%d/%d lpass=%u ports=%u swr=%u mic_clocks=%u mic_frames=%u mic_link=%u input=%u/%u\n",
+        stage,
+        native_xigua_graph[0], native_xigua_forte[0], native_xigua_forte[3], native_xigua_forte[14],
+        native_xigua_dual[0], native_xigua_dual[7],
+        native_xigua_prepare[0], native_xigua_prepare[7],
+        native_xigua_lpass[22], native_xigua_ports[20], native_xigua_swr[0],
+        native_xigua_mic_clocks[0][0], native_xigua_mic_frames[0][0], native_xigua_mic_link[0][0],
+        native_xigua_input[0], native_xigua_input_mics[0]);
+}
+static void logCallCounters()
+{
+    IOLog("MarbleAudio: call handset=%d/%d/%d/%d session=%d/%d duplex=%d/%d\n",
+        native_xigua_handset[1], native_xigua_handset[2], native_xigua_handset[3],
+        native_xigua_handset[30], native_xigua_session[3], native_xigua_session[4],
+        native_xigua_duplex[0], native_xigua_duplex[2]);
+}
 #endif
 // PID 2032 SYSCTRL2: each 6 dB step occupies 64 codes. Keep the
 // Music profile's fine attenuation and control bits at the audible end.
@@ -931,6 +952,7 @@ void worker(void *, wait_result_t) {
 #if MARBLE_VOICE_INPUTS
             if (probe.state==SpfReady) {
                 vgProbe();testReceiver();
+                logProbeCounters();
 #if MARBLE_VOICE_ALTERNATES
                 if (!native_xigua_graph[5] && !native_xigua_forte[7]) vgCheckTdm();
 #endif
@@ -967,6 +989,7 @@ void worker(void *, wait_result_t) {
             handsetBusy=true;
             IOLockUnlock(lock);
             vgHandset(call,early);
+            logCallCounters();
             IOLockLock(lock);
             ringRead=ringWritten=0;
             handsetBusy=false;
@@ -1273,6 +1296,9 @@ extern "C" void native_marble_audio_dma_prepare(uintptr_t smmu) {
     marble_audio_stats[40] = 8;
 #if MARBLE_VOICE_INPUTS
     unsigned stage=0;
+    // The RPC probe runs only from vgCheckModules (stages 42..51), so prepare
+    // the RPC SMMU arena only for those stages; later stages keep the SMMU and
+    // DMA window for live audio and calls.
     if (PE_parse_boot_argn("marble-ipa-stage",&stage,sizeof stage) && stage>=42 && stage<=51)
         native_xigua_rpc[1]=vgRpcPrepare();
 #endif
