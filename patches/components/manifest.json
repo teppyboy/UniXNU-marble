@@ -84,8 +84,8 @@
     "base": "e47c1b8de169cd2bd0b885c7d85e433010e3cdf2",
     "source": "shared/sources/GopFramebuffer",
     "files": 14,
-    "index_sha256": "553e4ed02e36b0e0069c599f9917852e0165bbcdea11ffbef8580f9967c778dd",
-    "sha256": "b02dca035d07194514e33eb38189072290a4384ca867269efaef9401a7454e6d"
+    "index_sha256": "ac323a13f65e17868795d8a0649d31efc4f5906e14d38b883d0278781965aef2",
+    "sha256": "f7da46d4cfc8900394946077cdd813d33f8288aaa6ee1cb61acf3e78a2ce274f"
   },
   "QcaBluetooth": {
     "url": "https://github.com/UniXNU/QcaBluetooth.git",
