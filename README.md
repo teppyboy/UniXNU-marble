@@ -11,23 +11,23 @@ Reference upstream: [UniXNU-fuxi](https://github.com/UniXNU/UniXNU-fuxi) (Xiaomi
 | --- | --- | --- |
 | CPU | ✅ Working | SM7475 7-core default (`cpus=7`, firmware owns `0x100`) or 8-core (`cpus=8`); topology-derived EPSS masks, DVFS, DDR BCM, thermal governor |
 | GPU | ✅ Working | Adreno 725 (`NativeMetal` `0aaf41e`), DCVS, persistent AIR cache v13, `0` refusals on live UI boots |
-| Internal Display | ✅ Working | 1080 × 2400, 120 Hz, DPU VIG0–VIG3 + LM0, BGRA, UBWC4 (`marble-dpu-ubwc=2`), HW VSync, WB_2/CWB_0 linear readback snapshots, Dynamic Island |
+| Internal Display | ✅ Working | 1080 × 2400, 120 Hz, DPU VIG0–VIG3 + LM0, BGRA, UBWC4 (`marble-dpu-ubwc=2`), HW VSync, WB_2/CWB_0 linear readback snapshots, Dynamic Island, symmetric `47 / 47 px` status bar spacing |
 | Video Decode | ✅ Working | `QcomIris` (`vpu20_4v.mbn`) + VideoToolbox HW H.264 decode verified live (`vt_hw` `pass=8 fail=0`, IOSurface `4/4`) |
 | Storage | ✅ Working | Native UFS, single-container dual-volume APFS (`disk1s1` sealed OS, `disk1s2` unencrypted Data), staged system apps (`52` apps, Safari/Settings/App Store verified live) |
 | Touch & Buttons | ✅ Working | Touch, wake recovery, power/volume keys |
 | USB | ✅ Working | RootStage resident USB default (`rootstage-runtime-usb=3`, `cpus=7`); 8-core Apple USB (`rootstage-runtime-usb=1`, `cpus=8`) boots `8/8` `ArmCpu`, SMMU conflict fix in re-test |
-| Wi-Fi & Net | ✅ Working | WCN6855 Wi-Fi (`en0` live traffic, IPv4/IPv6), AWDL/mDNS, LAN SSH (`dropbear` on port `2222`) |
-| Bluetooth | 🟡 Partial | Default `bluetooth=0`; `--bluetooth` brings up WCN6855 HCI (`3 Mbps` UART, `state=2`, `error=0`), `bluetoothd` exits `code=100` on early scan start before stabilizing |
-| Audio & Mic | ✅ Working | AudioReach TDM, dual AW88263 speakers, `HPMic` (`48 kHz`, `5` mic buffers / `24,000` samples verified live), call path, Forte ACDB |
-| Haptics | 🟡 Partial | SPMI actuator ready, `supportsHaptics=YES`, `kSystemSoundID_Vibrate` & `UIImpactFeedbackStyleMedium` live; `CoreHaptics` returns `code=4099` (`org.unixnu.marble.haptics` owns `VirtualAudioDevice_Actuator` id `51`, investigating `dacp` hookup) |
+| Wi-Fi & Net | ✅ Working | WCN6855 Wi-Fi (`en0` live traffic, IPv4/IPv6, `kCardCaps req_len=23 sae=1`, 5 GHz 80 MHz HE), AWDL/mDNS, LAN SSH (`dropbear` on port `2222`); cfg80211 `regulatory.db` not yet staged |
+| Bluetooth | ✅ Working | Unified image (`bluetooth=1`): WCN6855 HCI (`3 Mbps` UART, `power=1 result=0`, `bt_qca_misses=0` via kernel `wcn*` alias, `bt_code100=0`) |
+| Audio & Mic | ✅ Working | AudioReach TDM, dual AW88263 speakers, `HPMic` (`48 kHz`, `5` mic buffers / `24,000` samples), Forte ACDB, Hi-Res ALAC `44.1/16`, `48/24`, `96/24`, `192/24` verified via `AVAudioPlayer` (`zerofill_delta=0`, `write_status=0`, `latency_clamps=0`) |
+| Haptics | ✅ Working | SPMI actuator ready, `supportsHaptics=YES`, `MarbleHaptics.driver` verified live (`CoreHaptics` `pass=5 fail=0`) |
 | Battery & Charge | ✅ Working | Gauge telemetry, PD/MiPPS (`mi-pps=1` opt-in), thermal sharing (`MarbleThermalCentiC`), display-blank sync |
-| Sleep & Wake | 🟡 Partial | Display standby, retained sleep & PSCI wait; ADSP IPCC IRQ `261` wake loop / `IOPMrootDomain` hang under investigation |
+| Sleep & Wake | 🟡 Partial | Display standby, retained sleep & PSCI wait (`ArmCpu::quiesceCPU` preserves `cntv_ctl_el0` ENABLE across `ml_arm_sleep()`); full live suspend/resume cycle verification pending |
 | Sensors & ALS | ✅ Working | SLPI sensor registry, HID, raise detection (`pickup`), display-off gating, auto-brightness |
-| Cellular / Baseband | 🟡 Partial | Mav23 / `OS3.0.4.0.VMRMIXM`, IPA 5.1, QRTR, RMTFS, TFTP, `pdp_ip0..3` attached; live registration/data/voice/SMS requires a physical SIM (`BLOCKED_ON_USER_INPUT`) |
+| Cellular / Baseband | 🟡 Partial | Mav23 / `OS3.0.4.0.VMRMIXM`, IPA 5.1, QRTR, RMTFS, TFTP, `pdp_ip0..3` attached; live registration/data/voice/SMS requires a physical SIM (`BLOCKED_ON_SIM_CARD`) |
 | GNSS / GPS | ⏳ Pending | `com.apple.gpsd` disabled (stock binary expects Apple CoreGPS HAL); modem exposes QMI LOC (`0x10`), bridge not yet implemented |
-| Camera | ⏳ Pending | Routing table (`MarbleCameraWiring.h`) and RAW10 host capture tool (`capture_marble_camera.c`) only; hardware driver not enabled |
-| Apple Services | 🟡 Partial | `AppleAuthStore` (`5dcd67fc`): `unixnu-anisetted` (`:6969`), `unixnu-nacd` (`:19836`, APNs `364` d), `unixnu-sapd` (`:8099` stub), `:16970` refused, FairPlay pager opt-in; Apple ID / 2FA is `BLOCKED_ON_USER_INPUT` |
-| AppSync & RootHide | ✅ Working | `24C101` 16 KiB `UniXNUAppSync.dylib` + `libunixnu-ldid.dylib`, dynamic `.jbroot-*` trust (`4/4` probes run without static trustcache), path/`readdir`/`proc_pidpath`/`kern.bootargs` hiding (`16/17` unprivileged probe PASS), `libroothide` + `libellekit` + Irisin layout |
+| Camera | 🟡 Partial | `marble-camera=1`: `IMX355` (`0x1a`) & `GC02M1` (`0x37`) ACK live; slots `0` (`OV64B40`) & `1` (`S5K3P9SP04`) still NACK all scan addresses; `Camera.app` registered in LaunchServices (`DesiredIconState=True`) but hidden in `IconState` until a capture node/bridge is wired |
+| Apple Services | 🟡 Partial | `AppleAuthStore` (`5dcd67fc`): `unixnu-anisetted` (`:6969`, `/mescal-sign` `200` SAP-200), `unixnu-nacd` (`:19836`, APNs `364` d), `unixnu-sapd` (`:8099` stub), `:16970` closed, FairPlay pager opt-in; App Store loads live Vietnam storefront over HTTP/2 (`appstore_udp443=0`), Music `Library` works while `Radio`/`Search` still show `Cannot Connect` (`music_udp443=0`, `itunesstored` `eligibility.plist` denial observed); Apple ID / 2FA is `BLOCKED_ON_USER_INPUT` |
+| AppSync & RootHide | 🟡 Partial | `24C101` 16 KiB `UniXNUAppSync.dylib` + `libunixnu-ldid.dylib`, `unixnu-appinst` installs user IPAs via `IXAppInstallCoordinator`, path/`readdir`/`kern.bootargs` hiding (`16/17` unprivileged detect probe; `csops.self` expected on `/usr/libexec/` binary); `RootHide.app`/`irisin.app` `uicache -p` (`ApplicationType=System`) rejected by `lsd`, `sudo` hits `jbroot.c:49`, `MarbleProbeApp` hits container `process-fork` denial |
 | Apple SEP | ❌ Absent | No SEP hardware on SM7475: no passcode/APFS content protection, SIK attestation, Anisette BAA, hardware-backed Octagon, or Apple Pay |
 
 ### Diagnostics and checks
