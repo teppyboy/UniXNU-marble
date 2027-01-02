@@ -44,3 +44,5 @@ marble-bindfs-vget.patch
 marble-poster-cs-info.patch
 # fix(xnu): allow read-only hw.pagesize sysctl for WebKit GPU process
 marble-webkit-gpu-page-size.patch
+# fix(xnu): allow VideoToolbox user client past sandbox kobject filter
+marble-vt-kobj-grant.patch
