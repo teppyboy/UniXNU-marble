@@ -65,14 +65,17 @@ def parse_macho(path: Path):
     return 'arm64e'
 
 
-def sign_binary(binary: Path, identifier: str):
-    run([
+def sign_binary(binary: Path, identifier: str, entitlements_path: Path | None = None):
+    cmd = [
         'codesign', '--force', '--sign', '-',
         '--pagesize', str(PAGE_SIZE),
         '--digest-algorithm', 'sha256',
         '--identifier', identifier,
-        binary,
-    ])
+    ]
+    if entitlements_path is not None:
+        cmd += ['--entitlements', entitlements_path]
+    cmd.append(binary)
+    run(cmd)
     run(['codesign', '--verify', '--strict', binary])
 
 
@@ -136,6 +139,8 @@ def main():
     parser.add_argument('--sdk', default=None, help='iPhoneOS SDK path (default: xcrun --sdk iphoneos --show-sdk-path)')
     parser.add_argument('--identifier', default='org.unixnu.marble.keychainprobe',
                         help='code-signing identifier')
+    parser.add_argument('--entitled', action='store_true',
+                        help='build a companion entitled binary for software keychain round-trip testing')
     args = parser.parse_args()
 
     if not SOURCE.is_file():
@@ -153,7 +158,7 @@ def main():
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    binary = out_dir / 'marble-keychain-probe'
+    binary = out_dir / ('marble-keychain-probe-entitled' if args.entitled else 'marble-keychain-probe')
 
     run([
         'xcrun', 'clang',
@@ -169,7 +174,21 @@ def main():
         fail(f'compiler did not produce {binary}')
     binary.chmod(0o755)
 
-    sign_binary(binary, args.identifier)
+    expected_ents = {}
+    ent_path = None
+    if args.entitled:
+        expected_ents = {
+            'application-identifier': args.identifier,
+            'keychain-access-groups': [args.identifier],
+            'com.apple.private.security.no-container': True,
+        }
+        ent_path = out_dir / 'marble-keychain-probe-entitled.plist'
+        ent_path.write_bytes(plistlib.dumps(expected_ents))
+    try:
+        sign_binary(binary, args.identifier, ent_path)
+    finally:
+        if ent_path is not None:
+            ent_path.unlink(missing_ok=True)
 
     arch = parse_macho(binary)
     detail = codesign_detail(binary)
@@ -178,8 +197,8 @@ def main():
         fail(f'signed identifier is {signed_identifier!r}, expected {args.identifier!r}')
     frameworks = parse_frameworks(binary)
     entitlements = parse_entitlements(binary)
-    if entitlements:
-        fail(f'probe has unexpected entitlements: {sorted(entitlements)}')
+    if entitlements != expected_ents:
+        fail(f'probe entitlements mismatch: got {entitlements!r}, expected {expected_ents!r}')
 
     report = {
         'binary': str(binary),
@@ -193,7 +212,8 @@ def main():
         'entitlements': entitlements,
         'target': TARGET,
     }
-    report_path = out_dir / 'keychain-probe-report.json'
+    report_name = 'keychain-probe-entitled-report.json' if args.entitled else 'keychain-probe-report.json'
+    report_path = out_dir / report_name
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
     print(json.dumps(report, indent=2, sort_keys=True))
 
