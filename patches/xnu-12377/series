@@ -28,5 +28,7 @@ marble-executable-directory-search.patch
 marble-haptics-device-access.patch
 # feat(xnu): inject libunixnu_apple_auth_store.dylib into allowlisted Apple auth/store daemons (operator-authorized AppleAuthStore integration)
 apple-auth-store-inject.patch
+# fix(xnu): wire MarbleUiPolicy27 UI dylib injection and AMFI dyld policy hooks
+marble-phone-ui-startup.patch
 # feat(xnu): opt-in in-kernel FairPlay pager (unixnu-fp-pager=1) from AppleAuthStore
 fairplay-pager.patch

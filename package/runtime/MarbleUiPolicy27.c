@@ -240,6 +240,19 @@ int native_marble_ui_dyld_policy(proc_t process, int call, user_addr_t argument,
     return error;
 }
 
+static bool marble_ui_dylib_exists(const char *env_entry)
+{
+    static const char prefix[] = "DYLD_INSERT_LIBRARIES=";
+    if (!env_entry || strncmp(env_entry, prefix, sizeof(prefix) - 1)) return false;
+    const char *path = env_entry + sizeof(prefix) - 1;
+    if (!path[0] || strchr(path, ':')) return false;
+    vnode_t node = NULLVP;
+    if (vnode_lookup(path, 0, &node, vfs_context_current())) return false;
+    bool regular = vnode_vtype(node) == VREG;
+    vnode_put(node);
+    return regular;
+}
+
 const char *native_marble_ui_environment(vnode_t executable);
 const char *native_marble_ui_environment(vnode_t executable)
 {
@@ -255,23 +268,33 @@ const char *native_marble_ui_environment(vnode_t executable)
     // updates the display name and power state together on the main actor.
     if (!strcmp(path, "/Applications/Preferences.app/Preferences"))
         return "FEATUREFLAGS_ENABLED=WiFiKit/WiFiUIStatus";
-    if (launch_services_executable(path))
-        return "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleSystemContent.dylib";
-    if (power_thread_profile(path))
-        return "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePowerThreads.dylib";
+    if (launch_services_executable(path)) {
+        static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleSystemContent.dylib";
+        return marble_ui_dylib_exists(entry) ? entry : NULL;
+    }
+    if (power_thread_profile(path)) {
+        static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePowerThreads.dylib";
+        return marble_ui_dylib_exists(entry) ? entry : NULL;
+    }
     if (!strcmp(path, "/usr/libexec/audiomxd")) {
         unsigned wired = 0;
         if (PE_parse_boot_argn("marble-power", &wired, sizeof(wired)) && wired) return NULL;
-        return "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleAudioRetry.dylib";
+        static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleAudioRetry.dylib";
+        return marble_ui_dylib_exists(entry) ? entry : NULL;
     }
-    if (!strcmp(path, "/usr/libexec/driverkitd"))
-        return "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleExecutablePath.dylib";
+    if (!strcmp(path, "/usr/libexec/driverkitd")) {
+        static const char entry[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarbleExecutablePath.dylib";
+        return marble_ui_dylib_exists(entry) ? entry : NULL;
+    }
     bool layout = phone_ui_executable(path), appsync = appsync_executable(path);
+    if (!layout && !appsync) return NULL;
+    static const char phone_ui[] = "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePhoneUI.dylib";
+    if (layout && !marble_ui_dylib_exists(phone_ui)) layout = false;
     if (!layout && !appsync) return NULL;
     IOLog("MarbleUI environment path=%s\n", path);
     if (appsync) {
         return layout ? "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePhoneUI.dylib:/usr/lib/UniXNUAppSync.dylib" :
             "DYLD_INSERT_LIBRARIES=/usr/lib/UniXNUAppSync.dylib";
     }
-    return "DYLD_INSERT_LIBRARIES=/System/Library/Extensions/NativeAdrenoMetal.bundle/MarblePhoneUI.dylib";
+    return phone_ui;
 }
