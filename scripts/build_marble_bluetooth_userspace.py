@@ -337,9 +337,13 @@ def main():
         parser.error('--advertising-instances requires --coherent-advertising')
     out = args.output.resolve()
     version = plistlib.loads((args.os_root / 'System/Library/CoreServices/SystemVersion.plist').read_bytes())
-    if version['ProductBuildVersion'] != SYSTEM['build']:
+    if (version.get('ProductVersion') != SYSTEM['version']
+            or version.get('ProductBuildVersion') != SYSTEM['build']):
         raise ValueError('BlueTool requires the original archived system')
     source = args.os_root / 'usr/sbin/BlueTool'
+    daemon_source = args.os_root / 'usr/sbin/bluetoothd'
+    if hashlib.sha256(daemon_source.read_bytes()).hexdigest() != DAEMON_SHA256:
+        raise ValueError('Unrecognized archived bluetoothd')
     (out / 'bin').mkdir(parents=True, exist_ok=True)
     (out / 'xpc').mkdir(exist_ok=True)
     binary = out / 'bin/unixnu-BlueTool'
@@ -361,7 +365,7 @@ def main():
     if plistlib.loads(signed_entitlements) != service_entitlements:
         raise ValueError('BlueTool entitlements differ')
     daemon = out / 'bin/bluetoothd'
-    daemon_patches = patch_daemon(args.os_root / 'usr/sbin/bluetoothd', daemon,
+    daemon_patches = patch_daemon(daemon_source, daemon,
                                  out / 'bluetoothd.entitlements.plist', args.experimental_advertising,
                                  args.coherent_advertising, args.advertising_instances)
     original = launchd_cache(args.baseline_addon)

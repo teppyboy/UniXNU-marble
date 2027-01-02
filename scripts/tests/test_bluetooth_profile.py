@@ -1,5 +1,6 @@
 import hashlib
 import plistlib
+import struct
 import sys
 import tempfile
 import unittest
@@ -30,7 +31,8 @@ class BluetoothProfile(unittest.TestCase):
         files: dict[str, tuple[int, bytes]] = dict.fromkeys(bt.OVERLAYS, (0o755, b'overlay'))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            blob = b'firmware'
+            blob = (struct.pack('<I', (24 << 8) | 1) + struct.pack('<II', 24, 24)
+                    + bytes([1, 0, 3, 0]) + bytes(12))
             manifest = {'files': {'hpbtfw21.tlv': {'bytes': len(blob), 'sha256': hashlib.sha256(blob).hexdigest()}}}
             with self.assertRaises(FileNotFoundError):
                 bt.stage(files, root, manifest)
@@ -83,21 +85,38 @@ class BluetoothProfile(unittest.TestCase):
 
     def test_archived_system_build(self):
         import build_marble_bluetooth_userspace as userspace
-        def build(product_build):
+        daemon = b'fixture bluetoothd'
+        def build(product_build, product_version=None, daemon_bytes=daemon, daemon_sha=None):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 plist = root / 'os/System/Library/CoreServices/SystemVersion.plist'
                 plist.parent.mkdir(parents=True)
-                plist.write_bytes(plistlib.dumps({'ProductBuildVersion': product_build,
-                                                  'ProductVersion': target.SYSTEM['version']}))
+                plist.write_bytes(plistlib.dumps({
+                    'ProductBuildVersion': product_build,
+                    'ProductVersion': product_version or target.SYSTEM['version']}))
+                bluetoothd = root / 'os/usr/sbin/bluetoothd'
+                bluetoothd.parent.mkdir(parents=True)
+                bluetoothd.write_bytes(daemon_bytes)
+                out = root / 'out'
                 argv = ['build_marble_bluetooth_userspace', '--baseline-addon', str(root / 'addon'),
-                        '--os-root', str(root / 'os'), '--output', str(root / 'out')]
+                        '--os-root', str(root / 'os'), '--output', str(out)]
+                expected = daemon_sha or hashlib.sha256(daemon_bytes).hexdigest()
                 with patch.object(sys, 'argv', argv), \
+                        patch.object(userspace, 'DAEMON_SHA256', expected), \
                         patch.object(userspace.subprocess, 'run', side_effect=RuntimeError('compiler invoked')):
-                    return userspace.main()
+                    try:
+                        userspace.main()
+                    except Exception as error:
+                        if not isinstance(error, RuntimeError):
+                            self.assertFalse(out.exists(), 'output written before validation')
+                        raise
         # The BlueTool source comes from the OS volume being packaged, not from the Data record.
         with self.assertRaisesRegex(ValueError, 'original archived system'):
             build('22H384')
+        with self.assertRaisesRegex(ValueError, 'original archived system'):
+            build(target.SYSTEM['build'], product_version='27.3.0')
+        with self.assertRaisesRegex(ValueError, 'Unrecognized archived bluetoothd'):
+            build(target.SYSTEM['build'], daemon_bytes=b'other', daemon_sha=hashlib.sha256(daemon).hexdigest())
         with self.assertRaisesRegex(RuntimeError, 'compiler invoked'):
             build(target.SYSTEM['build'])
 

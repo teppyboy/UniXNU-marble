@@ -6,9 +6,22 @@
 #include <sys/uio.h>
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
+#include <libkern/crypto/sha2.h>
 #include <IOKit/IOLib.h>
 #include "MarbleBluetoothFirmware.h"
 extern volatile int marble_addon_install_result;
+struct marble_bt_firmware_manifest_entry {
+    const char *name;
+    uint32_t size;
+    uint8_t sha256[32];
+};
+#include "MarbleBluetoothFirmwareManifest.inc"
+static const struct marble_bt_firmware_manifest_entry *firmware_manifest_lookup(const char *name)
+{
+    for(size_t i=0;i<sizeof(marble_bt_firmware_manifest)/sizeof(marble_bt_firmware_manifest[0]);i++)
+        if(!strcmp(marble_bt_firmware_manifest[i].name,name))return &marble_bt_firmware_manifest[i];
+    return NULL;
+}
 static bool firmware_name(const char *name) {
     if(!name || strncmp(name,"qca/",4))return false;
     name+=4;size_t n=strlen(name);if(n<8 || n>40)return false;
@@ -42,6 +55,23 @@ int marble_bt_firmware_read(const char *name,uint8_t **data,size_t *size) {
         }
     }
     if(vp)vnode_close(vp,FREAD,ctx);
+    if(!error) {
+        const char *base=name+4;
+        const struct marble_bt_firmware_manifest_entry *entry=firmware_manifest_lookup(base);
+        if(!entry) error=ENOENT;
+        else if(length!=entry->size) error=EINVAL;
+        else {
+            uint8_t digest[32];SHA256_CTX sha;
+            SHA256_Init(&sha);SHA256_Update(&sha,buffer,length);SHA256_Final(digest,&sha);
+            if(memcmp(digest,entry->sha256,sizeof(digest))) {
+                printf("[bluetooth fw] %s sha256 mismatch\n",base);
+                error=EINVAL;
+            } else if(!marble_bt_tlv_valid(buffer,length)) {
+                printf("[bluetooth fw] %s TLV validation failed\n",base);
+                error=EINVAL;
+            }
+        }
+    }
     if(error){if(buffer)IOFreeData(buffer,length);return error;}
     *data=buffer;*size=length;return 0;
 }
