@@ -137,6 +137,14 @@ assert park_block.index('ml_set_interrupts_enabled(interrupts)') > park_block.in
 patch = (repo / 'patches/xnu-11417/marble-retained-sleep.patch').read_text()
 assert '#define PMRD_OSLOG_ENABLED() (!native_marble_cpu_sleep_ready || !native_marble_cpu_sleep_ready())' in patch
 
+# ArmCpu::quiesceCPU must preserve cntv_ctl_el0 ENABLE while masking IMASK (bit 1)
+# before ml_arm_sleep() so retained_kernel_deadline() observes XNU's compare value.
+armcpu = (repo / 'shared/sources/ArmCpu/ArmCpu.cpp').read_text()
+quiesce = extract(armcpu, 'void ArmCpu::quiesceCPU (void)')
+assert 'ctl = (ctl & 1ULL) | 2ULL;' in quiesce
+assert quiesce.index('ctl = (ctl & 1ULL) | 2ULL;') < quiesce.index('ml_arm_sleep();')
+assert 'enableCPUTimeBase(false);' not in quiesce.split('ml_arm_sleep();')[0]
+
 sleep_harness = r'''
 #include <assert.h>
 #include <stdint.h>

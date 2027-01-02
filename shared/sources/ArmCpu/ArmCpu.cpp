@@ -927,7 +927,14 @@ void ArmCpu::quiesceCPU (void)
 {
   armcpu_quiesce_calls=armcpu_quiesce_calls+1;
   if (native_marble_cpu_sleep_ready && native_marble_cpu_sleep_ready() && ml_is_quiescing()) {
-    enableCPUTimeBase(false);
+    /* Mask the virtual timer IRQ without clearing ENABLE so
+     * retained_kernel_deadline() observes XNU's pending compare value.
+     * native_marble_retained_sleep() disables cntv_ctl_el0 before
+     * entering the PSCI suspend loop. */
+    uint64_t ctl = 0;
+    __asm__ volatile ("mrs %0, cntv_ctl_el0" : "=r" (ctl));
+    ctl = (ctl & 1ULL) | 2ULL;
+    __asm__ volatile ("msr cntv_ctl_el0, %0\n\tisb" :: "r" (ctl) : "memory");
     ml_arm_sleep();
   }
   if(diagnosePower)panic("ArmCpu: unsupported quiesce requested before timer/GIC disable caller=%p halt=%u timer=%llu phase=%u",__builtin_return_address(0),armcpu_halt_calls,armcpu_timer_interrupts,armcpu_irq_phase);

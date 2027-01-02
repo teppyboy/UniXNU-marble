@@ -299,6 +299,7 @@ class NativeHomeInput : public IOHIDDevice {
             IOReturn result = report(next->mask, next->timestamp);
             if (result) return result;
             if (wake) {
+                if (native_marble_cpu_display_power) native_marble_cpu_display_power(true);
                 if (auto *root = IOService::getPMRootDomain()) root->requestUserActive(this, "SideButton");
             }
             IOLockLock(queueLock);

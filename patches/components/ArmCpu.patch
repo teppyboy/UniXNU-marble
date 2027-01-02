@@ -1,5 +1,5 @@
 diff --git a/ArmCpu.cpp b/ArmCpu.cpp
-index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..3ea1be99acd79cf9570b09c0d13054c7b50d2fdd 100644
+index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..e0921e46da8315d7eadbfb8102e0717ab77814e2 100644
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
 @@ -3,17 +3,41 @@
@@ -406,7 +406,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..3ea1be99acd79cf9570b09c0d13054c7
  }
  
  extern "C" void armcpu_ipi_selftest (uint64_t aff)
-@@ -789,27 +914,35 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
+@@ -789,27 +914,42 @@ extern "C" void armcpu_ipi_selftest (uint64_t aff)
    uint64_t sgi = ((aff & 0xff00000000ULL) << 16) | ((aff & 0xff0000) << 16) | ((aff & 0xff00) << 8) | (1ULL << (aff & 0xff));
    armcpu_ipi_selftest_sent = armcpu_ipi_selftest_sent + 1;
    if (gSpiIpi) { spiIpiSend (gDist, static_cast<uint32_t> ((aff >> 8) & 7)); return; }
@@ -425,7 +425,14 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..3ea1be99acd79cf9570b09c0d13054c7
  {
    armcpu_quiesce_calls=armcpu_quiesce_calls+1;
 +  if (native_marble_cpu_sleep_ready && native_marble_cpu_sleep_ready() && ml_is_quiescing()) {
-+    enableCPUTimeBase(false);
++    /* Mask the virtual timer IRQ without clearing ENABLE so
++     * retained_kernel_deadline() observes XNU's pending compare value.
++     * native_marble_retained_sleep() disables cntv_ctl_el0 before
++     * entering the PSCI suspend loop. */
++    uint64_t ctl = 0;
++    __asm__ volatile ("mrs %0, cntv_ctl_el0" : "=r" (ctl));
++    ctl = (ctl & 1ULL) | 2ULL;
++    __asm__ volatile ("msr cntv_ctl_el0, %0\n\tisb" :: "r" (ctl) : "memory");
 +    ml_arm_sleep();
 +  }
    if(diagnosePower)panic("ArmCpu: unsupported quiesce requested before timer/GIC disable caller=%p halt=%u timer=%llu phase=%u",__builtin_return_address(0),armcpu_halt_calls,armcpu_timer_interrupts,armcpu_irq_phase);
@@ -445,7 +452,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..3ea1be99acd79cf9570b09c0d13054c7
    quiesceCPU ();
    setCPUState (kIOCPUStateStopped);
    __asm__ volatile ("msr daifset, #15" ::: "memory");
-@@ -826,25 +959,37 @@ static void cleanToMemory (const void *start, size_t length)
+@@ -826,25 +966,37 @@ static void cleanToMemory (const void *start, size_t length)
    uintptr_t line = static_cast<uintptr_t> (4) << ((ctr >> 16) & 15);
    uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~(line - 1), end = reinterpret_cast<uintptr_t> (start) + length;
    for (; address < end; address += line) { __asm__ volatile ("dc civac, %0" :: "r" (address) : "memory"); }
@@ -490,7 +497,7 @@ index 98b6c3c74c265997d15f57c4ca33bafb215d1e3a..3ea1be99acd79cf9570b09c0d13054c7
  }
  
  const OSSymbol *ArmCpu::getCPUName (void)
-@@ -940,3 +1085,13 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
+@@ -940,3 +1092,13 @@ extern "C" uint64_t armcpu_spi_count (uint32_t intid)
    }
    return 0;
  }
