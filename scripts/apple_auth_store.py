@@ -157,6 +157,230 @@ def download(url: str, dest: Path, expected_sha256: str):
         raise SystemExit(f'SHA-256 mismatch for {url}: got {actual}, expected {expected_sha256}')
 
 
+def _replace_anchor(text: str, old: str, new: str, label: str) -> str:
+    count = text.count(old)
+    if count != 1:
+        raise SystemExit(f'AppleAuthStore patch anchor mismatch ({label}): found {count}, expected 1')
+    return text.replace(old, new, 1)
+
+
+def patch_anisetted_source(src: Path, dest: Path) -> Path:
+    """Apply AppleAuthStore security patches (B1/B2) before compiling unixnu-anisetted."""
+    text = src.read_text(encoding='utf-8')
+    text = _replace_anchor(
+        text,
+        """static void
+fuxi_set_socket_flags(int fd)
+{
+    if (fd < 0) return;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}""",
+        """static void
+fuxi_set_socket_flags(int fd)
+{
+    if (fd < 0) return;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+
+static char g_import_token[65];
+static char g_enroll_token[65];
+
+static bool
+fuxi_write_token_file(const char *path, char *out, size_t cap)
+{
+    uint8_t raw[32];
+    static const char hex[] = "0123456789abcdef";
+    if (!path || !out || cap < 65u) return false;
+    arc4random_buf(raw, sizeof(raw));
+    for (size_t i = 0; i < sizeof(raw); ++i) {
+        out[i * 2u] = hex[raw[i] >> 4];
+        out[i * 2u + 1u] = hex[raw[i] & 0x0fu];
+    }
+    out[64] = '\\0';
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    (void)fchmod(fd, 0600);
+    bool ok = write(fd, out, 64) == 64;
+    (void)fsync(fd);
+    close(fd);
+    if (!ok) {
+        (void)unlink(path);
+        out[0] = '\\0';
+    }
+    return ok;
+}
+
+static bool
+fuxi_query_token(const char *path, char *out, size_t cap)
+{
+    if (!path || !out || cap == 0u) return false;
+    out[0] = '\\0';
+    const char *q = strchr(path, '?');
+    if (!q) return false;
+    q++;
+    while (*q) {
+        const char *amp = strchr(q, '&');
+        size_t seg = amp ? (size_t)(amp - q) : strlen(q);
+        if (seg > 6u && strncmp(q, "token=", 6u) == 0) {
+            size_t n = seg - 6u;
+            if (n == 0u || n >= cap) return false;
+            memcpy(out, q + 6u, n);
+            out[n] = '\\0';
+            return true;
+        }
+        if (!amp) break;
+        q = amp + 1;
+    }
+    return false;
+}
+
+static bool
+fuxi_token_matches(const char *provided, const char *expected)
+{
+    if (!provided || !expected || expected[0] == '\\0') return false;
+    size_t a = strlen(provided);
+    size_t b = strlen(expected);
+    if (a != b) return false;
+    unsigned char diff = 0u;
+    for (size_t i = 0; i < a; ++i) {
+        diff |= (unsigned char)(provided[i] ^ expected[i]);
+    }
+    return diff == 0u;
+}""",
+        'token auth helpers',
+    )
+    text = _replace_anchor(
+        text,
+        """        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/import")) {
+            if (strcmp(method, "POST") != 0 || req_body.empty()) {""",
+        """        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/import")) {
+            char req_token[65] = "";
+            if (!fuxi_query_token(path, req_token, sizeof(req_token)) ||
+                !fuxi_token_matches(req_token, g_import_token)) {
+                send_http_json(cfd, 403, "Forbidden", "{\\"error\\":\\"root_token_required\\"}");
+                close(cfd);
+                return;
+            }
+            if (strcmp(method, "POST") != 0 || req_body.empty()) {""",
+        'fairplay import root token',
+    )
+    text = _replace_anchor(
+        text,
+        """        std::string method = req_line.substr(0, sp1);
+        std::string path_str = req_line.substr(sp1 + 1u, sp2 - sp1 - 1u);
+        const char *path = path_str.c_str();
+
+        size_t content_len = 0u;""",
+        """        std::string method = req_line.substr(0, sp1);
+        std::string path_str = req_line.substr(sp1 + 1u, sp2 - sp1 - 1u);
+        const char *path = path_str.c_str();
+
+        char enroll_token[65] = "";
+        if (!fuxi_query_token(path, enroll_token, sizeof(enroll_token)) ||
+            !fuxi_token_matches(enroll_token, g_enroll_token)) {
+            send_http_json(cfd, 403, "Forbidden", "{\\"error\\":\\"root_token_required\\"}");
+            close(cfd);
+            return;
+        }
+
+        size_t content_len = 0u;""",
+        'enroll root token',
+    )
+    text = _replace_anchor(
+        text,
+        """    sa.sin_family = AF_INET;
+    sa.sin_port = htons(FUXI_ENROLL_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);""",
+        """    sa.sin_family = AF_INET;
+    sa.sin_port = htons(FUXI_ENROLL_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);""",
+        'enroll bind loopback',
+    )
+    text = _replace_anchor(
+        text,
+        """        os_log_error(g_log, "unixnu-anisetted: usb_debug enroll bind(0.0.0.0:%u) failed errno=%d",
+                     (unsigned)FUXI_ENROLL_PORT, errno);""",
+        """        os_log_error(g_log, "unixnu-anisetted: usb_debug enroll bind(127.0.0.1:%u) failed errno=%d",
+                     (unsigned)FUXI_ENROLL_PORT, errno);""",
+        'enroll bind log',
+    )
+    text = _replace_anchor(
+        text,
+        """    os_log_error(g_log, "unixnu-anisetted: usb_debug FairPlay enrollment listener active on 0.0.0.0:%u",
+                 (unsigned)FUXI_ENROLL_PORT);""",
+        """    os_log_error(g_log, "unixnu-anisetted: usb_debug FairPlay enrollment listener active on 127.0.0.1:%u (token file " FUXI_ENROLL_DIR ".token)",
+                 (unsigned)FUXI_ENROLL_PORT);""",
+        'enroll active log',
+    )
+    text = _replace_anchor(
+        text,
+        """    if (fuxi_is_usb_debug_boot()) {
+        pthread_t etid;
+        pthread_attr_t eattr;
+        pthread_attr_init(&eattr);
+        pthread_attr_setdetachstate(&eattr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&etid, &eattr, fuxi_enroll_server_thread, NULL);
+        pthread_attr_destroy(&eattr);
+    }""",
+        """    fuxi_mkdir_p("/private/var/db/unixnu-auth", 0700);
+    if (!fuxi_write_token_file("/private/var/db/unixnu-auth/.fairplay-import.token",
+                               g_import_token, sizeof(g_import_token))) {
+        g_import_token[0] = '\\0';
+        os_log_error(g_log, "unixnu-anisetted: failed to create fairplay import token; /v1/fairplay/import disabled");
+    }
+    if (fuxi_is_usb_debug_boot()) {
+        if (!fuxi_write_token_file(FUXI_ENROLL_DIR ".token",
+                                   g_enroll_token, sizeof(g_enroll_token))) {
+            g_enroll_token[0] = '\\0';
+            os_log_error(g_log, "unixnu-anisetted: failed to create enroll token; enrollment listener disabled");
+        } else {
+            pthread_t etid;
+            pthread_attr_t eattr;
+            pthread_attr_init(&eattr);
+            pthread_attr_setdetachstate(&eattr, PTHREAD_CREATE_DETACHED);
+            (void)pthread_create(&etid, &eattr, fuxi_enroll_server_thread, NULL);
+            pthread_attr_destroy(&eattr);
+        }
+    }""",
+        'token init in main',
+    )
+    text = _replace_anchor(
+        text,
+        """            int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);""",
+        """            int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);""",
+        'enroll upload mode',
+    )
+    text = _replace_anchor(
+        text,
+        """            (void)fchmod(fd, 0755);""",
+        """            (void)fchmod(fd, 0644);""",
+        'enroll upload fchmod',
+    )
+    text = _replace_anchor(
+        text,
+        """            char *argv_c[] = { (char *)(FUXI_ENROLL_DIR "/e2e_arm64e_wait"), NULL };""",
+        """            if (chmod(FUXI_ENROLL_DIR "/e2e_arm64e_wait", 0755) != 0 ||
+                access(FUXI_ENROLL_DIR "/libinproc_fpd.dylib", R_OK) != 0) {
+                send_http_json(cfd, 409, "Conflict", "{\\"error\\":\\"enroll_payload_missing\\"}");
+                close(cfd);
+                return;
+            }
+            char *argv_c[] = { (char *)(FUXI_ENROLL_DIR "/e2e_arm64e_wait"), NULL };""",
+        'enroll spawn payload gate',
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding='utf-8')
+    return dest
+
+
 def _patch_compat_passd_store(src: Path, work_src: Path) -> Path:
     """Fix FinanceKit CoreData redirect so currentQueryGeneration works on a real SQLite store."""
     text = src.read_text(encoding='utf-8')
@@ -373,6 +597,10 @@ def build_anisetted(src_root: Path, work: Path, sdk: str, target: str, out: Path
             and (aa_inc / 'apple_auth/core.hpp').is_file()):
         build_mbedcrypto(work, sdk, target, mbed_lib, mbed_inc)
         build_apple_auth(src_root, work, sdk, target, mbed_inc, aa_lib, aa_inc)
+    ani_src = patch_anisetted_source(
+        ani_dir / 'unixnu_anisetted.mm',
+        work / 'patched' / 'unixnu_anisetted.mm',
+    )
     fpdec_obj = work / 'fpdec.o'
     enroll_obj = work / 'redwood_fp_enroll.o'
     exe = out / 'unixnu-anisetted'
@@ -408,7 +636,7 @@ def build_anisetted(src_root: Path, work: Path, sdk: str, target: str, out: Path
         f'-I{ani_dir}',
         f'-I{aa_inc}',
         f'-I{mbed_inc}',
-        str(ani_dir / 'unixnu_anisetted.mm'), str(fpdec_obj), str(enroll_obj),
+        str(ani_src), str(fpdec_obj), str(enroll_obj),
         str(aa_lib), str(mbed_lib),
         '-framework', 'Foundation',
         '-framework', 'Security',

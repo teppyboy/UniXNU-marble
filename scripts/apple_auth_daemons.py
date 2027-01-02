@@ -9,6 +9,7 @@ import hashlib
 import inspect
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -31,6 +32,53 @@ PIN = {
 DEFAULT_SOURCE = (ROOT / 'outputs/UniXNU_marble/build/first-boot/orch-appleauth-research'
                   / 'slice1/scratch/AppleAuthStore')
 DEFAULT_SLOT = ROOT / 'outputs/UniXNU_marble/build/swarm-boot/compile-slot'
+
+# Pinned macOS restore slices fetched by nacd from Apple's CDN (iOSStore assets).
+NACD_MACOS_VERSION = '27.0.1'
+NACD_MACOS_BUILD = '26A434'
+SAPD_REQUIRED_ENTITLEMENTS = {
+    'com.apple.private.security.no-container': True,
+    'com.apple.private.security.no-sandbox': True,
+    'platform-application': True,
+    'com.apple.security.cs.allow-jit': True,
+    'com.apple.security.cs.allow-unsigned-executable-memory': True,
+    'dynamic-codesigning': True,
+}
+
+
+def system_identity(root: Path = ROOT) -> tuple[str, str]:
+    path = Path(root) / 'profiles/system.json'
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f'Cannot read system identity from {path}: {exc}') from exc
+    version = doc.get('version')
+    build = doc.get('build')
+    for label, value in (('version', version), ('build', build)):
+        if not isinstance(value, str) or not value or any(c in value for c in ' \t\r\n"\\'):
+            raise SystemExit(f'Invalid system {label} in {path}: {value!r}')
+    return version, build
+
+
+def identity_defines(version: str, build: str, macos_version: str | None = None,
+                     macos_build: str | None = None) -> list[str]:
+    flags = [f'-DUNIXNU_IOS_VERSION="{version}"', f'-DUNIXNU_IOS_BUILD="{build}"']
+    if macos_version is not None:
+        flags.append(f'-DUNIXNU_NAC_MACOS_VERSION="{macos_version}"')
+    if macos_build is not None:
+        flags.append(f'-DUNIXNU_NAC_MACOS_BUILD="{macos_build}"')
+    return flags
+
+
+def manifest_features(components: dict) -> dict:
+    return {
+        'sapd': {
+            'built': 'unixnu-sapd' in components,
+            'engines_staged': False,
+            'engines_reason': 'libCoreFP.so/libstoreapi.so/AOSKit slice are not staged; '
+                              'sapd runs as a stub and /sign returns 503',
+        },
+    }
 
 NACD_TARGET = 'arm64-apple-ios27.0'
 SAPD_TARGET = 'arm64-apple-ios17.0'
@@ -160,6 +208,238 @@ def replace_once(path: Path, old: str, new: str, label: str) -> None:
     if count != 1:
         raise SystemExit(f'Unicorn patch anchor mismatch ({label}) in {path}: found {count}, expected 1')
     path.write_text(text.replace(old, new, 1), encoding='utf-8')
+
+
+def _replace_anchor(text: str, old: str, new: str, label: str, expected: int = 1) -> str:
+    count = text.count(old)
+    if count != expected:
+        raise SystemExit(f'AppleAuthStore patch anchor mismatch ({label}): found {count}, expected {expected}')
+    return text.replace(old, new, expected)
+
+
+def patch_nacd_source(src: Path, dest: Path) -> Path:
+    """Patch unixnu-nacd: safe --port parsing (B16) and configured identities (B15)."""
+    text = src.read_text(encoding='utf-8')
+    text = _replace_anchor(
+        text,
+        """      if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+        port = static_cast<uint16_t>(atoi(argv[++i]));
+      } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {""",
+        """      if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+        const char* port_arg = argv[++i];
+        char* port_end = nullptr;
+        errno = 0;
+        unsigned long parsed = strtoul(port_arg, &port_end, 10);
+        if (errno != 0 || port_end == port_arg || *port_end != '\\0' ||
+            parsed == 0 || parsed > 65535) {
+          fprintf(stderr, "unixnu-nacd: invalid --port '%s' (expected 1..65535)\\n", port_arg);
+          return 2;
+        }
+        port = static_cast<uint16_t>(parsed);
+      } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {""",
+        'nacd port parsing',
+    )
+    text = _replace_anchor(
+        text,
+        '  std::string os_version = "24A446";',
+        '  std::string os_version = UNIXNU_IOS_BUILD;',
+        'nacd host identity build',
+        expected=2,
+    )
+    text = _replace_anchor(
+        text,
+        '      else if (name == "kern.osproductversion") answer = "27.0.1";',
+        '      else if (name == "kern.osproductversion") answer = UNIXNU_IOS_VERSION;',
+        'nacd emulated product version',
+    )
+    text = _replace_anchor(
+        text,
+        '        @"BuildVersion" : @"26A434",',
+        '        @"BuildVersion" : @UNIXNU_NAC_MACOS_BUILD,',
+        'nacd activation build',
+    )
+    text = _replace_anchor(
+        text,
+        '        @"ProductVersion" : @"27.0.1",',
+        '        @"ProductVersion" : @UNIXNU_NAC_MACOS_VERSION,',
+        'nacd activation version',
+    )
+    text = _replace_anchor(
+        text,
+        '  std::string image_cache_path() const { return state_dir_ + "/AppleAccount_26A434"; }\n'
+        '  std::string apsd_cache_path() const { return state_dir_ + "/apsd_26A434"; }',
+        '  std::string image_cache_path() const { return state_dir_ + "/AppleAccount_" UNIXNU_NAC_MACOS_BUILD; }\n'
+        '  std::string apsd_cache_path() const { return state_dir_ + "/apsd_" UNIXNU_NAC_MACOS_BUILD; }',
+        'nacd cache paths',
+    )
+    text = _replace_anchor(
+        text,
+        '      @"signer": @"unixnu-nacd (Unicorn ARM64 W^X + macOS 26A434 NAC & Zero-VM APNs)",',
+        '      @"signer": @"unixnu-nacd (Unicorn ARM64 W^X + macOS NAC & Zero-VM APNs)",',
+        'nacd signer label',
+    )
+    text = _replace_anchor(
+        text,
+        '    logf("APNS   extracting macOS 27.0.1 (26A434) apsd via HTTP Range...");',
+        '    logf("APNS   extracting macOS " UNIXNU_NAC_MACOS_VERSION " (" UNIXNU_NAC_MACOS_BUILD ") apsd via HTTP Range...");',
+        'nacd apsd fetch log',
+    )
+    text = _replace_anchor(
+        text,
+        '        logf("APNS   cached verified apsd_26A434 (%zu B sha256=%.16s dl=%.2fMB reqs=%llu in %lldms)",',
+        '        logf("APNS   cached verified apsd_" UNIXNU_NAC_MACOS_BUILD " (%zu B sha256=%.16s dl=%.2fMB reqs=%llu in %lldms)",',
+        'nacd apsd cache log',
+    )
+    text = _replace_anchor(
+        text,
+        '        logf("WARN   verified apsd_26A434 (%zu B) but cache write failed (errno=%d)",',
+        '        logf("WARN   verified apsd_" UNIXNU_NAC_MACOS_BUILD " (%zu B) but cache write failed (errno=%d)",',
+        'nacd apsd cache warn',
+    )
+    text = _replace_anchor(
+        text,
+        '    logf("FETCH  extracting macOS 27.0.1 (26A434) AppleAccount via HTTP Range...");',
+        '    logf("FETCH  extracting macOS " UNIXNU_NAC_MACOS_VERSION " (" UNIXNU_NAC_MACOS_BUILD ") AppleAccount via HTTP Range...");',
+        'nacd appleaccount fetch log',
+    )
+    text = _replace_anchor(
+        text,
+        '        logf("FETCH  cached verified AppleAccount_26A434 (%zu B sha256=%.16s dl=%.2fMB reqs=%llu in %lldms)",',
+        '        logf("FETCH  cached verified AppleAccount_" UNIXNU_NAC_MACOS_BUILD " (%zu B sha256=%.16s dl=%.2fMB reqs=%llu in %lldms)",',
+        'nacd appleaccount cache log',
+    )
+    text = _replace_anchor(
+        text,
+        '        logf("WARN   verified AppleAccount_26A434 (%zu B) but failed to cache (errno=%d)",',
+        '        logf("WARN   verified AppleAccount_" UNIXNU_NAC_MACOS_BUILD " (%zu B) but failed to cache (errno=%d)",',
+        'nacd appleaccount cache warn',
+    )
+    text = _replace_anchor(
+        text,
+        '      if (err_out) *err_out = "AppleAccount_26A434 unavailable";',
+        '      if (err_out) *err_out = "AppleAccount_" UNIXNU_NAC_MACOS_BUILD " unavailable";',
+        'nacd appleaccount error',
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding='utf-8')
+    return dest
+
+
+def patch_sapd_entitlements(src: Path, dest: Path) -> Path:
+    """Ensure sapd requests no-sandbox and platform-application (B3)."""
+    data = plistlib.loads(src.read_bytes())
+    if not isinstance(data, dict):
+        raise SystemExit(f'Unexpected sapd entitlements root in {src}')
+    data.update(SAPD_REQUIRED_ENTITLEMENTS)
+    missing = [key for key, value in SAPD_REQUIRED_ENTITLEMENTS.items() if data.get(key) is not value]
+    if missing:
+        raise SystemExit(f'sapd entitlements missing required keys: {missing}')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML))
+    return dest
+
+
+def patch_sapd_source(src: Path, dest: Path) -> Path:
+    """Patch unixnu-sapd: configured identity (B15) and optional-engine reporting (B14)."""
+    text = src.read_text(encoding='utf-8')
+    text = _replace_anchor(
+        text,
+        '#include "../anisetted/anisetted_http.h"',
+        '#include "anisetted_http.h"',
+        'sapd include path',
+    )
+    text = _replace_anchor(
+        text,
+        'static NSString *const kSapUserAgent = @"AppStore/3.0 iOS/27.0.1 model/iPhone18,3 hwp/t8150 build/24A446 (6; dt:370) AMS/1";',
+        'static NSString *const kSapUserAgent = @"AppStore/3.0 iOS/" UNIXNU_IOS_VERSION " model/iPhone18,3 hwp/t8150 build/" UNIXNU_IOS_BUILD " (6; dt:370) AMS/1";',
+        'sapd user agent',
+    )
+    text = _replace_anchor(
+        text,
+        '    std::string serial = "FUXI24A4460001";',
+        '    std::string serial = "FUXI" UNIXNU_IOS_BUILD "0001";',
+        'sapd serial',
+    )
+    text = _replace_anchor(
+        text,
+        """    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\\"ok\\":true,\\"sap_available\\":%s,\\"engine_loaded\\":%s,\\"sap_ready\\":%s,"
+             "\\"signed\\":%llu,\\"handshakes\\":%llu,"
+             "\\"nac_available\\":%s,\\"nac_engine_loaded\\":%s,\\"nac_ready\\":%s,"
+             "\\"nac_signed\\":%llu,\\"nac_handshakes\\":%llu}",
+             sap_avail ? "true" : "false",
+             sap_loaded ? "true" : "false",
+             sap_ready ? "true" : "false",
+             (unsigned long long)sap_signed,
+             (unsigned long long)sap_hs,
+             nac_avail ? "true" : "false",
+             nac_loaded ? "true" : "false",
+             nac_ready ? "true" : "false",
+             (unsigned long long)nac_signed,
+             (unsigned long long)nac_hs);""",
+        """    bool stub = !(sap_avail && nac_avail);
+    char buf[640];
+    snprintf(buf, sizeof(buf),
+             "{\\"ok\\":true,\\"sap_available\\":%s,\\"engine_loaded\\":%s,\\"sap_ready\\":%s,"
+             "\\"signed\\":%llu,\\"handshakes\\":%llu,"
+             "\\"nac_available\\":%s,\\"nac_engine_loaded\\":%s,\\"nac_ready\\":%s,"
+             "\\"nac_signed\\":%llu,\\"nac_handshakes\\":%llu,"
+             "\\"stub\\":%s,\\"reason\\":\\"%s\\"}",
+             sap_avail ? "true" : "false",
+             sap_loaded ? "true" : "false",
+             sap_ready ? "true" : "false",
+             (unsigned long long)sap_signed,
+             (unsigned long long)sap_hs,
+             nac_avail ? "true" : "false",
+             nac_loaded ? "true" : "false",
+             nac_ready ? "true" : "false",
+             (unsigned long long)nac_signed,
+             (unsigned long long)nac_hs,
+             stub ? "true" : "false",
+             stub ? "optional_engines_not_staged" : "");""",
+        'sapd unified health stub reporting',
+    )
+    text = _replace_anchor(
+        text,
+        """            bool nac_ok = g_nac.aoskit_available();
+            bool mescal_ok = g_sap.libs_available();
+            char buf[192];
+            int n = snprintf(buf, sizeof(buf),
+                             "{\\"status\\":\\"%s\\",\\"engine\\":\\"fuxi-sapd-nac\\",\\"aoskit\\":%s,\\"mescal\\":%s}",
+                             nac_ok ? "ok" : "unavailable",
+                             nac_ok ? "true" : "false",
+                             mescal_ok ? "true" : "false");""",
+        """            bool nac_ok = g_nac.aoskit_available();
+            bool mescal_ok = g_sap.libs_available();
+            bool stub = !(nac_ok && mescal_ok);
+            char buf[256];
+            int n = snprintf(buf, sizeof(buf),
+                             "{\\"status\\":\\"%s\\",\\"engine\\":\\"fuxi-sapd-nac\\",\\"aoskit\\":%s,\\"mescal\\":%s,"
+                             "\\"stub\\":%s,\\"reason\\":\\"%s\\"}",
+                             nac_ok ? "ok" : "unavailable",
+                             nac_ok ? "true" : "false",
+                             mescal_ok ? "true" : "false",
+                             stub ? "true" : "false",
+                             stub ? "optional_engines_not_staged" : "");""",
+        'sapd healthz stub reporting',
+    )
+    text = _replace_anchor(
+        text,
+        """    os_log_error(g_log, "unixnu-sapd: listening on 127.0.0.1:%u lib_dir=%{public}s fallback=%{public}s nac=%d sap=%d",
+                 (unsigned)port, g_sap.eng.lib_dir.c_str(), g_sap.eng.fallback_lib_dir.c_str(),
+                 g_nac.aoskit_available() ? 1 : 0, g_sap.libs_available() ? 1 : 0);""",
+        """    os_log_error(g_log, "unixnu-sapd: listening on 127.0.0.1:%u lib_dir=%{public}s fallback=%{public}s nac=%d sap=%d",
+                 (unsigned)port, g_sap.eng.lib_dir.c_str(), g_sap.eng.fallback_lib_dir.c_str(),
+                 g_nac.aoskit_available() ? 1 : 0, g_sap.libs_available() ? 1 : 0);
+    if (!g_sap.libs_available() || !g_nac.aoskit_available()) {
+        os_log_error(g_log, "unixnu-sapd: optional engines not staged (libCoreFP.so/libstoreapi.so/AOSKit); running as stub (/sign and /absinthe-sign return 503)");
+    }""",
+        'sapd optional engine startup log',
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding='utf-8')
+    return dest
 
 
 def patch_unicorn_ios_wx(src_dir: Path) -> None:
@@ -434,16 +714,19 @@ def build_nacd(src_root: Path, cache_dir: Path, sdk: str, unicorn_lib: Path,
                unicorn_inc: Path, out: Path) -> dict:
     nacd_dir = src_root / 'nacd'
     ipa_lib = ensure_ipa_nac_lib(cache_dir, sdk, unicorn_inc)
+    version, build = system_identity()
+    nacd_src = patch_nacd_source(nacd_dir / 'redwood_nacd.mm', cache_dir / 'patched' / 'redwood_nacd.mm')
     run([
         'xcrun', 'clang++',
         '-target', NACD_TARGET,
         '-isysroot', sdk,
         '-std=c++20', '-O2', '-g0', '-fobjc-arc',
         '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+        *identity_defines(version, build, NACD_MACOS_VERSION, NACD_MACOS_BUILD),
         f'-I{nacd_dir}',
         '-I', str(ensure_iosstore(cache_dir)),
         '-isystem', str(unicorn_inc),
-        str(nacd_dir / 'redwood_nacd.mm'),
+        str(nacd_src),
         str(ipa_lib),
         str(unicorn_lib),
         '-framework', 'Foundation',
@@ -468,8 +751,14 @@ def build_nacd(src_root: Path, cache_dir: Path, sdk: str, unicorn_lib: Path,
 
 def build_sapd(src_root: Path, sdk: str, unicorn_lib: Path, unicorn_inc: Path, out: Path) -> dict:
     sapd_dir = src_root / 'sapd'
+    version, build = system_identity()
     with tempfile.TemporaryDirectory(prefix='unixnu-sapd-obj-') as obj_td:
-        nac_obj = Path(obj_td) / 'absinthe_nac.o'
+        obj_dir = Path(obj_td)
+        nac_obj = obj_dir / 'absinthe_nac.o'
+        sapd_src = patch_sapd_source(sapd_dir / 'unixnu_sapd.mm', obj_dir / 'unixnu_sapd.mm')
+        entitlements = patch_sapd_entitlements(
+            sapd_dir / 'entitlements.plist', obj_dir / 'entitlements.plist'
+        )
         run([
             'xcrun', 'clang',
             '-target', SAPD_TARGET,
@@ -489,18 +778,19 @@ def build_sapd(src_root: Path, sdk: str, unicorn_lib: Path, unicorn_inc: Path, o
             '-std=c++17', '-O2', '-g0', '-fobjc-arc',
             '-Wall', '-Wextra',
             '-DFUXI_NAC_USE_UNICORN_HEADERS=1',
+            *identity_defines(version, build),
             '-isystem', str(unicorn_inc),
             f'-I{sapd_dir}', f'-I{src_root / "anisetted"}',
-            str(sapd_dir / 'unixnu_sapd.mm'),
+            str(sapd_src),
             str(nac_obj),
             str(unicorn_lib),
             '-framework', 'Foundation',
             '-lpthread', '-lz',
             '-o', str(out),
         ])
-    out.chmod(0o755)
-    lipo = check_arm64_only(out, 'unixnu-sapd')
-    cdhash = sign(out, 'org.unixnu.sapd', sapd_dir / 'entitlements.plist')
+        out.chmod(0o755)
+        lipo = check_arm64_only(out, 'unixnu-sapd')
+        cdhash = sign(out, 'org.unixnu.sapd', entitlements)
     return {'lipo': lipo, 'cdhash': cdhash}
 
 
@@ -556,7 +846,12 @@ def build(out: Path, source: Path | None = None, cache_dir: Path | None = None) 
         shutil.copyfile(src, dest)
         components[label] = component(dest, None, label.removesuffix('.plist'))
 
-    manifest = {'pin': PIN, 'components': components, 'sizes': sizes}
+    manifest = {
+        'pin': PIN,
+        'components': components,
+        'sizes': sizes,
+        'features': manifest_features(components),
+    }
     if blockers:
         manifest['blockers'] = blockers
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')

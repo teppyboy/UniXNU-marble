@@ -296,5 +296,226 @@ class BoardConfig(unittest.TestCase):
             self.assertIn(existing, text)
 
 
+class AppleAuthSecurityPatches(unittest.TestCase):
+    ANISETTED_FIXTURE = """static void
+fuxi_set_socket_flags(int fd)
+{
+    if (fd < 0) return;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+        if (fuxi_ani_path_is_endpoint(path, "/v1/fairplay/import")) {
+            if (strcmp(method, "POST") != 0 || req_body.empty()) {
+        std::string method = req_line.substr(0, sp1);
+        std::string path_str = req_line.substr(sp1 + 1u, sp2 - sp1 - 1u);
+        const char *path = path_str.c_str();
+
+        size_t content_len = 0u;
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(FUXI_ENROLL_PORT);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+        os_log_error(g_log, "unixnu-anisetted: usb_debug enroll bind(0.0.0.0:%u) failed errno=%d",
+                     (unsigned)FUXI_ENROLL_PORT, errno);
+    os_log_error(g_log, "unixnu-anisetted: usb_debug FairPlay enrollment listener active on 0.0.0.0:%u",
+                 (unsigned)FUXI_ENROLL_PORT);
+    if (fuxi_is_usb_debug_boot()) {
+        pthread_t etid;
+        pthread_attr_t eattr;
+        pthread_attr_init(&eattr);
+        pthread_attr_setdetachstate(&eattr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&etid, &eattr, fuxi_enroll_server_thread, NULL);
+        pthread_attr_destroy(&eattr);
+    }
+            int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+            (void)fchmod(fd, 0755);
+            char *argv_c[] = { (char *)(FUXI_ENROLL_DIR "/e2e_arm64e_wait"), NULL };
+    return strstr(bootargs, "unixnu-enroll-debug=1") != NULL;
+"""
+
+    NACD_FIXTURE = """      if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+        port = static_cast<uint16_t>(atoi(argv[++i]));
+      } else if (strcmp(argv[i], "--state-dir") == 0 && i + 1 < argc) {
+  std::string os_version = "24A446";
+  std::string os_version = "24A446";
+      else if (name == "kern.osproductversion") answer = "27.0.1";
+        @"BuildVersion" : @"26A434",
+        @"ProductVersion" : @"27.0.1",
+  std::string image_cache_path() const { return state_dir_ + "/AppleAccount_26A434"; }
+  std::string apsd_cache_path() const { return state_dir_ + "/apsd_26A434"; }
+      @"signer": @"unixnu-nacd (Unicorn ARM64 W^X + macOS 26A434 NAC & Zero-VM APNs)",
+    logf("APNS   extracting macOS 27.0.1 (26A434) apsd via HTTP Range...");
+        logf("APNS   cached verified apsd_26A434 (%zu B sha256=%.16s dl=%.2fMB reqs=%llu in %lldms)",
+        logf("WARN   verified apsd_26A434 (%zu B) but cache write failed (errno=%d)",
+    logf("FETCH  extracting macOS 27.0.1 (26A434) AppleAccount via HTTP Range...");
+        logf("FETCH  cached verified AppleAccount_26A434 (%zu B sha256=%.16s dl=%.2fMB reqs=%llu in %lldms)",
+        logf("WARN   verified AppleAccount_26A434 (%zu B) but failed to cache (errno=%d)",
+      if (err_out) *err_out = "AppleAccount_26A434 unavailable";
+"""
+
+    SAPD_FIXTURE = r"""#include "../anisetted/anisetted_http.h"
+static NSString *const kSapUserAgent = @"AppStore/3.0 iOS/27.0.1 model/iPhone18,3 hwp/t8150 build/24A446 (6; dt:370) AMS/1";
+    std::string serial = "FUXI24A4460001";
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\"ok\":true,\"sap_available\":%s,\"engine_loaded\":%s,\"sap_ready\":%s,"
+             "\"signed\":%llu,\"handshakes\":%llu,"
+             "\"nac_available\":%s,\"nac_engine_loaded\":%s,\"nac_ready\":%s,"
+             "\"nac_signed\":%llu,\"nac_handshakes\":%llu}",
+             sap_avail ? "true" : "false",
+             sap_loaded ? "true" : "false",
+             sap_ready ? "true" : "false",
+             (unsigned long long)sap_signed,
+             (unsigned long long)sap_hs,
+             nac_avail ? "true" : "false",
+             nac_loaded ? "true" : "false",
+             nac_ready ? "true" : "false",
+             (unsigned long long)nac_signed,
+             (unsigned long long)nac_hs);
+            bool nac_ok = g_nac.aoskit_available();
+            bool mescal_ok = g_sap.libs_available();
+            char buf[192];
+            int n = snprintf(buf, sizeof(buf),
+                             "{\"status\":\"%s\",\"engine\":\"fuxi-sapd-nac\",\"aoskit\":%s,\"mescal\":%s}",
+                             nac_ok ? "ok" : "unavailable",
+                             nac_ok ? "true" : "false",
+                             mescal_ok ? "true" : "false");
+    os_log_error(g_log, "unixnu-sapd: listening on 127.0.0.1:%u lib_dir=%{public}s fallback=%{public}s nac=%d sap=%d",
+                 (unsigned)port, g_sap.eng.lib_dir.c_str(), g_sap.eng.fallback_lib_dir.c_str(),
+                 g_nac.aoskit_available() ? 1 : 0, g_sap.libs_available() ? 1 : 0);
+"""
+
+    def test_anisetted_patch_hardens_enroll_and_import(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'anisetted.mm'
+            src.write_text(self.ANISETTED_FIXTURE)
+            out = store.patch_anisetted_source(src, root / 'patched.mm')
+            text = out.read_text()
+            bad = root / 'bad.mm'
+            bad.write_text('not the expected source')
+            with self.assertRaises(SystemExit):
+                store.patch_anisetted_source(bad, root / 'bad_out.mm')
+        self.assertIn('fuxi_write_token_file', text)
+        self.assertIn('fuxi_query_token', text)
+        self.assertIn('fuxi_token_matches', text)
+        self.assertIn('arc4random_buf(raw, sizeof(raw))', text)
+        self.assertIn('O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600', text)
+        self.assertEqual(text.count('root_token_required'), 2)
+        self.assertIn('/private/var/db/unixnu-auth/.fairplay-import.token', text)
+        self.assertIn('FUXI_ENROLL_DIR ".token"', text)
+        self.assertIn('sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);', text)
+        self.assertNotIn('INADDR_ANY', text)
+        self.assertNotIn('0.0.0.0', text)
+        self.assertIn('O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644', text)
+        self.assertIn('(void)fchmod(fd, 0644);', text)
+        self.assertIn('chmod(FUXI_ENROLL_DIR "/e2e_arm64e_wait", 0755)', text)
+        self.assertIn('enroll_payload_missing', text)
+        self.assertIn('unixnu-enroll-debug=1', text)
+
+    def test_nacd_patch_port_and_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'nacd.mm'
+            src.write_text(self.NACD_FIXTURE)
+            text = daemons.patch_nacd_source(src, root / 'patched.mm').read_text()
+        self.assertNotIn('atoi(', text)
+        self.assertIn('strtoul(port_arg, &port_end, 10)', text)
+        self.assertIn('parsed == 0 || parsed > 65535', text)
+        self.assertIn("return 2;", text)
+        self.assertIn('std::string os_version = UNIXNU_IOS_BUILD;', text)
+        self.assertIn('answer = UNIXNU_IOS_VERSION;', text)
+        self.assertIn('@UNIXNU_NAC_MACOS_BUILD', text)
+        self.assertIn('@UNIXNU_NAC_MACOS_VERSION', text)
+        self.assertNotIn('24A446', text)
+        self.assertNotIn('26A434', text)
+        self.assertNotIn('"27.0.1"', text)
+        self.assertIn('UNIXNU_NAC_MACOS_BUILD', text)
+
+    def test_sapd_patch_identity_and_optional_engine_reporting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'sapd.mm'
+            src.write_text(self.SAPD_FIXTURE)
+            text = daemons.patch_sapd_source(src, root / 'patched.mm').read_text()
+        self.assertIn('#include "anisetted_http.h"', text)
+        self.assertIn('UNIXNU_IOS_VERSION', text)
+        self.assertIn('UNIXNU_IOS_BUILD', text)
+        self.assertNotIn('24A446', text)
+        self.assertNotIn('27.0.1', text)
+        self.assertIn('bool stub = !(sap_avail && nac_avail);', text)
+        self.assertIn('bool stub = !(nac_ok && mescal_ok);', text)
+        self.assertIn('optional_engines_not_staged', text)
+        self.assertIn('running as stub', text)
+        self.assertIn('\\"stub\\":%s', text)
+
+    def test_sapd_entitlements_include_sandbox_bypass_keys(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 'entitlements.plist'
+            src.write_bytes(plistlib.dumps({
+                'com.apple.private.security.no-container': True,
+                'com.apple.security.cs.allow-jit': True,
+                'com.apple.security.cs.allow-unsigned-executable-memory': True,
+                'dynamic-codesigning': True,
+            }))
+            out = daemons.patch_sapd_entitlements(src, root / 'patched.plist')
+            data = plistlib.loads(out.read_bytes())
+        for key in ('com.apple.private.security.no-container',
+                    'com.apple.private.security.no-sandbox',
+                    'platform-application',
+                    'com.apple.security.cs.allow-jit',
+                    'com.apple.security.cs.allow-unsigned-executable-memory',
+                    'dynamic-codesigning'):
+            self.assertIs(data.get(key), True, key)
+
+    def test_identity_from_profiles_and_compile_defines(self):
+        version, build = daemons.system_identity()
+        system = json.loads((ROOT / 'profiles/system.json').read_text())
+        self.assertEqual((version, build), (system['version'], system['build']))
+        flags = daemons.identity_defines(version, build, '27.0.1', '26A434')
+        self.assertIn(f'-DUNIXNU_IOS_VERSION="{version}"', flags)
+        self.assertIn(f'-DUNIXNU_IOS_BUILD="{build}"', flags)
+        self.assertIn('-DUNIXNU_NAC_MACOS_VERSION="27.0.1"', flags)
+        self.assertIn('-DUNIXNU_NAC_MACOS_BUILD="26A434"', flags)
+
+    def test_manifest_reports_optional_sapd_engines(self):
+        built = daemons.manifest_features({'unixnu-sapd': {}})
+        self.assertTrue(built['sapd']['built'])
+        self.assertFalse(built['sapd']['engines_staged'])
+        self.assertIn('503', built['sapd']['engines_reason'])
+        blocked = daemons.manifest_features({})
+        self.assertFalse(blocked['sapd']['built'])
+
+    def test_patches_apply_to_pinned_source_when_present(self):
+        clone = ROOT / store.LOCAL_CLONE
+        if not (clone / 'anisetted/unixnu_anisetted.mm').is_file():
+            self.skipTest('pinned AppleAuthStore clone absent')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            anisetted = store.patch_anisetted_source(
+                clone / 'anisetted/unixnu_anisetted.mm', root / 'anisetted.mm'
+            ).read_text()
+            nacd = daemons.patch_nacd_source(
+                clone / 'nacd/redwood_nacd.mm', root / 'nacd.mm'
+            ).read_text()
+            sapd = daemons.patch_sapd_source(
+                clone / 'sapd/unixnu_sapd.mm', root / 'sapd.mm'
+            ).read_text()
+            entitlements = plistlib.loads(daemons.patch_sapd_entitlements(
+                clone / 'sapd/entitlements.plist', root / 'entitlements.plist'
+            ).read_bytes())
+        self.assertIn('fuxi_token_matches', anisetted)
+        self.assertIn('root_token_required', anisetted)
+        self.assertIn('htonl(INADDR_LOOPBACK)', anisetted)
+        self.assertIn('strtoul(port_arg, &port_end, 10)', nacd)
+        self.assertIn('UNIXNU_IOS_BUILD', nacd)
+        self.assertIn('optional_engines_not_staged', sapd)
+        self.assertIs(entitlements.get('platform-application'), True)
+        self.assertIs(entitlements.get('com.apple.private.security.no-sandbox'), True)
+
+
 if __name__ == '__main__':
     unittest.main()
