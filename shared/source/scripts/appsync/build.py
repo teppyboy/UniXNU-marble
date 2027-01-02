@@ -96,12 +96,14 @@ def build(os_root, output, profile=None):
         signing = signer.build(work / 'lib' / signer.LIBRARY, target=deployment)
         sign(work / 'lib' / signer.LIBRARY, 'org.unixnu.ldid', pagesize=pagesize)
         shutil.copytree(Path(signing['cache']) / 'licenses', work / 'libexec/appsync-licenses')
-        run('xcrun', 'clang', *flags, ROOT / 'appinst.m', '-o', work / 'libexec/unixnu-appinst')
+        run('xcrun', 'clang', *flags, '-fblocks', ROOT / 'appinst.m', '-o', work / 'libexec/unixnu-appinst')
         entitlement_file = work / 'appinst-entitlements.plist'
         entitlement_file.write_bytes(plistlib.dumps({
             'application-identifier': 'org.unixnu.appinst', 'platform-application': True,
+            'com.apple.private.InstallCoordination.allowed': True,
             'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices'],
-            'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd']}))
+            'com.apple.security.exception.mach-lookup.global-name': [
+                'com.apple.installcoordinationd', 'com.apple.mobile.installd']}))
         sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file, pagesize=pagesize)
         # Sign complete bundles so Info.plist and resource envelopes remain
         # consistent when the copies appear at their original system paths.
