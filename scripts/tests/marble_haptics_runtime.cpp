@@ -114,6 +114,13 @@ static void fillTone(int16_t *samples, unsigned frames, double frequency) {
     }
 }
 
+static void fillSquareTone(int16_t *samples, unsigned frames, double frequency, int16_t peak) {
+    for (unsigned i = 0; i < frames; ++i) {
+        const double t = double(i) / MARBLE_HAPTICS_RATE;
+        samples[i] = sin(t * frequency * 6.283185307179586) >= 0 ? peak : int16_t(-peak);
+    }
+}
+
 static void waitFor(bool (*ready)(void)) {
     for (unsigned i = 0; i < 2000 && !ready(); ++i) usleep(1000);
     assert(ready());
@@ -212,6 +219,28 @@ int main(void) {
     waitFor([] { return driveCalls > 0; });
     assert(lastAmplitude > 0 && lastAmplitude <= 255);
     assert(lastPeriodUs == period250 && lastPeriodUs != firstPeriod);
+
+    // Carrier-period change at constant amplitude with no intervening STOP.
+    assert(sendPacket(MARBLE_HAPTICS_STOP, 0, nullptr, 0) == 0);
+    waitFor([] { return marble_haptics_runtime_stats[13] == 0; });
+    driveCalls = 0;
+    int16_t steady[512];
+    fillSquareTone(steady, 512, 170, 12000);
+    const uint64_t start = mach_absolute_time() + hostTicksPerSecond / 50;
+    assert(sendPacket(0, start, steady, 512) == 0);
+    assert(sendPacket(0, start + hostTicksPerSecond / 100, steady, 512) == 0);
+    assert(sendPacket(0, start + hostTicksPerSecond / 50, steady, 512) == 0);
+    fillSquareTone(steady, 512, 250, 12000);
+    assert(sendPacket(0, start + 3 * hostTicksPerSecond / 100, steady, 512) == 0);
+    for (unsigned i = 0; i < 2000 && !(driveCalls >= 2 && lastPeriodUs == period250); ++i) usleep(1000);
+    assert(driveCalls >= 2 && lastPeriodUs == period250);
+    bool sawConstantAmplitudeTransition = false;
+    for (unsigned i = 0; i + 1 < driveCalls && i + 1 < 16; ++i) {
+        if (drivePeriods[i] == period170 && drivePeriods[i + 1] == period250 &&
+            driveAmplitudes[i] == driveAmplitudes[i + 1] && driveAmplitudes[i] > 0)
+            sawConstantAmplitudeTransition = true;
+    }
+    assert(sawConstantAmplitudeTransition);
 
     assert(deviceClose(0, 0, 0, nullptr) == 0);
     native_marble_haptics_runtime_stop();

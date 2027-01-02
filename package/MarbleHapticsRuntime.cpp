@@ -180,7 +180,7 @@ extern "C" void native_marble_haptics_runtime(void) {
     online = true;
     marble_haptics_runtime_stats[0] = 1;
     IOLog("MarbleHaptics: Actuator endpoint ready, PCM16 48000 Hz, envelope 2 ms\n");
-    unsigned activeGeneration = generation, applied = 0;
+    unsigned activeGeneration = generation, applied = 0, appliedPeriod = 0;
     uint64_t expires = 0, powerDeadline = 0, onset = 0;
     // MiCode marble-s-oss BOOST_VREG_OFF_DELAY_SECONDS. Stop PLAY at
     // the requested edge, but keep the supply ready between short taps.
@@ -200,6 +200,7 @@ extern "C" void native_marble_haptics_runtime(void) {
                 ++marble_haptics_runtime_stats[8];
             }
             applied = 0;
+            appliedPeriod = 0;
             marble_haptics_runtime_stats[13] = 0;
         }
         if (powerDeadline && now >= powerDeadline) {
@@ -225,8 +226,8 @@ extern "C" void native_marble_haptics_runtime(void) {
             // HAP520, factory-calibrated period unless the packet carries a
             // measurable carrier. Give short UI transients three cycles to build
             // displacement, then return to the original envelope over two cycles.
-            const unsigned periodUs = segment.periodUs ? segment.periodUs : native_marble_haptics_period_us();
-            const uint64_t cycle = ticksPerSecond * periodUs / 1000000;
+            const unsigned resolvedPeriod = segment.periodUs ? segment.periodUs : native_marble_haptics_period_us();
+            const uint64_t cycle = ticksPerSecond * resolvedPeriod / 1000000;
             if (input) {
                 if (!applied) {
                     onset = segment.at;
@@ -235,10 +236,10 @@ extern "C" void native_marble_haptics_runtime(void) {
                 const uint64_t age = segment.at > onset ? segment.at - onset : 0;
                 segment.amplitude = marble_haptics_onset_amplitude(input, age, cycle);
             }
-            if (applied != segment.amplitude) {
+            if (applied != segment.amplitude || (segment.amplitude && resolvedPeriod != appliedPeriod)) {
                 IOLockUnlock(lock);
                 if (segment.amplitude) powerDeadline = 0;
-                int result = segment.amplitude ? native_marble_haptics_drive(segment.amplitude, segment.periodUs) :
+                int result = segment.amplitude ? native_marble_haptics_drive(segment.amplitude, resolvedPeriod) :
                     quiet();
                 IOLockLock(lock);
                 if (result) {
@@ -248,6 +249,7 @@ extern "C" void native_marble_haptics_runtime(void) {
                     quiet();
                     IOLockLock(lock);
                     applied = 0;
+                    appliedPeriod = 0;
                 } else {
                     if (!applied && segment.amplitude) {
                         ++marble_haptics_runtime_stats[7];
@@ -255,6 +257,7 @@ extern "C" void native_marble_haptics_runtime(void) {
                     }
                     if (applied && !segment.amplitude) ++marble_haptics_runtime_stats[8];
                     applied = segment.amplitude;
+                    appliedPeriod = segment.amplitude ? resolvedPeriod : 0;
                 }
                 marble_haptics_runtime_stats[13] = applied != 0;
                 marble_haptics_runtime_stats[19] = applied;
@@ -275,6 +278,7 @@ extern "C" void native_marble_haptics_runtime(void) {
             if (result) error(result);
             ++marble_haptics_runtime_stats[8];
             applied = 0;
+            appliedPeriod = 0;
             marble_haptics_runtime_stats[13] = 0;
             continue;
         }
