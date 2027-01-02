@@ -11,6 +11,7 @@
     "MarbleAppPublication": {"template": "bsd"},
     "MarbleCpuSleep": {"template": "osfmk"},
     "MarbleMetal": {"template": "bsd"},
+    "MarbleRootHidePolicy27": {"template": "bsd_exit"},
     "MarbleSetupPolicy": {"template": "bsd"},
     "MarbleSystemOS": {"template": "bsd_exit"},
     "MarbleTrustQuery27": {"template": "bsd_exit"},
