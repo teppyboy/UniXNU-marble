@@ -604,6 +604,9 @@ void QcomIrisDeviceRelease(QcomIrisBuffer *b)
     if (!b->memory) return;
     if (qcom_iris_mmu_unmap(&v.mmu, b->iova, (b->bytes + 4095) & ~UINT64_C(4095))) {
         IOLog("MarbleVideo: unmap failed iova=%x bytes=%llu\n", b->iova, (unsigned long long)b->bytes);
+        b->memory->complete(kIODirectionInOut);
+        b->memory->release();
+        native_video_stats[17] = native_video_stats[17] - 1;
         *b = {};
         return;
     }
