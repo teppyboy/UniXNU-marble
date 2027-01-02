@@ -70,12 +70,15 @@ def poster_provider_table(out=None):
     out = Path(out or work)
     cache = stock_launchd()
     register_posters(cache, None)
-    directory = '/System/Library/ExtensionKit/Extensions/'
+    prefixes = ('/System/Library/', '/Applications/')
     records = []
     for bundle, entry in sorted(cache['AppExtensions'].items()):
         info = entry['_infoPlist']
-        point = info.get('EXAppExtensionAttributes', {}).get('EXExtensionPointIdentifier')
-        if point != 'com.apple.posterkit.provider' or not bundle.startswith(directory):
+        point = (info.get('EXAppExtensionAttributes', {}).get('EXExtensionPointIdentifier')
+                 or info.get('NSExtension', {}).get('NSExtensionPointIdentifier'))
+        if (point != 'com.apple.posterkit.provider'
+                or not bundle.startswith(prefixes)
+                or '/..' in bundle):
             continue
         executable = entry['_executablePath']
         if executable != bundle + '/' + info['CFBundleExecutable']:

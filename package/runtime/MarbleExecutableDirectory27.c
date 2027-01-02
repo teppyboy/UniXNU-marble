@@ -160,7 +160,7 @@ int native_marble_maild_self_signature_query(proc_t actor, proc_t target, unsign
          operation != CS_OPS_DER_ENTITLEMENTS_BLOB) ||
         !csproc_get_platform_binary(actor)) return 0;
     const char *identity = csproc_get_identity(actor);
-    if (!identity || strcmp(identity, "com.apple.maild")) return 0;
+    if (!identity || strcmp(identity, "com.apple.email.maild")) return 0;
     __atomic_fetch_add(&marble_maild_self_signature_queries, 1, __ATOMIC_RELAXED);
     return 1;
 }
