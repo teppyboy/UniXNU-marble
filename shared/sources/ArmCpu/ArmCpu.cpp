@@ -3,10 +3,13 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSymbol.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm64/boot.h>
+#include <arm/cpu_data_internal.h>
 #include <kern/cpu_number.h>
 
 // Exact private entry from Darwin 23 arm/rtclock.h. Its full data header is
@@ -27,7 +30,7 @@ static void marbleIdleNotify(cpu_id_t, boolean_t entering, uint64_t *)
 }
 // Kernel-internal entries used for secondary CPU startup (Darwin 23 osfmk).
 extern "C" vm_offset_t ml_static_vtop (vm_offset_t);
-extern "C" char LowResetVectorBase[], LowResetVectorEnd[], ResetHandlerData[], const_boot_args[];
+extern "C" boot_args const_boot_args;
 extern "C" kern_return_t processor_start (processor_t);
 extern "C" kern_return_t kernel_thread_start (void (*) (void *, wait_result_t), void *, thread_t *);
 extern "C" void thread_deallocate (thread_t);
@@ -57,6 +60,8 @@ static uint64_t activeInterrupt[8] = {1023,1023,1023,1023,1023,1023,1023,1023};
 volatile uint32_t armcpu_quiesce_calls = 0,armcpu_halt_calls = 0;
 // Secondary-CPU bring-up evidence (smp=1). Step values: 1 nub started, 2 registered, 3 start thread running,
 // 4 PSCI CPU_ON issued, 5 entered initCPU on the new core, 6 GIC redistributor ready, 7 running.
+// Failure values: 1 MPIDR mismatch, 2 local redistributor wake, 3 remote GIC wake, 4 ml_processor_register,
+// 5 PSCI CPU_ON failed, 6 PSCI conduit missing, 7 initCPU milestone timeout, 8 start thread creation failed.
 volatile uint32_t armcpu_smp_requested = 0, armcpu_smp_running = 0, armcpu_smp_conduit = 0;
 volatile uint32_t armcpu_smp_step[8], armcpu_smp_mpidr[8], armcpu_smp_seen_mpidr[8], armcpu_smp_fail[8], armcpu_boot_mpidr = 0;
 // System registers seen on each secondary core at initCPU entry: CurrentEL, SCTLR_EL1, TCR_EL1, MAIR_EL1 (low words), MIDR_EL1.
@@ -159,6 +164,45 @@ static uint64_t counter (void)
   uint64_t value;
   __asm__ volatile ("isb\n\tmrs %0, cntvct_el0" : "=r" (value));
   return value;
+}
+
+// Secondary bring-up deadline: the PSCI CPU_ON result and the new core's initCPU milestone are
+// bounded by a fixed counter deadline so a failed or silent secondary cannot stall the helper
+// thread forever and leave ml_cpu_init_completed() unrun.
+static constexpr uint32_t kArmCpuStartFailTimeout = 7u;
+static constexpr unsigned kArmCpuStartTimeoutMs = 2000u;
+
+static uint64_t armcpuStartDeadline (unsigned ms)
+{
+  uint64_t frequency;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (frequency));
+  return counter () + frequency * ms / 1000u;
+}
+
+static uint64_t armcpuNow (void)
+{
+  return counter ();
+}
+
+static void armcpuSleepMs (unsigned ms)
+{
+  IOSleep (ms);
+}
+
+// Polls step/fail until the secondary reaches step 7 (running), records a failure, or times out.
+// Returns 0 when running, the recorded failure code, or kArmCpuStartFailTimeout on deadline.
+static unsigned armcpuPollSecondary (volatile uint32_t *step, volatile uint32_t *fail,
+                                     uint64_t deadline,
+                                     uint64_t (*now_fn) (void),
+                                     void (*sleep_ms) (unsigned))
+{
+  for (;;) {
+    const uint32_t failed = __atomic_load_n (fail, __ATOMIC_ACQUIRE);
+    if (failed != 0u) { return failed; }
+    if (__atomic_load_n (step, __ATOMIC_ACQUIRE) >= 7u) { return 0u; }
+    if (now_fn () >= deadline) { return kArmCpuStartFailTimeout; }
+    sleep_ms (1u);
+  }
 }
 
 // Polls until the bits clear. The limit counts polls as well as time: the counter runs on while the host has this vCPU's thread
@@ -532,7 +576,10 @@ bool ArmCpu::finishSecondary (void)
   dist = gDist;
   redistBase = gFrames;
   redistSize = gFramesSize;
-  if (gRemoteGic && !wakeRedistributor (false)) { armcpu_smp_fail[logicalId] = 3; return false; }
+  if (gRemoteGic && !wakeRedistributor (false)) {
+    armcpu_smp_fail[logicalId] = 3;
+    panic ("ArmCpu: CPU %u remote redistributor wake failed", logicalId);
+  }
   ml_processor_info_t info = {};
   info.cpu_id = this;
   info.phys_id = static_cast<uint32_t> (affinity);
@@ -541,10 +588,15 @@ bool ArmCpu::finishSecondary (void)
   info.cluster_type = clusterType (static_cast<uint32_t> (affinity));
   if (native_marble_cpu_idle) info.processor_idle = marbleIdleNotify;
   perfmon_interrupt_handler_func pmi = nullptr;
-  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
-  if (status != KERN_SUCCESS) { armcpu_smp_fail[logicalId] = 4; return false; }
-  setCPUNumber (info.log_id);
+  // Record registration before ml_processor_register: on XNU kernels that boot from it
+  // (processor_boot -> cpu_start -> startCPU), startCPU advances the step to 4 synchronously.
   armcpu_smp_step[logicalId] = 2;
+  kern_return_t status = ml_processor_register (&info, &machProcessor, &ipi_handler, &pmi);
+  if (status != KERN_SUCCESS) {
+    armcpu_smp_fail[logicalId] = 4;
+    panic ("ArmCpu: CPU %u registration failed: %d", logicalId, status);
+  }
+  setCPUNumber (info.log_id);
   setCPUState (kIOCPUStateUninitalized);
   registerService ();
   startSecondary ();
@@ -599,9 +651,27 @@ extern "C" int armcpu_retained_standby(void)
 void ArmCpu::startThread (void *argument, wait_result_t)
 {
   ArmCpu *self = static_cast<ArmCpu *> (argument);
-  armcpu_smp_step[self->logicalId] = 3;
-  // Blocks until the new core reaches the scheduler; a core that never arrives only stalls this helper thread.
-  processor_start (self->machProcessor);
+  const uint32_t id = self->logicalId;
+  // On current XNU, ml_processor_register already boots the processor via processor_boot ->
+  // cpu_start -> startCPU, so step 4 and the PSCI result are recorded before this helper runs.
+  // Never regress that milestone; only older kernels that defer boot to the driver need
+  // processor_start, and only when no CPU_ON has been issued yet.
+  if (__atomic_load_n (&armcpu_smp_step[id], __ATOMIC_ACQUIRE) < 3u) {
+    __atomic_store_n (&armcpu_smp_step[id], 3u, __ATOMIC_RELEASE);
+  }
+  if (__atomic_load_n (&armcpu_smp_step[id], __ATOMIC_ACQUIRE) < 4u &&
+      __atomic_load_n (&armcpu_smp_fail[id], __ATOMIC_ACQUIRE) == 0u) {
+    processor_start (self->machProcessor);
+  }
+  const unsigned failed = armcpuPollSecondary (&armcpu_smp_step[id], &armcpu_smp_fail[id],
+      armcpuStartDeadline (kArmCpuStartTimeoutMs), armcpuNow, armcpuSleepMs);
+  if (failed != 0u) {
+    if (__atomic_load_n (&armcpu_smp_fail[id], __ATOMIC_ACQUIRE) == 0u) {
+      __atomic_store_n (&armcpu_smp_fail[id], failed, __ATOMIC_RELEASE);
+    }
+    panic ("ArmCpu: CPU %u failed to start step=%u fail=%u psci=%d", id,
+        armcpu_smp_step[id], armcpu_smp_fail[id], armcpu_smp_psci_rc[id]);
+  }
   // Once every secondary core has started, the scheduler sets up its cluster edges (Edge migration and steal rules).
   static uint32_t started = 0;
   // armcpu-edge=0 leaves the Edge matrix all-disallowed (no thread moves between clusters). On iPadOS 27 the matrix fails the scheduler's
@@ -617,7 +687,8 @@ void ArmCpu::startSecondary (void)
   thread_t thread;
   if (kernel_thread_start (&ArmCpu::startThread, this, &thread) != KERN_SUCCESS) {
     armcpu_smp_psci_rc[logicalId] = -1000;
-    return;
+    armcpu_smp_fail[logicalId] = 8;
+    panic ("ArmCpu: CPU %u start thread creation failed", logicalId);
   }
   thread_deallocate (thread);
 }
@@ -890,18 +961,28 @@ kern_return_t ArmCpu::startCPU (vm_offset_t, vm_offset_t)
     return KERN_SUCCESS;
   if (!secondary) { return KERN_NOT_SUPPORTED; }
   bool hvc = false;
-  if (!psciConduit (&hvc)) { armcpu_smp_psci_rc[logicalId] = -1001; return KERN_NOT_SUPPORTED; }
+  if (!psciConduit (&hvc)) {
+    armcpu_smp_psci_rc[logicalId] = -1001;
+    armcpu_smp_fail[logicalId] = 6;
+    return KERN_NOT_SUPPORTED;
+  }
   armcpu_smp_conduit = hvc ? 2 : 1;
   // PSCI 0.2 CPU_ON (SMC64 function id); the entry point is the kernel's physical reset vector page, whose reset
   // code selects this core's cpu_data entry by MPIDR affinity. The context id is unused by that code.
-  uint64_t entry = static_cast<uint64_t> (ml_static_vtop (reinterpret_cast<vm_offset_t> (LowResetVectorBase)));
-  cleanToMemory (LowResetVectorBase, 0x10000);   // reset vector, start_cpu and the code up to the MMU enable
-  cleanToMemory (ResetHandlerData, 0x1000);
-  cleanToMemory (const_boot_args, 0x1000);
+  const uintptr_t resetBase = reinterpret_cast<uintptr_t> (&LowResetVectorBase);
+  const uintptr_t resetEnd = reinterpret_cast<uintptr_t> (&LowResetVectorEnd);
+  uint64_t entry = static_cast<uint64_t> (ml_static_vtop (static_cast<vm_offset_t> (resetBase)));
+  cleanToMemory (reinterpret_cast<const void *> (resetBase), static_cast<size_t> (resetEnd - resetBase));
+  cleanToMemory (&ResetHandlerData, sizeof (reset_handler_data_t));
+  cleanToMemory (&const_boot_args, sizeof (boot_args));
   armcpu_smp_step[logicalId] = 4;
   int64_t result = psciCall (hvc, 0xc4000003ULL, affinity & 0xff00ffffffULL, entry, 0);
   armcpu_smp_psci_rc[logicalId] = static_cast<int32_t> (result);
-  return result == 0 ? KERN_SUCCESS : KERN_FAILURE;
+  if (result != 0) {
+    armcpu_smp_fail[logicalId] = 5;
+    return KERN_FAILURE;
+  }
+  return KERN_SUCCESS;
 }
 
 const OSSymbol *ArmCpu::getCPUName (void)
