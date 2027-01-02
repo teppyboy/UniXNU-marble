@@ -128,6 +128,9 @@ int main(void) {
     assert(native_marble_roothide_inject_denied("launchd"));
     assert(native_marble_roothide_inject_denied("amfid"));
     assert(native_marble_roothide_inject_denied("marble-dropbear"));
+    assert(native_marble_roothide_inject_denied("marble-ssh-shell"));
+    assert(native_marble_roothide_inject_denied("marble-ssh-dash"));
+    assert(native_marble_roothide_inject_denied("sftp-server"));
     assert(native_marble_roothide_inject_denied("irisind"));
     assert(!native_marble_roothide_inject_denied("SpringBoard"));
     assert(!native_marble_roothide_inject_denied("Calculator"));

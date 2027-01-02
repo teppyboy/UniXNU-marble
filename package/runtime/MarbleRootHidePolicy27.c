@@ -341,6 +341,7 @@ boolean_t native_marble_roothide_inject_denied(const char *progname)
         "logd", "opendirectoryd", "keybagd", "watchdogd", "usermanagerd",
         "GSSCred", "lskdd", "fairplaydeviceidentityd", "adid", "absd",
         "dropbear", "marble-dropbear", "sshd", "irisind", "irisin-install",
+        "marble-ssh-shell", "marble-ssh-dash", "sftp-server",
         "marble-jbroot-setup",
     };
     if (!progname || !progname[0])
