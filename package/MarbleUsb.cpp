@@ -79,15 +79,23 @@ bool restartRepeater();
 
 struct SavedStream {uint32_t index,smr,s2cr;};
 SavedStream gSavedStreams[128];unsigned gSavedCount;
-void saveUsbStreams(){
+void restoreUsbStreams(){
+ for(unsigned i=0;i<gSavedCount;++i)
+  gSmmu.va[(0x800+4*gSavedStreams[i].index)/4]=gSavedStreams[i].smr;
+ barrier();
+}
+void readUsbStreams(){
+ gSavedCount=0;
  unsigned groups=gSmmu.va[0x20/4]&255;if(groups>128)groups=128;
  for(unsigned i=0;i<groups;++i){
   uint32_t smr=gSmmu.va[(0x800+4*i)/4];
-  if((smr&0x80000000u)&&!((smr^kSid)&0xffff&~((smr>>16)&0x7fff))){
+  if((smr&0x80000000u)&&!((smr^kSid)&0xffff&~((smr>>16)&0x7fff)))
    gSavedStreams[gSavedCount++]={i,smr,gSmmu.va[(0xc00+4*i)/4]};
-   gSmmu.va[(0x800+4*i)/4]=0;
-  }
  }
+}
+void clearSavedUsbStreams(){
+ for(unsigned i=0;i<gSavedCount;++i)
+  gSmmu.va[(0x800+4*gSavedStreams[i].index)/4]=0;
  barrier();
 }
 // Apple's controller driver does no cache maintenance: Apple's fabric is coherent. Here coherence comes from the SMMU's output
@@ -100,7 +108,7 @@ constexpr uint32_t kCbSctlr = 0x0, kCbTcr2 = 0x10, kCbTtbr0 = 0x20, kCbTtbr1 = 0
     kCbTlbiAsid = 0x610, kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4;
 bool smmuIdentity() {
     if (!mapRegion(gSmmu, kSmmu, 0xd0000)) return false;
-    saveUsbStreams();
+    readUsbStreams();
     const uint32_t idr0 = gSmmu.va[0x20 / 4], idr1 = gSmmu.va[0x24 / 4];
     unsigned groups = idr0 & 255;
     if (groups > 128) groups = 128;
@@ -167,6 +175,7 @@ bool smmuIdentity() {
     cb[kCbFsr / 4] = cb[kCbFsr / 4];
     cb[kCbSctlr / 4] = 1u | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 12;             // M, TRE, AFE, CFRE, ASIDPNE
     barrier();
+    clearSavedUsbStreams();
     gSmmu.va[(0xc00 + 4 * slot) / 4] = bank;                                    // S2CR translate to the bank, then the match
     barrier();
     gSmmu.va[(0x800 + 4 * slot) / 4] = 0x80000000u | kSid;
@@ -176,7 +185,11 @@ bool smmuIdentity() {
     gSmmuInstalled = true;
     const bool ok = (cb[kCbSctlr / 4] & 1u) && (gSmmu.va[(0xc00 + 4 * slot) / 4] & 255) == bank &&
                     gSmmu.va[(0x800 + 4 * slot) / 4] == (0x80000000u | kSid);
-    if (!ok) IOLog("qcom-dwc3: SMMU context readback %x %x %x\n", cb[kCbSctlr / 4], gSmmu.va[(0xc00 + 4 * slot) / 4], gSmmu.va[(0x800 + 4 * slot) / 4]);
+    if (!ok) {
+        IOLog("qcom-dwc3: SMMU context readback %x %x %x\n", cb[kCbSctlr / 4], gSmmu.va[(0xc00 + 4 * slot) / 4], gSmmu.va[(0x800 + 4 * slot) / 4]);
+        restoreUsbStreams();
+        gSmmuInstalled = false;
+    }
     return ok;
 }
 }  // namespace
@@ -311,7 +324,10 @@ class QcomDwc3Xdci : public AppleUSBXDCI {
         const bool present = (gScratch.va[kHsPhyControl] & kHsVbusOverride) == kHsVbusOverride;
         vbusOverride(false);
         resetCore();
-        if (!restartRepeater()) return result;
+        if (!restartRepeater()) {
+            vbusOverride(present);
+            return result;
+        }
         resetPhy(true);
         if (gStopping) return result;
         initializePhy();
