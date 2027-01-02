@@ -1082,6 +1082,7 @@ EFI_STATUS MarbleRootUsbContinue(VOID)
     } else if (!AsciiStrnCmp(Command,"oem select:",11) && Command[11]>='0' && Command[11]<='2' && !Command[12]) {
       mDisk=Command[11]-'0'; Reply("OKAY", "");
     } else if (!AsciiStrnCmp(Command,"oem begin:",10) && Command[10]>='0' && Command[10]<='2' && Command[11]==':' && AsciiStrLen(Command)==61 && Command[28]==':') {
+      if (mKernelRunning) { Reply("FAIL","use oem interrupt to enter firmware"); continue; }
       mFirmwareLog=NULL;
       UINTN Index = Command[10]-'0'; UINT64 Bytes = AsciiStrHexToUint64(Command+12);
       ROOT_STAGE_DISK *Selected = &mStage->Disks[Index];
