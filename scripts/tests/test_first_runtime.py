@@ -25,6 +25,7 @@ def detached_signature(command, **kwargs):
 
 
 APPLE_AUTH_HASHES = {'libunixnu_apple_auth_store.dylib': '5' * 40,
+                     'libunixnu-ldid.dylib': '8' * 40,
                      'unixnu-anisetted': '6' * 40, 'unixnu-nacd': '7' * 40}
 
 
@@ -34,6 +35,7 @@ def apple_auth_fixture(root):
     groups = {
         'compat': {
             'libunixnu_apple_auth_store.dylib': SIGNED,
+            'libunixnu-ldid.dylib': SIGNED,
             'unixnu-anisetted': SIGNED,
             'org.unixnu.anisetted.plist': plistlib.dumps({'Label': 'org.unixnu.anisetted'}),
         },
@@ -158,7 +160,7 @@ class FirstRuntime(unittest.TestCase):
                 build.runtime_source(Path('/compiler'))
 
             records = {row for (row,) in struct.iter_unpack('24s', (runtime / 'owner.trustcache').read_bytes()[24:])}
-            self.assertEqual(records, {bytes.fromhex(value * 40) + bytes([2, 0, 0, 0]) for value in 'abcde567'})
+            self.assertEqual(records, {bytes.fromhex(value * 40) + bytes([2, 0, 0, 0]) for value in 'abcde5678'})
             report = json.loads((runtime / 'report.json').read_text())
             self.assertEqual(report['build'], '24C101')
             self.assertEqual(report['abi'], 'submit-manifest')
@@ -174,6 +176,7 @@ class FirstRuntime(unittest.TestCase):
                              {'org.unixnu.marble.cellular', 'org.unixnu.wifi.supplicant',
                               'org.unixnu.anisetted', 'org.unixnu.nacd'})
             self.assertEqual(files['appleauth-lib/libunixnu_apple_auth_store.dylib'], (0o755, SIGNED))
+            self.assertEqual(files['appleauth-lib/libunixnu-ldid.dylib'], (0o755, SIGNED))
             self.assertIn('bin/unixnu-anisetted', files)
             self.assertIn('bin/unixnu-nacd', files)
             self.assertEqual(run.call_args_list[0].args[0][0], 'plutil')
@@ -287,6 +290,7 @@ class InstalledRuntime(unittest.TestCase):
                     patch.object(build, 'install_wallpapers', lambda files, info: None), \
                     patch.object(build.runpy, 'run_path',
                                  return_value={'verified_cdhash': lambda path, sig: 'd' * 40}), \
+                    patch('marble_ssh.INPUTS', Path(root)), \
                     patch.object(build, 'APPLE_AUTH_STAGING', apple_auth_fixture(root)), \
                     patch.object(build.subprocess, 'run', side_effect=detached_signature):
                 build.runtime_build(Path('/compiler'))
@@ -296,9 +300,10 @@ class InstalledRuntime(unittest.TestCase):
             self.assertFalse(records & {bytes.fromhex(value) for value in old})
             self.assertEqual(records, {bytes.fromhex(value) for value in
                                        ('a' * 40, 'b' * 40, 'c' * 40, 'd' * 40,
-                                        '5' * 40, '6' * 40, '7' * 40)})
+                                        '5' * 40, '6' * 40, '7' * 40, '8' * 40)})
             files = unpack_addon(runtime / 'runtime.gpuaddon')
             self.assertIn('appleauth-lib/libunixnu_apple_auth_store.dylib', files)
+            self.assertIn('appleauth-lib/libunixnu-ldid.dylib', files)
             cache = plistlib.loads(files['xpc/launchd.plist'][1])
             labels = {job['Label'] for job in cache['LaunchDaemons'].values()}
             self.assertTrue({'org.unixnu.anisetted', 'org.unixnu.nacd'} <= labels)

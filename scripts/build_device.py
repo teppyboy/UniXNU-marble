@@ -321,9 +321,11 @@ APPLE_AUTH_STAGING = DEVICE / 'outputs/UniXNU_marble/build/first-boot/appleauth-
 APPLE_AUTH_GROUPS = (
     ('compat', 'apple_auth_store', {
         'libunixnu_apple_auth_store.dylib': 'appleauth-lib/libunixnu_apple_auth_store.dylib',
+        'libunixnu-ldid.dylib': 'appleauth-lib/libunixnu-ldid.dylib',
         'unixnu-anisetted': 'bin/unixnu-anisetted',
         'org.unixnu.anisetted.plist': 'daemons/org.unixnu.anisetted.plist',
-    }, ('libunixnu_apple_auth_store.dylib', 'unixnu-anisetted', 'org.unixnu.anisetted.plist')),
+    }, ('libunixnu_apple_auth_store.dylib', 'libunixnu-ldid.dylib',
+        'unixnu-anisetted', 'org.unixnu.anisetted.plist')),
     ('daemons', 'apple_auth_daemons', {
         'unixnu-nacd': 'bin/unixnu-nacd',
         'unixnu-sapd': 'bin/unixnu-sapd',
@@ -331,7 +333,9 @@ APPLE_AUTH_GROUPS = (
         'org.unixnu.sapd.plist': 'daemons/org.unixnu.sapd.plist',
     }, ('unixnu-nacd', 'org.unixnu.nacd.plist')),
 )
-APPLE_AUTH_MACHO = ('appleauth-lib/libunixnu_apple_auth_store.dylib', 'bin/unixnu-anisetted',
+APPLE_AUTH_MACHO = ('appleauth-lib/libunixnu_apple_auth_store.dylib',
+                    'appleauth-lib/libunixnu-ldid.dylib',
+                    'bin/unixnu-anisetted',
                     'bin/unixnu-nacd', 'bin/unixnu-sapd')
 
 def configure_jobs(data, bluetooth=False):
@@ -582,6 +586,7 @@ def require_runtime_files(files, bluetooth=False):
         'bin/marble-cellular', 'bin/unixnu-wpa_supplicant',
         'daemons/org.unixnu.wifi.supplicant.plist',
         'appleauth-lib/libunixnu_apple_auth_store.dylib',
+        'appleauth-lib/libunixnu-ldid.dylib',
         'bin/unixnu-anisetted', 'bin/unixnu-nacd',
         'daemons/org.unixnu.anisetted.plist', 'daemons/org.unixnu.nacd.plist',
         'wired-hal/MarbleHaptics.driver/MarbleHaptics',

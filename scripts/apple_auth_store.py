@@ -341,6 +341,21 @@ def verify_macho(path: Path, expected_arch: str = 'arm64e'):
     return info
 
 
+def build_ldid(out: Path, target: str) -> Path:
+    import sys
+    appsync_dir = ROOT / 'shared/source/scripts/appsync'
+    if str(appsync_dir) not in sys.path:
+        sys.path.insert(0, str(appsync_dir))
+    import signer
+    ldid = out / 'libunixnu-ldid.dylib'
+    signer.build(ldid, host=False, target=target)
+    exported = subprocess.check_output(['xcrun', 'nm', '-gU', '-j', str(ldid)], text=True).split()
+    if exported != ['_unixnu_ldid_sign_bundle']:
+        raise SystemExit(f'{ldid}: unexpected exports {exported}')
+    ldid.chmod(0o755)
+    return ldid
+
+
 def build(out: Path) -> dict:
     out = Path(out).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -369,6 +384,12 @@ def build(out: Path) -> dict:
     exe_cdhash = sign(exe, 'org.unixnu.anisetted', src_root / 'anisetted/entitlements.plist')
     verify_macho(exe)
 
+    t0 = time.time()
+    ldid = build_ldid(out, target)
+    timings['ldid_s'] = round(time.time() - t0, 1)
+    ldid_cdhash = sign(ldid, 'org.unixnu.ldid')
+    verify_macho(ldid)
+
     plist = out / 'org.unixnu.anisetted.plist'
     shutil.copy2(src_root / 'anisetted/org.unixnu.anisetted.plist', plist)
 
@@ -388,6 +409,13 @@ def build(out: Path) -> dict:
                 'cdhash': dylib_cdhash,
                 'sha256': sha256_of(dylib),
                 'identifier': 'org.unixnu.apple-auth-store',
+            },
+            'libunixnu-ldid.dylib': {
+                'path': ldid.name,
+                'size': ldid.stat().st_size,
+                'cdhash': ldid_cdhash,
+                'sha256': sha256_of(ldid),
+                'identifier': 'org.unixnu.ldid',
             },
             'unixnu-anisetted': {
                 'path': exe.name,

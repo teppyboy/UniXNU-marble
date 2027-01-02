@@ -56,7 +56,7 @@ class AppleAuthStoreBuild(unittest.TestCase):
         manifest = json.loads(manifest_path.read_text())
         self.assertEqual(manifest.get('pin'), PIN)
         components = manifest['components']
-        for name in ('libunixnu_apple_auth_store.dylib', 'unixnu-anisetted'):
+        for name in ('libunixnu_apple_auth_store.dylib', 'libunixnu-ldid.dylib', 'unixnu-anisetted'):
             check_binary_component(self, components[name])
         self.assertIn('sha256', components['org.unixnu.anisetted.plist'])
 
@@ -86,6 +86,7 @@ class AppleAuthDaemonsBuild(unittest.TestCase):
 class BuildDeviceIntegration(unittest.TestCase):
     APPLEAUTH_KEYS = (
         'appleauth-lib/libunixnu_apple_auth_store.dylib',
+        'appleauth-lib/libunixnu-ldid.dylib',
         'bin/unixnu-anisetted',
         'bin/unixnu-nacd',
         'bin/unixnu-sapd',
@@ -111,7 +112,8 @@ class BuildDeviceIntegration(unittest.TestCase):
     def test_require_runtime_files_carries_appleauth(self):
         files = self.complete_files()
         build.require_runtime_files(files)
-        core = ('appleauth-lib/libunixnu_apple_auth_store.dylib', 'bin/unixnu-anisetted',
+        core = ('appleauth-lib/libunixnu_apple_auth_store.dylib',
+                'appleauth-lib/libunixnu-ldid.dylib', 'bin/unixnu-anisetted',
                 'bin/unixnu-nacd', 'daemons/org.unixnu.anisetted.plist',
                 'daemons/org.unixnu.nacd.plist')
         for key in core:
@@ -141,6 +143,7 @@ class BuildDeviceIntegration(unittest.TestCase):
             groups = {
                 'compat': {
                     'libunixnu_apple_auth_store.dylib': ('org.unixnu.apple-auth-store', '1' * 40),
+                    'libunixnu-ldid.dylib': ('org.unixnu.ldid', '5' * 40),
                     'unixnu-anisetted': ('org.unixnu.anisetted', '2' * 40),
                     'org.unixnu.anisetted.plist': (None, None),
                 },
@@ -169,8 +172,9 @@ class BuildDeviceIntegration(unittest.TestCase):
             with patch.object(build, 'APPLE_AUTH_STAGING', staging):
                 build.stage_apple_auth(files, added)
         self.assertEqual(set(files), set(self.APPLEAUTH_KEYS))
-        self.assertEqual(added, {bytes.fromhex(value * 40) for value in '1234'})
-        for key in ('appleauth-lib/libunixnu_apple_auth_store.dylib', 'bin/unixnu-anisetted',
+        self.assertEqual(added, {bytes.fromhex(value * 40) for value in '12345'})
+        for key in ('appleauth-lib/libunixnu_apple_auth_store.dylib',
+                    'appleauth-lib/libunixnu-ldid.dylib', 'bin/unixnu-anisetted',
                     'bin/unixnu-nacd', 'bin/unixnu-sapd'):
             self.assertEqual(files[key][0], 0o755)
         for key in ('daemons/org.unixnu.anisetted.plist', 'daemons/org.unixnu.nacd.plist',
