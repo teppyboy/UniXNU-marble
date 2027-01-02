@@ -405,6 +405,7 @@ def code_directory_page_size(path: Path) -> int:
 def sign(path: Path, identifier: str, entitlements: Path, pagesize: int = 16384) -> str:
     run([
         'codesign', '--force', '--sign', '-', '--pagesize', str(pagesize),
+        '--digest-algorithm', 'sha256',
         '--identifier', identifier, '--entitlements', str(entitlements), str(path),
     ])
     run(['codesign', '--verify', '--strict', str(path)])
@@ -539,8 +540,10 @@ def build(out: Path, source: Path | None = None, cache_dir: Path | None = None) 
         if sapd_out.exists():
             sapd_out.unlink()
 
-    for label, rel in (('org.unixnu.nacd.plist', 'nacd/org.unixnu.nacd.plist'),
-                       ('org.unixnu.sapd.plist', 'sapd/org.unixnu.sapd.plist')):
+    plists = [('org.unixnu.nacd.plist', 'nacd/org.unixnu.nacd.plist')]
+    if 'unixnu-sapd' in components:
+        plists.append(('org.unixnu.sapd.plist', 'sapd/org.unixnu.sapd.plist'))
+    for label, rel in plists:
         src = src_root / rel
         dest = out / label
         shutil.copyfile(src, dest)
