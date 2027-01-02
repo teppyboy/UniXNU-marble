@@ -1,5 +1,6 @@
 """Compare compiled board routes with the pinned LineageOS Marble camera overlay."""
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -7,8 +8,13 @@ import sys
 import tempfile
 
 repo = Path(__file__).resolve().parents[2]
-tree = Path(sys.argv[1]) if len(sys.argv) > 1 else repo.parent / 'upstream/marble-lineage-dt'
-source = tree / 'qcom/camera/marble-sm7475-camera-sensor.dtsi'
+if len(sys.argv) > 1:
+    source = Path(sys.argv[1]) / 'qcom/camera/marble-sm7475-camera-sensor.dtsi'
+elif os.environ.get('MARBLE_CAMERA_DTSI'):
+    source = Path(os.environ['MARBLE_CAMERA_DTSI'])
+else:
+    local = repo / 'outputs/UniXNU_marble/inputs/camera/marble-sm7475-camera-sensor.dtsi'
+    source = local if local.exists() else repo.parent / 'upstream/marble-lineage-dt/qcom/camera/marble-sm7475-camera-sensor.dtsi'
 data = source.read_bytes()
 if hashlib.sha256(data).hexdigest() != 'd690a1347da51391afa574e827c6be2526a7f99be24881c695816e426a84e13c':
     raise SystemExit('Expected LineageOS android_kernel_xiaomi_sm8450-devicetrees at 27ed19d911349c27e341de5590cb405d7a1b1697')
