@@ -21,6 +21,7 @@
 #define MARBLE_ROOTLESS_JBROOT "/var/jb"
 #define MARBLE_PROFILE_DIR    "/usr/libexec/marble-ssh"
 #define MARBLE_FALLBACK_SHELL "/usr/libexec/marble-ssh-dash"
+#define MARBLE_APPS_TRUST     "/usr/lib/UniXNUAppSync.dylib"
 #define MARBLE_SFTP_SERVER    "/usr/libexec/sftp-server"
 #define MARBLE_DEFAULT_PATH   "/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -107,8 +108,18 @@ void marble_ssh_build_path(const char *jbroot, char *out, size_t cap)
 }
 
 #ifndef MARBLE_SSH_SHELL_HOST_TEST
+static bool marble_jbroot_exec_allowed(void)
+{
+    /* Ad-hoc binaries inside jbroot are rejected by AMFI (CT policy 0)
+     * whenever the AppSync overlay (appsync=1) is disabled. Keep PATH and
+     * the login shell on trusted system/fallback tools in that mode. */
+    return access(MARBLE_APPS_TRUST, F_OK) == 0;
+}
+
 static int marble_resolve_jbroot(char *out, size_t cap)
 {
+    if (!marble_jbroot_exec_allowed())
+        return -1;
     struct stat st;
     if (lstat(MARBLE_ROOTLESS_JBROOT, &st) == 0 &&
         S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
@@ -215,6 +226,12 @@ int main(int argc, char **argv)
     if (command) {
         char *args[] = { (char *)shell, (char *)"-c", argv[2], NULL };
         execv(shell, args);
+        if (strcmp(shell, MARBLE_FALLBACK_SHELL) != 0 &&
+            marble_is_executable(MARBLE_FALLBACK_SHELL)) {
+            setenv("SHELL", MARBLE_FALLBACK_SHELL, 1);
+            char *fb[] = { (char *)MARBLE_FALLBACK_SHELL, (char *)"-c", argv[2], NULL };
+            execv(MARBLE_FALLBACK_SHELL, fb);
+        }
     } else if (strcmp(base, "bash") == 0 && isatty(STDIN_FILENO) &&
                access(MARBLE_PROFILE_DIR "/bashrc", R_OK) == 0) {
         char *args[] = { (char *)"bash", (char *)"--noprofile",
@@ -235,6 +252,12 @@ int main(int argc, char **argv)
     }
 
     fprintf(stderr, "marble-ssh-shell: exec %s failed: %s\n", shell, strerror(errno));
+    if (strcmp(shell, MARBLE_FALLBACK_SHELL) != 0 &&
+        marble_is_executable(MARBLE_FALLBACK_SHELL)) {
+        setenv("SHELL", MARBLE_FALLBACK_SHELL, 1);
+        char *fb[] = { (char *)"-dash", NULL };
+        execv(MARBLE_FALLBACK_SHELL, fb);
+    }
     return 127;
 }
 #endif

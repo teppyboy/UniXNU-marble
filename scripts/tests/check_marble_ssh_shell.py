@@ -300,6 +300,8 @@ int main(int argc, char **argv) {
     assert(!marble_ssh_valid_jbroot_name(".jbroot-0000000000000000"));
     assert(!marble_ssh_valid_jbroot_name(".jbroot-2b41ea74649bd4df"));
     assert(!marble_ssh_valid_jbroot_name(".jbroot-2B41EA74649BD4D"));
+    assert(strcmp(MARBLE_APPS_TRUST, "/usr/lib/UniXNUAppSync.dylib") == 0);
+    assert(strcmp(MARBLE_FALLBACK_SHELL, "/usr/libexec/marble-ssh-dash") == 0);
     char path[2048];
     marble_ssh_build_path("/x/.jbroot-2B41EA74649BD4DF", path, sizeof(path));
     assert(strcmp(path, "/x/.jbroot-2B41EA74649BD4DF/usr/bin:"
