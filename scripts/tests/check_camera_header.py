@@ -47,9 +47,11 @@ static inline void isp_render_bgra(const struct isp *isp, const struct hakios_ca
                     '-I', tmp, '-I', repo / 'hal', '-I', repo / 'package',
                     repo / 'scripts/capture_marble_camera.c', '-o', exe], check=True)
 
-    def record(sensor=0, stride=24, sequence=1, width=16, height=12, bayer=0, black=64):
+    def record(sensor=0, stride=24, sequence=1, width=16, height=12, bayer=0, black=64,
+               magic=b'RWFRAME1', header_bytes=120, fmt=1):
         header = bytearray(120)
-        struct.pack_into('<8s7I4xQ', header, 0, b'RWFRAME1', 120, 1, width, height, stride, bayer, black, sequence)
+        struct.pack_into('<8s7I4xQ', header, 0, magic, header_bytes, fmt, width, height,
+                         stride, bayer, black, sequence)
         struct.pack_into('<I', header, 92, sensor)
         return bytes(header)
 
@@ -63,9 +65,14 @@ static inline void isp_render_bgra(const struct isp *isp, const struct hakios_ca
         else:
             assert not result.stdout
 
-    run(record() + raw, True)
+    # Standard stdin record framing: [header][payload].
+    for i in range(4):
+        run(record(sensor=i) + raw, True)
     for data in (record(bayer=4) + raw, record(black=1023) + raw, record(black=5000) + raw,
                  record(width=15) + raw, record(height=11) + raw, record(stride=0) + raw,
+                 record(stride=19) + raw, record(magic=b'XWFRAME1') + raw,
+                 record(header_bytes=116) + raw, record(fmt=2) + raw,
+                 record(sequence=0) + raw, record(sensor=4) + raw,
                  record() + raw[:-1], record()[:-1]):
         run(data, False)
 
@@ -95,9 +102,18 @@ ssize_t camera_read(int fd, void *data, size_t bytes) {
     subprocess.run([*flags, '-Dopen=camera_open', '-Dread=camera_read', '-c',
                     repo / 'scripts/capture_marble_camera.c', '-o', obj], check=True)
     subprocess.run([*flags, obj, peer, '-o', exe], check=True)
-    result = subprocess.run([exe], input=record() + record() + raw, capture_output=True)
+    # Single standard record [header][payload]: the device path must not need a second header.
+    result = subprocess.run([exe], input=record() + raw, capture_output=True)
     assert result.returncode == 0, result.stderr
     assert len(result.stdout) == 8 * 6 * 4
+    # A second record fed after the first must not be consumed.
+    result = subprocess.run([exe], input=record() + raw + record(sequence=2) + raw, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert len(result.stdout) == 8 * 6 * 4
+    # Short payload on the device path still fails cleanly.
+    result = subprocess.run([exe], input=record() + raw[:-1], capture_output=True)
+    assert result.returncode == 1, result.stderr
+    assert not result.stdout
 
     # Direct MarbleCameraPreview.h validation cases.
     (tmp / 'preview_test.c').write_text(r'''

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Read one HackiOS camera frame (or a saved record on stdin), emit half-size BGRA.
+//
+// Stream framing: one record is exactly [struct hakios_camera_frame header (120 bytes)]
+// followed by [stride * height bytes of packed RAW10 payload]. Device and saved-stdin
+// paths both consume one such record: the header is read and validated first, then
+// exactly stride * height payload bytes are read into the buffer right after it.
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -68,14 +73,17 @@ int main(int argc, char **argv)
     }
     int fd = argc == 1 ? open(HAKIOS_CAMERA_DEVICE, O_RDONLY | O_CLOEXEC) : STDIN_FILENO;
     if (fd < 0) { perror(HAKIOS_CAMERA_DEVICE); return 1; }
+    const bool from_stdin = argc != 1;
     struct hakios_camera_frame h;
-    bool complete = read_exact(fd, &h, sizeof(h), argc != 1);
+    bool complete = read_exact(fd, &h, sizeof(h), from_stdin);
     if (!complete || !valid_header(&h)) {
         if (argc == 1) close(fd);
         fputs("Invalid or unavailable RAW10 header\n", stderr);
         return 1;
     }
-    size_t size = sizeof(h) + (size_t)h.stride * h.height;
+    // valid_header bounds stride * height to at most 64 MiB, so this cannot overflow.
+    const size_t payload = (size_t)h.stride * h.height;
+    const size_t size = sizeof(h) + payload;
     struct hakios_camera_frame *frame = malloc(size);
     if (!frame) {
         if (argc == 1) close(fd);
@@ -83,15 +91,8 @@ int main(int argc, char **argv)
         return 1;
     }
     int result = 1;
-    if (argc == 1) {
-        // Every device read starts a new record. A second opener can change modes.
-        if (!read_exact(fd, frame, size, false) || !valid_header(frame) ||
-            frame->sensor != h.sensor || frame->width != h.width || frame->height != h.height ||
-            frame->stride != h.stride || frame->bayer != h.bayer || frame->black != h.black) goto done;
-    } else {
-        *frame = h;
-        if (!read_exact(fd, frame + 1, size - sizeof(h), true)) goto done;
-    }
+    *frame = h;
+    if (!read_exact(fd, frame + 1, payload, from_stdin)) goto done;
     const unsigned width = h.width / 2, height = h.height / 2;
     size_t bytes = (size_t)width * height * 4;
     uint8_t *pixels = malloc(bytes);
