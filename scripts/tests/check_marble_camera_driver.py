@@ -804,11 +804,11 @@ static void build_expected_on(unsigned slot, const struct MarbleCameraRoute *r,
 {
     int k = 0;
     ev[k++] = (struct pwr_event){EV_GDSC, 1, 0, 0, false};
+    ev[k++] = (struct pwr_event){EV_PINMUX, r->reset_gpio, 0, 0, false};
+    ev[k++] = (struct pwr_event){EV_GPIO, r->reset_gpio, 0, 0, false};
     for (uint8_t i = 0; i < expected_slot_rail_count[slot]; i++)
         ev[k++] = (struct pwr_event){EV_RAIL, (int)expected_slot_rails[slot][i], 1, 0, false};
     ev[k++] = (struct pwr_event){EV_PINMUX, r->mclk_gpio, 1, 0, false};
-    ev[k++] = (struct pwr_event){EV_PINMUX, r->reset_gpio, 0, 0, false};
-    ev[k++] = (struct pwr_event){EV_GPIO, r->reset_gpio, 0, 0, false};
     ev[k++] = (struct pwr_event){EV_MCLK, r->mclk, 1, (int)r->mclk_hz, false};
     ev[k++] = (struct pwr_event){EV_GPIO, r->reset_gpio, 1, 0, false};
     *n = k;

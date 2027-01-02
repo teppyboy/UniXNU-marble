@@ -223,7 +223,8 @@ bool rcgSet(uint32_t rcg, uint32_t cfg)
             IODelay(1);
         }
     }
-    update(cam->camcc, rcg, kRcgRootEn, 0u);
+    if (!ok)
+        update(cam->camcc, rcg, kRcgRootEn, 0u);
     return ok;
 }
 bool branchSet(uint32_t cbcr, bool on)
@@ -571,7 +572,11 @@ void probeAll()
               probe.matched_addr, probe.chip_id, rc, cci->nacks, cci->timeouts,
               rd(cam->cci[route->cci], MARBLE_CCI_IRQ_STATUS_0));
         if (rc != 1) {
-            IOLog("MarbleCamera: slot=%u gpio cci0=%u/%u cci1=%u/%u cci2=%u/%u w=%u/%u rst=%u mclk_cbcr=0x%08x\n",
+            const uint32_t mclkSrc = route->mclk == 0u ? MARBLE_CAMCC_MCLK0_SRC
+                                   : route->mclk == 1u ? MARBLE_CAMCC_MCLK1_SRC
+                                   : route->mclk == 2u ? MARBLE_CAMCC_MCLK2_SRC
+                                                       : MARBLE_CAMCC_MCLK5_SRC;
+            IOLog("MarbleCamera: slot=%u gpio cci0=%u/%u cci1=%u/%u cci2=%u/%u w=%u/%u rst=%u mclk_cbcr=0x%08x mclk_cmd=0x%08x mclk_cfg=0x%08x\n",
                   slot,
                   rd(cam->tlmm, 110u * 0x1000u + 4u) & 1u, rd(cam->tlmm, 111u * 0x1000u + 4u) & 1u,
                   rd(cam->tlmm, 112u * 0x1000u + 4u) & 1u, rd(cam->tlmm, 113u * 0x1000u + 4u) & 1u,
@@ -581,7 +586,35 @@ void probeAll()
                   rd(cam->camcc, route->mclk == 0u ? MARBLE_CAMCC_MCLK0_BRANCH
                                : route->mclk == 1u ? MARBLE_CAMCC_MCLK1_BRANCH
                                : route->mclk == 2u ? MARBLE_CAMCC_MCLK2_BRANCH
-                                                   : MARBLE_CAMCC_MCLK5_BRANCH));
+                                                   : MARBLE_CAMCC_MCLK5_BRANCH),
+                  rd(cam->camcc, mclkSrc), rd(cam->camcc, mclkSrc + 4u));
+            IOLog("MarbleCamera: slot=%u cfg mclk%u(g%u)=0x%x/%u rst(g%u)=0x%x/%u cci_scl(g%u)=0x%x cci_sda(g%u)=0x%x w64=0x%x/%u w2=0x%x/%u\n",
+                  slot, route->mclk, route->mclk_gpio,
+                  rd(cam->tlmm, (uint32_t)route->mclk_gpio * 0x1000u),
+                  rd(cam->tlmm, (uint32_t)route->mclk_gpio * 0x1000u + 4u) & 3u,
+                  route->reset_gpio,
+                  rd(cam->tlmm, (uint32_t)route->reset_gpio * 0x1000u),
+                  rd(cam->tlmm, (uint32_t)route->reset_gpio * 0x1000u + 4u) & 3u,
+                  route->cci ? 114u : (route->master ? 112u : 110u),
+                  rd(cam->tlmm, (route->cci ? 114u : (route->master ? 112u : 110u)) * 0x1000u),
+                  route->cci ? 115u : (route->master ? 113u : 111u),
+                  rd(cam->tlmm, (route->cci ? 115u : (route->master ? 113u : 111u)) * 0x1000u),
+                  rd(cam->tlmm, 64u * 0x1000u), rd(cam->tlmm, 64u * 0x1000u + 4u) & 3u,
+                  rd(cam->tlmm, 2u * 0x1000u), rd(cam->tlmm, 2u * 0x1000u + 4u) & 3u);
+            if (cam->se5Ready) {
+                for (const auto &entry : kPm8008Rails) {
+                    const uint16_t base = (uint16_t)MARBLE_PM8008_LDO_BASE((unsigned)entry.ldo);
+                    uint8_t st = 0, en = 0, vval = 0, vset[2] = {0, 0};
+                    (void)pm8008Read(nullptr, MARBLE_PM8008_ADDR_LDO, (uint16_t)(base + MARBLE_PM8008_LDO_STATUS1), &st, 1u);
+                    (void)pm8008Read(nullptr, MARBLE_PM8008_ADDR_LDO, (uint16_t)(base + MARBLE_PM8008_LDO_VSET), vset, 2u);
+                    (void)pm8008Read(nullptr, MARBLE_PM8008_ADDR_LDO, (uint16_t)(base + 0x42u), &vval, 1u);
+                    (void)pm8008Read(nullptr, MARBLE_PM8008_ADDR_LDO, (uint16_t)(base + MARBLE_PM8008_LDO_ENABLE), &en, 1u);
+                    IOLog("MarbleCamera: slot=%u pm8008 L%uJ st=0x%02x en=0x%02x vset=%umv valid=0x%02x sw_on=%u\n",
+                          slot, (unsigned)entry.ldo + 1u, st, en,
+                          (unsigned)vset[0] | ((unsigned)vset[1] << 8), vval,
+                          marble_camera_pm8008_ldo_is_on(&cam->pm8008, entry.ldo) ? 1u : 0u);
+                }
+            }
             if (cci->timeouts == 0u) {
                 const uint32_t n0 = cci->nacks, t0 = cci->timeouts;
                 const uint8_t rb = marble_camera_sensors[slot].chip_reg_bytes;

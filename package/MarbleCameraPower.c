@@ -148,7 +148,22 @@ int marble_camera_power_on(struct marble_camera_power *p, uint8_t slot)
     }
     p->gdsc_users++;
 
-    // 2. PMIC rails in regulator-names order, refcounted across slots.
+    // 2. Reset GPIO pinmux to gpio (function 0), held low before rails ramp.
+    // OV64B40 and S5K3P9SP04 require XSHUTDOWN/RSTN low while supplies come up.
+    rc = pinmux_set(p, route->reset_gpio, 0);
+    if (rc != 0) {
+        rc = MARBLE_CAMERA_POWER_ERR_RESET_PINMUX;
+        goto fail;
+    }
+    reset_pinmux_done = true;
+    rc = gpio_set(p, route->reset_gpio, false);
+    if (rc != 0) {
+        rc = MARBLE_CAMERA_POWER_ERR_RESET_LOW;
+        goto fail;
+    }
+    delay_us(p, 1000);
+
+    // 3. PMIC rails in regulator-names order, refcounted across slots.
     for (uint8_t i = 0; i < list->count; i++) {
         enum marble_camera_rail rail = list->rails[i];
         if (p->rail_users[rail] == 0) {
@@ -161,29 +176,16 @@ int marble_camera_power_on(struct marble_camera_power *p, uint8_t slot)
         }
         p->rail_users[rail]++;
         enabled_count = (uint8_t)(i + 1);
-        delay_us(p, 100);
+        delay_us(p, 1000);
     }
 
-    // 3. MCLK GPIO pinmux to cam_mclk (function 1).
+    // 4. MCLK GPIO pinmux to cam_mclk (function 1).
     rc = pinmux_set(p, route->mclk_gpio, 1);
     if (rc != 0) {
         rc = MARBLE_CAMERA_POWER_ERR_MCLK_PINMUX;
         goto fail;
     }
     mclk_pinmux_done = true;
-
-    // 4. Reset GPIO pinmux to gpio (function 0), held low.
-    rc = pinmux_set(p, route->reset_gpio, 0);
-    if (rc != 0) {
-        rc = MARBLE_CAMERA_POWER_ERR_RESET_PINMUX;
-        goto fail;
-    }
-    reset_pinmux_done = true;
-    rc = gpio_set(p, route->reset_gpio, false);
-    if (rc != 0) {
-        rc = MARBLE_CAMERA_POWER_ERR_RESET_LOW;
-        goto fail;
-    }
 
     // 5. MCLK on, settle, then release reset, settle.
     rc = mclk_set(p, route->mclk, route->mclk_hz, true);
@@ -211,11 +213,11 @@ fail:
         (void)gpio_set(p, route->reset_gpio, false);
     if (mclk_on)
         (void)mclk_set(p, route->mclk, route->mclk_hz, false);
-    if (reset_pinmux_done)
-        (void)pinmux_set(p, route->reset_gpio, 0);
     if (mclk_pinmux_done)
         (void)pinmux_set(p, route->mclk_gpio, 0);
     rollback_rails(p, slot, enabled_count, newly_enabled);
+    if (reset_pinmux_done)
+        (void)pinmux_set(p, route->reset_gpio, 0);
     if (p->gdsc_users > 0)
         p->gdsc_users--;
     if (gdsc_acquired && p->gdsc_users == 0)
