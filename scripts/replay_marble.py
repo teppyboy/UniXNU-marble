@@ -32,7 +32,6 @@ def board_patches():
         'patches/xnu-11417/native-union-statfs-fsid.patch',
         'patches/xnu-11417/marble-bindfs-lowerrootvp.patch',
         'patches/xnu-11417/marble-preserve-root-union.patch',
-        'patches/xnu-11417/marble-spawn-fail-log.patch',
         'patches/xnu-11417/swap-early-retry-and-budget.patch',
         'patches/xnu-11417/marble-retained-sleep.patch',
         'patches/xnu-11417/native-rtc.patch',
