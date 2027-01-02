@@ -68,7 +68,7 @@ index 4a2128f7c61076d3054e62499ff853ec76d02833..07729c225c3a2e8d52b256ca9ed81d8e
  }
  #endif
 diff --git a/src/qbt_core.c b/src/qbt_core.c
-index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65aa3202906 100644
+index 395718d99aa29cd376e7c077b121dced68b95e2b..c51a8852f71e159a68da75c5084d134788b65746 100644
 --- a/src/qbt_core.c
 +++ b/src/qbt_core.c
 @@ -6,7 +6,7 @@
@@ -139,7 +139,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
          if (start) q->trace_command_length = 0;
          else if (type && q->trace_command_length < sizeof(q->trace_command))
              q->trace_command[q->trace_command_length++] = p[i];
-@@ -135,6 +151,183 @@ static size_t tx_advance(struct qbt_tx_frame *f, const uint8_t *p, size_t n,
+@@ -135,16 +151,206 @@ static size_t tx_advance(struct qbt_tx_frame *f, const uint8_t *p, size_t n,
      }
      return i;
  }
@@ -323,10 +323,21 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
  static void event(struct qbt *q) {
      const uint8_t *e = q->event; unsigned n = q->event_length;
      trace_event(q, e, n);
-@@ -146,6 +339,14 @@ static void event(struct qbt *q) {
+     if (n >= 3 && e[0] == 0x10) { q->stats.hardware_errors++; q->stats.last_hardware_error = e[2]; }
+     /* The speed change completes after the switch, at the new rate. */
+     if (n >= 5 && e[0] == 0x0e && e[3] == 0x48 && e[4] == 0xfc) q->speed_reply = true;
+-    /* A nonzero TLV report describes an earlier segment; only status 0 answers a wait. */
++    /* A nonzero TLV report for a skipped segment must not answer a wait. Track
++     * those outstanding segments so a later nonzero reply from the active wait
++     * completes it with the controller error instead of timing out. */
+     if (n >= 7 && e[0] == 0x0e && e[3] == 0x00 && e[4] == 0xfc && e[6] == 0x1e) {
          q->stats.tlv_acks++; q->stats.tlv_final_status = e[5];
-         if (e[5]) return;
-     }
+-        if (e[5]) return;
++        if (e[5]) {
++            if (q->tlv_pending_earlier) { q->tlv_pending_earlier--; return; }
++            if (!(q->waiting && !q->complete)) return;
++        }
++    }
 +    if (q->coex_swallow_opcode && n >= 5 && (e[0] == 0x0e || (e[0] == 0x0f && n >= 6))) {
 +        unsigned at = e[0] == 0x0e ? 3u : 4u;
 +        uint16_t op = (uint16_t)(e[at] | ((uint16_t)e[at + 1] << 8));
@@ -334,11 +345,10 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
 +            q->coex_swallow_opcode = 0;
 +            return;
 +        }
-+    }
+     }
      if (q->waiting && !q->complete) {
          bool match = false;
-         if (!q->wait_event && n >= 5 && e[0] == 0x0e)
-@@ -163,6 +364,8 @@ static void event(struct qbt *q) {
+@@ -163,6 +369,8 @@ static void event(struct qbt *q) {
      }
      if (q->service && !q->drop) {
          discovery_event(&q->stats.discovery, e, n);
@@ -347,7 +357,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
          q->forward[0] = 4; memcpy(q->forward + 1, e, n);
          q->forward_length = n + 1;
      } else q->stats.unmatched_events++;
-@@ -207,6 +410,8 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+@@ -207,6 +415,8 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
                  (q->header[2] | (unsigned)q->header[3] << 8) & (t == 5 ? 0x3fff : 0xffff);
              q->drop = q->drop || !q->service || (t == 2 &&
                  (q->header[0] | (unsigned)q->header[1] << 8) == 0x2edc);
@@ -356,7 +366,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
              if (t == 4) { memcpy(q->event, q->header, 2); q->event_length = 2; }
              else if (!q->drop) { q->forward[0] = t; memcpy(q->forward + 1, q->header, q->header_length); q->forward_length = q->header_length + 1; }
              if (!q->body && t == 4) event(q);
-@@ -226,21 +431,163 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+@@ -226,21 +436,163 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
      }
      q->stats.rx_bytes += i; (void)flush(q); return i;
  }
@@ -527,7 +537,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
      /* A control byte needs the UART clock as much as a packet does. */
      if (pending || q->control_length) {
          int e = clock_on(q);
-@@ -256,22 +603,32 @@ void qbt_step(struct qbt *q) {
+@@ -256,22 +608,32 @@ void qbt_step(struct qbt *q) {
          }
          control(q, WAKE_IND); q->retry_at = t + QBT_WAKE_RETRY; q->stats.wake_retries++;
      }
@@ -562,7 +572,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
              if (used) trace_tx(q, p, used, q->tx_frame);
              if(used)(void)tx_advance(&q->tx_frame,p,used,cmd?NULL:&q->stats.discovery);
              q->stats.tx_bytes += used;
-@@ -279,18 +636,21 @@ void qbt_step(struct qbt *q) {
+@@ -279,18 +641,21 @@ void qbt_step(struct qbt *q) {
              else { q->tx_head = (q->tx_head + (unsigned)used) % QBT_TX_CAPACITY; q->tx_length -= (unsigned)used; }
              if (used) q->idle_at = t + QBT_TX_IDLE;
          }
@@ -588,7 +598,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
                  q->stats.clock_reverts++;
                  int e = clock_on(q);
                  if (e) qbt_fail(q, e);
-@@ -304,17 +664,33 @@ uint64_t qbt_deadline(const struct qbt *q) {
+@@ -304,17 +669,33 @@ uint64_t qbt_deadline(const struct qbt *q) {
      /* Zero asks for another step at once, so it is given only while the UART takes bytes: after a refused write the
       * next attempt waits for write_retry_at. */
      if (q->control_length && !q->tx_frame.type && idle) return q->write_retry_at;
@@ -625,6 +635,18 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65a
      }
  }
  void qbt_rx_wake(struct qbt *q) {
+@@ -350,7 +731,10 @@ int qbt_send_command(struct qbt *q, uint16_t op, const void *data, unsigned n) {
+     q->command[0] = 1; q->command[1] = (uint8_t)op; q->command[2] = op >> 8; q->command[3] = (uint8_t)n;
+     if (n) memcpy(q->command + 4, data, n);
+     q->command_length = n + 4; q->command_offset = 0; q->stats.commands++;
+-    if (op == 0xfc00 && n && ((const uint8_t *)data)[0] == 0x1e) q->stats.tlv_sent++;
++    if (op == 0xfc00 && n && ((const uint8_t *)data)[0] == 0x1e) {
++        q->stats.tlv_sent++;
++        if (!q->waiting) q->tlv_pending_earlier++;
++    }
+     return run(q, deadline, 0);
+ }
+ int qbt_command(struct qbt *q, uint16_t op, const void *data, unsigned n, uint8_t ev,
 diff --git a/src/qbt_geni.c b/src/qbt_geni.c
 index 4d010731734bfdb375c6c0a97997b138030cd7d8..99e9f626a496db019482f21d8d27a2abf8ceb8a5 100644
 --- a/src/qbt_geni.c
@@ -641,10 +663,10 @@ index 4d010731734bfdb375c6c0a97997b138030cd7d8..99e9f626a496db019482f21d8d27a2ab
  size_t qbt_geni_write(struct qbt_geni *g,const uint8_t *bytes,size_t n) {
      if(g->state!=QBT_GENI_RUN || !bytes || !n || !qbt_geni_drained(g))return 0;
 diff --git a/src/qbt_internal.h b/src/qbt_internal.h
-index 79ba8ff586d0452e3e776f4b13e8d1c4c3ddab65..c975041757eb5c05dce16c41b6ab002bdd1d04d1 100644
+index 79ba8ff586d0452e3e776f4b13e8d1c4c3ddab65..7beb59bf497c833541dba890a0d9365672c85d8c 100644
 --- a/src/qbt_internal.h
 +++ b/src/qbt_internal.h
-@@ -26,10 +26,17 @@ struct qbt {
+@@ -26,14 +26,22 @@ struct qbt {
      struct qbt_stats stats;
      uint8_t tx[QBT_TX_CAPACITY];
      struct qbt_tx_frame tx_frame;
@@ -662,7 +684,12 @@ index 79ba8ff586d0452e3e776f4b13e8d1c4c3ddab65..c975041757eb5c05dce16c41b6ab002b
      uint64_t retry_at, idle_at, write_retry_at;
      uint8_t control[16]; unsigned control_length;
      uint8_t command[259]; unsigned command_length, command_offset;
-@@ -41,6 +48,14 @@ struct qbt {
+     bool waiting, complete, speed_reply;
++    unsigned tlv_pending_earlier;
+     uint16_t wait_opcode;
+     uint8_t wait_event;
+     uint8_t reply[258]; unsigned reply_length;
+@@ -41,6 +49,14 @@ struct qbt {
      uint8_t event[258]; unsigned event_length;
      bool drop;
      uint8_t forward[QBT_CHUNK]; unsigned forward_length, forward_offset;
@@ -678,7 +705,7 @@ index 79ba8ff586d0452e3e776f4b13e8d1c4c3ddab65..c975041757eb5c05dce16c41b6ab002b
  int qbt_command(struct qbt *, uint16_t, const void *, unsigned, uint8_t,
                  uint8_t *, size_t *);
 diff --git a/src/qbt_linux.c b/src/qbt_linux.c
-index 2f71f32b2fbad6bcc343b71a21db27be44c02741..a40a149ecbfe75cb404e4f9544439ddf68ae1cd4 100644
+index 2f71f32b2fbad6bcc343b71a21db27be44c02741..62868a63570c032cca05bceb1f3c02b6aab3cc29 100644
 --- a/src/qbt_linux.c
 +++ b/src/qbt_linux.c
 @@ -95,12 +95,13 @@ int qbt_boot(struct qbt *q,uint32_t speed,const uint8_t address[6]) {
@@ -697,11 +724,26 @@ index 2f71f32b2fbad6bcc343b71a21db27be44c02741..a40a149ecbfe75cb404e4f9544439ddf
      if(!e) {
          q->ibs=true;q->tx_state=QBT_ASLEEP;q->rx_awake=false;
          bdaddr_t local;for(unsigned i=0;i<6;i++)local.b[i]=address[5-i];e=qca_set_bdaddr(&h,&local);
+@@ -116,7 +117,7 @@ int qbt_shutdown(struct qbt *q) {
+     qbt_set_service(q,false);
+     struct hci_dev h={.q=q,.dev={.q=q}};
+     int e=q->info.state==2?qca_send_pre_shutdown_cmd(&h):0;
+-    __atomic_store_n(&startup_owner,NULL,__ATOMIC_RELEASE);q->ibs=false;q->waiting=false;
++    __atomic_store_n(&startup_owner,NULL,__ATOMIC_RELEASE);q->ibs=false;q->waiting=false;q->tlv_pending_earlier=0;
+     q->command_length=q->command_offset=q->control_length=0;q->retry_at=q->idle_at=q->write_retry_at=0;
+     q->header_need=q->body=0;q->info.state=0;q->info.error=e;return e;
+ }
 diff --git a/src/qbt_transport.c b/src/qbt_transport.c
-index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b087fac4cd 100644
+index ca5ab1697451f957b405033a58f259eebbfea75f..82714e7f7fadd3d78883589f6a3684cc1ccf8636 100644
 --- a/src/qbt_transport.c
 +++ b/src/qbt_transport.c
-@@ -6,6 +6,7 @@
+@@ -1,15 +1,17 @@
+ /* SPDX-License-Identifier: APSL-2.0 */
+ /* Copyright (c) 2026 daimile2 and contributors.
+- * Adapted for WCN7850 and XNU arm64e. See qbt_transport.c.license. */
++ * Adapted for WCN6855 and XNU arm64e. See qbt_transport.c.license. */
+ #include "qbt_transport.h"
+ #include <sys/param.h>
  #include <sys/systm.h>
  #include <kern/locks.h>
  #include <sys/kern_control.h>
@@ -709,7 +751,12 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
  #include <sys/sysctl.h>
  #include <sys/mbuf.h>
  #include <sys/mcache.h>
-@@ -19,7 +20,7 @@
+ #include <sys/proc.h>
++#include <kern/clock.h>
+ #include <uuid/uuid.h>
+ #include <skywalk/os_skywalk.h>
+ #include <mach/mach_interface.h>
+@@ -19,7 +21,7 @@
  #include <kern/task.h>
  #define BT_SK_FIFO 8192u
  static struct qbt_transport_ops bt_ops;
@@ -718,7 +765,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
  static uint64_t bt_sk_kicks_tx,bt_sk_kicks_rx;
  static void bt_kick(void)
  {
-@@ -51,7 +52,8 @@ static struct {
+@@ -51,7 +53,8 @@ static struct {
      int power_result;
      char firmware[64];
      uint64_t rx_dropped;
@@ -728,7 +775,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
  
  /* Native stack activity: power requests, boot-state reads, control connects, channel requests. */
  volatile uint32_t qbt_transport_activity[4];
-@@ -95,13 +97,27 @@ static errno_t bt_sk_io_status(void)
+@@ -95,13 +98,27 @@ static errno_t bt_sk_io_status(void)
      return bt_sk.boot<0?EAGAIN:bt_sk.boot;
  }
  
@@ -759,7 +806,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
          bt_sk.rx_dropped+=n;lck_mtx_unlock(&bt_sk_lock);return n;
      }
      if(n>BT_SK_FIFO-bt_sk.rx_len) n=BT_SK_FIFO-bt_sk.rx_len;
-@@ -120,18 +136,49 @@ uint32_t qbt_transport_tx_pending(void)
+@@ -120,18 +137,49 @@ uint32_t qbt_transport_tx_pending(void)
  uint32_t qbt_transport_tx_take(uint8_t *data,uint32_t max)
  {
      lck_mtx_lock(&bt_sk_lock);
@@ -809,7 +856,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
  
  /* Kernel pipe provider. */
  static errno_t bt_sk_pre_connect(kern_nexus_provider_t prov __unused,proc_t p __unused,kern_nexus_t nexus __unused,
-@@ -141,7 +188,7 @@ static errno_t bt_sk_connected(kern_nexus_provider_t prov __unused,kern_nexus_t
+@@ -141,7 +189,7 @@ static errno_t bt_sk_connected(kern_nexus_provider_t prov __unused,kern_nexus_t
      lck_mtx_lock(&bt_sk_lock);
      bool valid=bt_sk.connected && !bt_sk.closing;
      if(valid) bt_sk.nexus=nexus;
@@ -818,7 +865,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
      bt_kick();return valid?0:ENXIO;
  }
  /* bluetoothd closes the control socket before destroying its channel when it turns off, so this
-@@ -149,8 +196,11 @@ static errno_t bt_sk_connected(kern_nexus_provider_t prov __unused,kern_nexus_t
+@@ -149,8 +197,11 @@ static errno_t bt_sk_connected(kern_nexus_provider_t prov __unused,kern_nexus_t
  static void bt_sk_pre_disconnect(kern_nexus_provider_t prov __unused,kern_nexus_t nexus,kern_channel_t channel __unused)
  {
      lck_mtx_lock(&bt_sk_lock);
@@ -832,7 +879,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
      lck_mtx_unlock(&bt_sk_lock);
      bt_kick();
  }
-@@ -179,8 +229,16 @@ static errno_t bt_sk_sync_tx(kern_nexus_provider_t prov __unused,kern_nexus_t ne
+@@ -179,8 +230,16 @@ static errno_t bt_sk_sync_tx(kern_nexus_provider_t prov __unused,kern_nexus_t ne
      kern_channel_slot_t prev=NULL,slot;
      errno_t error=0;
      lck_mtx_lock(&bt_sk_lock);
@@ -851,7 +898,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
      for(slot=kern_channel_get_next_slot(ring,NULL,NULL);slot && !bt_sk.closing;slot=kern_channel_get_next_slot(ring,slot,NULL)) {
          kern_packet_t ph=kern_channel_slot_get_packet(ring,slot);
          if(ph) {
-@@ -208,7 +266,7 @@ static errno_t bt_sk_sync_rx(kern_nexus_provider_t prov __unused,kern_nexus_t ne
+@@ -208,7 +267,7 @@ static errno_t bt_sk_sync_rx(kern_nexus_provider_t prov __unused,kern_nexus_t ne
      kern_channel_slot_t prev=NULL,slot;kern_pbufpool_t pool=NULL;
      if(kern_nexus_get_pbufpool(nexus,NULL,&pool) || !pool) return 0;
      lck_mtx_lock(&bt_sk_lock);
@@ -860,7 +907,7 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
      if(error) {lck_mtx_unlock(&bt_sk_lock);return error;}
      (void)kern_channel_reclaim(ring);
      for(slot=kern_channel_get_next_slot(ring,NULL,NULL);slot && bt_sk.rx_len && !bt_sk.closing;slot=kern_channel_get_next_slot(ring,slot,NULL)) {
-@@ -287,13 +345,15 @@ static errno_t bt_sk_connect(kern_ctl_ref ref __unused,struct sockaddr_ctl *sac,
+@@ -287,13 +346,15 @@ static errno_t bt_sk_connect(kern_ctl_ref ref __unused,struct sockaddr_ctl *sac,
  {
      lck_mtx_lock(&bt_sk_lock);
      if(bt_sk.connected) {lck_mtx_unlock(&bt_sk_lock);return EBUSY;}
@@ -878,7 +925,63 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
      return 0;
  }
  static errno_t bt_sk_disconnect(kern_ctl_ref ref __unused,u_int32_t unit,void *unitinfo __unused)
-@@ -402,16 +462,12 @@ static int bt_sk_power_on_sysctl SYSCTL_HANDLER_ARGS
+@@ -381,20 +442,51 @@ static errno_t bt_sk_getopt(kern_ctl_ref ref __unused,u_int32_t unit __unused,vo
+     return e;
+ }
+ 
++/* Firmware download spans hundreds of TLV segments plus NVM; allow a slow
++ * controller to finish while reporting progress and waking on completion. */
++#define BT_SK_WAIT_CHUNK_SECONDS 1
++#define BT_SK_STARTUP_TIMEOUT_SECONDS 180
++static int bt_sk_wait_locked(bool boot)
++{
++    uint64_t deadline;
++    clock_interval_to_deadline(BT_SK_STARTUP_TIMEOUT_SECONDS, 1000000000u, &deadline);
++    unsigned logged = 0;
++    for (;;) {
++        if (!(boot ? bt_sk.boot < 0 : bt_sk.power_pending)) return 0;
++        uint64_t now = mach_absolute_time();
++        if (now >= deadline) {
++            printf("[bluetooth sk] %s timed out after %us\n",
++                boot ? "boot" : "power", BT_SK_STARTUP_TIMEOUT_SECONDS);
++            return ETIMEDOUT;
++        }
++        uint64_t left_ns = 0;
++        absolutetime_to_nanoseconds(deadline - now, &left_ns);
++        uint64_t elapsed = (uint64_t)BT_SK_STARTUP_TIMEOUT_SECONDS * 1000000000ULL - left_ns;
++        if (elapsed / 1000000000ULL >= logged + 10) {
++            logged = (unsigned)(elapsed / 1000000000ULL);
++            printf("[bluetooth sk] %s still pending (%us)\n",
++                boot ? "boot" : "power", logged);
++        }
++        struct timespec chunk = { BT_SK_WAIT_CHUNK_SECONDS, 0 };
++        void *chan = boot ? (void *)&bt_sk.boot : (void *)&bt_sk.power_pending;
++        int error = msleep(chan, &bt_sk_lock, PZERO|PCATCH,
++            boot ? "btboot" : "btpower", &chunk);
++        if (error && error != EWOULDBLOCK) return error;
++    }
++}
+ static int bt_sk_boot_sysctl SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(oidp,arg1,arg2)
+     int error=0,value;
+     bt_sk_count(1);
+     lck_mtx_lock(&bt_sk_lock);
+-    struct timespec timeout={30,0};
+-    while(bt_sk.boot<0 && !error) error=msleep(&bt_sk.boot,&bt_sk_lock,PZERO|PCATCH,"btboot",&timeout);
++    error=bt_sk_wait_locked(true);
+     value=bt_sk.boot;
+     lck_mtx_unlock(&bt_sk_lock);
+     return error?error:SYSCTL_OUT(req,&value,sizeof(value));
+ }
+-SYSCTL_PROC(_kern,OID_AUTO,qbt_boot,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_boot_sysctl,"I","WCN7850 kernel bring-up result");
+-SYSCTL_STRING(_kern,OID_AUTO,qbt_firmware,CTLFLAG_RD|CTLFLAG_LOCKED,bt_sk.firmware,sizeof(bt_sk.firmware),"WCN7850 firmware build label");
++SYSCTL_PROC(_kern,OID_AUTO,qbt_boot,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_boot_sysctl,"I","WCN6855 kernel bring-up result");
++SYSCTL_STRING(_kern,OID_AUTO,qbt_firmware,CTLFLAG_RD|CTLFLAG_LOCKED,bt_sk.firmware,sizeof(bt_sk.firmware),"WCN6855 firmware build label");
+ 
+ /* BlueTool's sandbox denies sysctl writes, so reading this value requests startup
+  * and waits for the worker's result. The worker keeps a running controller as it is. */
+@@ -402,59 +494,77 @@ static int bt_sk_power_on_sysctl SYSCTL_HANDLER_ARGS
  {
  #pragma unused(oidp,arg1,arg2)
      int error=0,result=0;
@@ -895,13 +998,15 @@ index ca5ab1697451f957b405033a58f259eebbfea75f..c060a003561877906b33e72ed0bf99b0
 -    error=bt_ops.power(bt_ops.context,true);
 -    lck_mtx_lock(&bt_sk_lock);
 -    if(error){bt_sk.power_pending=false;bt_sk.power_result=error;}
+-    struct timespec timeout={30,0};
+-    while(bt_sk.power_pending && !error)error=msleep(&bt_sk.power_pending,&bt_sk_lock,PZERO|PCATCH,"btpower",&timeout);
 +    error = bt_sk_request_power_locked();
-     struct timespec timeout={30,0};
-     while(bt_sk.power_pending && !error)error=msleep(&bt_sk.power_pending,&bt_sk_lock,PZERO|PCATCH,"btpower",&timeout);
++    if (!error) error = bt_sk_wait_locked(false);
      result=bt_sk.power_result;lck_mtx_unlock(&bt_sk_lock);
-@@ -419,42 +475,65 @@ static int bt_sk_power_on_sysctl SYSCTL_HANDLER_ARGS
+     return error?error:SYSCTL_OUT(req,&result,sizeof(result));
  }
- SYSCTL_PROC(_kern,OID_AUTO,qbt_power_on,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_power_on_sysctl,"I","WCN7850 startup request");
+-SYSCTL_PROC(_kern,OID_AUTO,qbt_power_on,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_power_on_sysctl,"I","WCN7850 startup request");
++SYSCTL_PROC(_kern,OID_AUTO,qbt_power_on,CTLTYPE_INT|CTLFLAG_RD|CTLFLAG_LOCKED,NULL,0,bt_sk_power_on_sysctl,"I","WCN6855 startup request");
  
 -int qbt_transport_init(const struct qbt_transport_ops *ops)
 +int qbt_transport_init(const struct qbt_transport_ops *ops, uint32_t speed)
@@ -1228,10 +1333,47 @@ index facd2f8e1f87d011e50525c40c7091627e93716a..1673e471f90f69940f4ebfa50aa0187c
      assert(observed.count == s->adv_sets && s->adv_sets <= 6);
      assert(model_object[QBT_MODEL_MULTIPLE_ADV] == s->ext_adv);
 diff --git a/tests/runtime.c b/tests/runtime.c
-index e771f5b8dc20227adfefb2a4f24fb3d7c45c9ec5..a94412580c3bbf0c6a83e230b4e2f0c3275900e1 100644
+index e771f5b8dc20227adfefb2a4f24fb3d7c45c9ec5..9cb1ce7ec843258c01184c1c5939aeec4bb745c7 100644
 --- a/tests/runtime.c
 +++ b/tests/runtime.c
-@@ -265,10 +265,14 @@ static void discovery_trace(void) {
+@@ -11,7 +11,7 @@ struct fixture {
+     uint8_t received[70000], tx_frame[70000]; unsigned tx_count, tx_need;
+     uint8_t patch[1001], nvm[603], downloaded[2048]; size_t downloaded_length, download_size;
+     bool progress_acks, progress_loss, speed_reply; unsigned progress_sent; uint64_t progress_delay, speed_settle, speed_command_at;
+-    unsigned download_mode, failed_opcode; bool missing_replies, missing_wake, board_specific;
++    unsigned download_mode, failed_opcode; bool missing_replies, missing_wake, board_specific, tlv_error;
+     bool nvm_edited, address_written, wake_armed, hardware_fault, clock_fault, wake_in_stop, uart_stopped;
+     unsigned trace_tx, trace_rx; uint8_t trace_type, trace_bytes[258]; size_t trace_length;
+ };
+@@ -49,6 +49,7 @@ static void controller(struct fixture *f,const uint8_t *p,unsigned n){
+             if(!f->downloaded_length){assert(bytes>=28);f->download_size=(le32(param+2)>>8)+4;f->download_mode=param[2]==1?param[16]:0;}
+             assert(f->downloaded_length+bytes<=sizeof(f->downloaded));memcpy(f->downloaded+f->downloaded_length,param+2,bytes);f->downloaded_length+=bytes;
+             if(f->downloaded_length==f->download_size){
++                if(f->tlv_error)response[0]=0x10;
+                 if(f->downloaded[0]==2){
+                     const uint8_t *tag=f->downloaded+4;assert(le16(tag)==17);assert((tag[12]&0x80)&&tag[13]==17);
+                     tag+=15;assert(le16(tag)==27&&(tag[12]&1));f->nvm_edited=true;
+@@ -177,6 +178,19 @@ static void speed_settle(void){
+     make(f,3);f->speed_settle=50000000;
+     assert(!boot(f));assert(f->address_written);destroy(f);free(f);
+ }
++/* A nonzero TLV status must complete the waiting command promptly with an
++ * error instead of waiting for QBT_COMMAND_TIMEOUT. */
++static void tlv_error_prompt(void){
++    /* Non-skip download: every segment waits for its own reply. */
++    struct fixture *f=calloc(1,sizeof(*f));make(f,0);f->tlv_error=true;
++    uint64_t start=f->now;assert(boot(f)==-EIO&&f->q->info.state==3);
++    assert(f->now-start<1000000000ULL);destroy(f);
++    /* Skip download: earlier-segment progress reports are consumed first, then
++     * the final segment error returns promptly. */
++    make(f,3);f->tlv_error=true;f->progress_acks=true;
++    start=f->now;assert(boot(f)==-EIO&&f->q->info.state==3);
++    assert(f->now-start<1000000000ULL);destroy(f);free(f);
++}
+ static void failures(void){
+     struct fixture *f=calloc(1,sizeof(*f));make(f,3);f->failed_opcode=0xfc17;assert(boot(f)==-EIO&&f->q->info.state==3);
+     uint8_t packet[]={1,3,12,0};assert(qbt_transmit(f->q,packet,sizeof(packet))==-ENETDOWN);destroy(f);
+@@ -265,10 +279,14 @@ static void discovery_trace(void) {
      const uint8_t key[] = {4, 0x18, 23, 1, 2, 3, 4, 5, 6};
      uint8_t notification[26] = {0}; memcpy(notification, key, sizeof(key));
      assert(qbt_receive(f->q, notification, sizeof(notification)) == sizeof(notification));
@@ -1248,6 +1390,12 @@ index e771f5b8dc20227adfefb2a4f24fb3d7c45c9ec5..a94412580c3bbf0c6a83e230b4e2f0c3
      f->q->ops.trace_hci = NULL;
      assert(qbt_receive(f->q, status, sizeof(status)) == sizeof(status));
      assert(f->trace_rx == rx);
+@@ -355,4 +373,4 @@ static void refused_write(void){
+     qbt_get_stats(f->q,&stats);assert(stats.tx_refused==5);
+     destroy(f);free(f);
+ }
+-int main(void){initialization();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
++int main(void){initialization();tlv_error_prompt();failures();progress_reports();speed_settle();receive_pressure();discovery();discovery_trace();sleep_and_wake();lost_wake();clock_failure();tx_ibs_boundaries();wake_during_clock_stop();refused_write();puts("PASS: original Linux WCN7850 setup, firmware/BID fallback, NVM edits, H4 fragmentation/backpressure, status failure, true timeout, partial DMA TX, IBS packet boundaries, clock/wake recovery, terminal clock faults, wake during a clock stop, refused writes and bounded discovery trace callbacks");}
 diff --git a/tools/build-bluetool.py b/tools/build-bluetool.py
 index cfd0d7f0a6875f299b5a6576548de88f524adcbb..2eccac061f4496e83d89bb62c06e9d4b00d819bc 100644
 --- a/tools/build-bluetool.py

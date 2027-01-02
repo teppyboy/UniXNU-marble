@@ -44,8 +44,8 @@
     "base": "16040839b17e55e01ab1ec0c2b0f73f431fd472b",
     "source": "shared/sources/ArmCpu",
     "files": 1,
-    "index_sha256": "a230eb25c998fccd8dfd7cde03c9951a5d3c7c4dbc6a2a07c5b075ea0f7dd00d",
-    "sha256": "80a891e414dfc2e24cec6e85d4d4c503248e4add4f3de140dbd4775cac61c30d"
+    "index_sha256": "bcc0bd404df95957c9edff6594123bbf629d9c6945b88748bab4c7e50247a948",
+    "sha256": "4728220f73e219756342fe4015a75ec7df9f5e34f91f55336d46e0eb60e92a63"
   },
   "ArmDTPlatform": {
     "url": "https://github.com/UniXNU/ArmDTPlatform.git",
@@ -92,8 +92,8 @@
     "base": "fa528145aee3073c47533d74ea260eb2818b6b63",
     "source": "shared/sources/QcaBluetooth",
     "files": 43,
-    "index_sha256": "9972a7383a9e8c167d93032c8fec45e2c5ede2a033b9fa23fe187e49173ff3de",
-    "sha256": "8e4278003a09440637cf36618d30072dfa95940319f6545c7c882c74ff23d51e"
+    "index_sha256": "49a19f41ccecbc6dea033058ad1ef30e402d4d2da86e5e0ae9a37fec4438db65",
+    "sha256": "ec75212ec262c54dd3e18a40ce028c035a030ecf2af3227c8195a74c103af914"
   },
   "QcomGeniSpi": {
     "url": "https://github.com/UniXNU/QcomGeniSpi.git",
