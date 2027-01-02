@@ -224,13 +224,18 @@ int main(int argc, char **argv)
 
     const char *base = marble_basename(shell);
     if (command) {
-        char *args[] = { (char *)shell, (char *)"-c", argv[2], NULL };
-        execv(shell, args);
-        if (strcmp(shell, MARBLE_FALLBACK_SHELL) != 0 &&
-            marble_is_executable(MARBLE_FALLBACK_SHELL)) {
-            setenv("SHELL", MARBLE_FALLBACK_SHELL, 1);
-            char *fb[] = { (char *)MARBLE_FALLBACK_SHELL, (char *)"-c", argv[2], NULL };
-            execv(MARBLE_FALLBACK_SHELL, fb);
+        /* Run non-interactive commands on the standalone dash fallback while
+         * keeping jbroot on PATH, so automation never stalls on optional
+         * jbroot shell libraries (interactive sessions still launch zsh/bash). */
+        const char *cmd_shell = marble_is_executable(MARBLE_FALLBACK_SHELL)
+            ? MARBLE_FALLBACK_SHELL : shell;
+        setenv("SHELL", cmd_shell, 1);
+        char *args[] = { (char *)cmd_shell, (char *)"-c", argv[2], NULL };
+        execv(cmd_shell, args);
+        if (cmd_shell != shell && strcmp(cmd_shell, shell) != 0) {
+            setenv("SHELL", shell, 1);
+            char *fb[] = { (char *)shell, (char *)"-c", argv[2], NULL };
+            execv(shell, fb);
         }
     } else if (strcmp(base, "bash") == 0 && isatty(STDIN_FILENO) &&
                access(MARBLE_PROFILE_DIR "/bashrc", R_OK) == 0) {
