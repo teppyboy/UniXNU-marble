@@ -222,10 +222,10 @@ index 0000000..11acbdb
 +		kfree_data(bytes, size);
 +		kfree_type(TrustCache_t, cache);
 +	} else {
-+		printf("[appsync-trust] loaded user code %s\n", path);
++		IOLog("[appsync-trust] loaded user code %s\n", path);
 +	}
 +	if (result != KERN_SUCCESS) {
-+		printf("[appsync-trust] registration failed %d for %s\n", result, path);
++		IOLog("[appsync-trust] registration failed %d for %s\n", result, path);
 +	}
 +	return result;
 +#endif
