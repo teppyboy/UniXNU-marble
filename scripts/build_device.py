@@ -410,7 +410,10 @@ def install_wallpapers(files, info):
 
 def resign_addon_binaries(files, info, pagesize):
     """Re-sign non-Apple Mach-O binaries inside runtime.gpuaddon at pagesize and update retired/added CDHashes."""
-    keep_hal = 'haptics-hal/MarbleHaptics.driver/MarbleHaptics'
+    keep_hals = (
+        'haptics-hal/MarbleHaptics.driver/MarbleHaptics',
+        'wired-hal/MarbleHaptics.driver/MarbleHaptics',
+    )
     bundle_prefix = 'addons/NativeAdrenoMetal.bundle/'
     rebuilt_skip = {
         bundle_prefix + 'NativeAdrenoMetal',
@@ -425,7 +428,7 @@ def resign_addon_binaries(files, info, pagesize):
         for key in sorted(files):
             if key in rebuilt_skip:
                 continue
-            if key.startswith(('haptics-hal/', 'wired-hal/')) and key != keep_hal:
+            if key.startswith(('haptics-hal/', 'wired-hal/')) and key not in keep_hals:
                 continue
             mode, data = files[key]
             if len(data) < 4 or data[:4] not in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'):
@@ -445,14 +448,20 @@ def resign_addon_binaries(files, info, pagesize):
             ps_m = re.search(r'^Page size=(\d+)$', old_info, re.MULTILINE)
             if not old_hash_m or not id_m or not ps_m:
                 raise RuntimeError(f'Missing codesign metadata for {key}:\n{old_info}')
-            if key == keep_hal:
+            if key in keep_hals:
                 def sdk_path(name):
                     return Path(subprocess.check_output(
                         ['xcrun', '--sdk', name, '--show-sdk-path'], text=True).strip())
                 cdhash = build_driver(tmp, sdk_path('iphoneos'), sdk_path('macosx'))
                 retired.add(bytes.fromhex(old_hash_m.group(1)))
                 added.add(bytes.fromhex(cdhash))
-                files[key] = (mode, (tmp / 'MarbleHaptics.driver/MarbleHaptics').read_bytes())
+                hal_prefix = key.rsplit('/', 1)[0]
+                driver_dir = tmp / 'MarbleHaptics.driver'
+                for path in sorted(driver_dir.rglob('*')):
+                    if path.is_file():
+                        rel = path.relative_to(driver_dir).as_posix()
+                        file_mode = mode if rel == 'MarbleHaptics' else 0o644
+                        files[f'{hal_prefix}/{rel}'] = (file_mode, path.read_bytes())
                 continue
             if key not in ('bin/marble-cellular', 'bin/unixnu-wpa_supplicant') and int(ps_m.group(1)) == pagesize:
                 continue

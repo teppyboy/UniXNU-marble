@@ -329,6 +329,47 @@ class InstalledRuntime(unittest.TestCase):
             self.assertEqual(report['cellular']['signature']['cdhash'], 'd' * 40)
 
 
+class ResignAddonHal(unittest.TestCase):
+    def test_resign_rebuilds_wired_hal_driver_and_updates_seal_files(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            runtime = Path(root)
+            old_cdh = '9' * 40
+            new_cdh = '4' * 40
+
+            def fake_codesign(cmd, **kwargs):
+                if '--display' in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout='',
+                        stderr=f'Identifier=org.unixnu.marble.haptics\nPage size=16384\nCDHash={old_cdh}\n')
+                raise AssertionError(f'unexpected subprocess call: {cmd}')
+
+            def fake_build_driver(tmp, ios, mac):
+                bundle = tmp / 'MarbleHaptics.driver'
+                (bundle / '_CodeSignature').mkdir(parents=True)
+                (bundle / 'MarbleHaptics').write_bytes(SIGNED + b'-new')
+                (bundle / 'Info.plist').write_bytes(b'new-info')
+                (bundle / '_CodeSignature/CodeResources').write_bytes(b'new-seal')
+                return new_cdh
+
+            files = {
+                'wired-hal/MarbleHaptics.driver/MarbleHaptics': (0o755, SIGNED),
+                'wired-hal/MarbleHaptics.driver/Info.plist': (0o644, b'old-info'),
+                'wired-hal/MarbleHaptics.driver/_CodeSignature/CodeResources': (0o644, b'old-seal'),
+            }
+            with patch.object(build, 'runtime', runtime), \
+                    patch.object(build, 'build_driver', fake_build_driver), \
+                    patch.object(build.subprocess, 'check_output', return_value='/sdk\n'), \
+                    patch.object(build.subprocess, 'run', side_effect=fake_codesign):
+                retired, added = build.resign_addon_binaries(files, {}, 16384)
+
+            self.assertEqual(retired, {bytes.fromhex(old_cdh)})
+            self.assertEqual(added, {bytes.fromhex(new_cdh)})
+            self.assertEqual(files['wired-hal/MarbleHaptics.driver/MarbleHaptics'], (0o755, SIGNED + b'-new'))
+            self.assertEqual(files['wired-hal/MarbleHaptics.driver/Info.plist'], (0o644, b'new-info'))
+            self.assertEqual(files['wired-hal/MarbleHaptics.driver/_CodeSignature/CodeResources'], (0o644, b'new-seal'))
+
+
 
 
 class MetalBundle(unittest.TestCase):
