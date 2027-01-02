@@ -55,6 +55,15 @@ class LaunchServicesPolicy(unittest.TestCase):
         reuse_check = SOURCE.index('if (!force_rebuild)')
         self.assertLess(prune_call, reuse_check)
 
+    def test_app_placeholders_masked_after_metal_posters(self):
+        """AppPlaceholders is hidden only after real apps and poster masks are mounted."""
+        sys_os = (REPO / 'package/MarbleSystemOS.c').read_text()
+        self.assertIn('"/System/Library/AppPlaceholders"', sys_os)
+        self.assertIn('if (marble_app_union_status || (marble_app_union_visible & 0x0fU) != 0x0fU) return;', sys_os)
+        metal_call = sys_os.index('error = native_marble_metal_prepare(process, scratch);')
+        mask_call = sys_os.index('maskAppPlaceholders(process, scratch);')
+        self.assertLess(metal_call, mask_call)
+
 
 if __name__ == '__main__':
     unittest.main()

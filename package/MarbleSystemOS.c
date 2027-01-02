@@ -276,6 +276,55 @@ static void publishSystemApps(proc_t process, user_addr_t scratch, vnode_t stage
     IOLog("MarbleApps: sealed Applications union status=%d visible=%x fs=%s\n", error, marble_app_union_visible, app_fs);
 }
 
+static void maskAppPlaceholders(proc_t process, user_addr_t scratch)
+{
+    if (marble_app_union_status || (marble_app_union_visible & 0x0fU) != 0x0fU) return;
+    static const char empty_dir[] = "/private/var/db/marble-empty-placeholders";
+    static const char target[] = "/System/Library/AppPlaceholders";
+    if (!copyout(empty_dir, scratch + 0x100, sizeof(empty_dir))) {
+        struct mkdir_args md = {.path = scratch + 0x100, .mode = 0555};
+        int32_t md_result = 0;
+        (void)mkdir(process, &md, &md_result);
+    }
+    vnode_t empty_vp = NULLVP;
+    int error = vnode_lookup(empty_dir, VNODE_LOOKUP_NOFOLLOW, &empty_vp, vfs_context_current());
+    if (error) {
+        IOLog("MarbleApps: AppPlaceholders mask lookup=%d\n", error);
+        return;
+    }
+    if (vnode_vtype(empty_vp) != VDIR) {
+        vnode_put(empty_vp);
+        IOLog("MarbleApps: AppPlaceholders mask skipped (not a dir)\n");
+        return;
+    }
+    error = vnode_ref(empty_vp);
+    vnode_put(empty_vp);
+    if (error) {
+        IOLog("MarbleApps: AppPlaceholders mask ref=%d\n", error);
+        return;
+    }
+    struct mount_args request = {.type = scratch + 0x100, .path = scratch + 0x120,
+                                .flags = MNT_RDONLY, .data = scratch + 0x200};
+    error = copyout("bindfs", request.type, sizeof("bindfs"));
+    if (!error) error = copyout(target, request.path, sizeof(target));
+    if (!error) error = copyout(empty_dir, request.data, sizeof(empty_dir));
+    int32_t result = 0;
+    if (!error) {
+        __atomic_store_n(&native_bindfs_boot_lowerrootvp, empty_vp, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_thread, current_thread(), __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_mount, 1, __ATOMIC_RELEASE);
+        error = mount(process, &request, &result);
+        __atomic_store_n(&native_bindfs_boot_mount, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_thread, THREAD_NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&native_bindfs_boot_lowerrootvp, NULLVP, __ATOMIC_RELEASE);
+    }
+    if (vnode_getwithref(empty_vp) == 0) {
+        vnode_rele(empty_vp);
+        vnode_put(empty_vp);
+    }
+    IOLog("MarbleApps: AppPlaceholders mask status=%d\n", error);
+}
+
 void native_marble_storage_register_data(mount_t data)
 {
     if (!data) return;
@@ -546,6 +595,7 @@ int native_marble_prepare_systemos(proc_t process, user_addr_t scratch, user_add
     if (error) return error;
     error = native_marble_metal_prepare(process, scratch);
     if (error) return error;
+    maskAppPlaceholders(process, scratch);
     static const char *const graphics_environment[] = {
         "CA_DISABLE_FRAMEBUFFER_COMPRESSION=1", "CA_DISPLAY_EDR_HEADROOM=1",
         "CA_FP16_MIN_HEADROOM=1e30", "CA_FORCE_FP16_FRAMEBUFFER=0", "CA_ALLOW_EDR_MIRRORING=0"};
