@@ -11,14 +11,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-typedef int boolean_t;
 #define TRUE 1
 #define FALSE 0
 #endif
+#include "MarbleRootHidePolicy27.h"
 
 #define MARBLE_JBROOT_PREFIX     ".jbroot-"
 #define MARBLE_JBROOT_PREFIX_LEN 8u
-#define MARBLE_JBROOT_NAME_LEN   24u
 
 static bool rh_hex_nibble(char c, uint8_t *out)
 {
@@ -415,7 +414,7 @@ boolean_t native_marble_roothide_should_inject(const char *path, const char *pro
         rest = canonical + 35;
     if (rest && rest[0]) {
         const char *scan = rest;
-        while ((scan = strstr(scan, ".app/")) != NULL) {
+        while ((scan = strnstr(scan, ".app/", strlen(scan))) != NULL) {
             const char *exe = scan + 5;
             if (exe[0] && !strchr(exe, '/'))
                 return TRUE;

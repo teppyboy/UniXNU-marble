@@ -10,6 +10,8 @@
 typedef int boolean_t;
 #endif
 
+#define MARBLE_JBROOT_NAME_LEN 24u
+
 bool marble_roothide_valid_name(const char *name, uint64_t *out_brand);
 boolean_t native_marble_roothide_enabled(void);
 boolean_t native_marble_roothide_process_marked(boolean_t injected, boolean_t root);

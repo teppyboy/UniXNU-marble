@@ -351,7 +351,7 @@ static const char *marble_rh_merge_hook_env(const char *env)
     if (env && strncmp(env, prefix, sizeof(prefix) - 1) != 0) return env;
     if (!marble_rh_regular_file(hook)) return env;
     const char *existing = env ? env + sizeof(prefix) - 1 : "";
-    if (existing[0] && strstr(existing, hook)) return env;
+    if (existing[0] && strnstr(existing, hook, strlen(existing))) return env;
     int n;
     if (existing[0])
         n = snprintf(buffer, sizeof(buffer), "%s%s:%s", prefix, existing, hook);
