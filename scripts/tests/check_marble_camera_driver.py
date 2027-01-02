@@ -1066,10 +1066,10 @@ static uint32_t csi_mock_read(void *ctx, enum marble_camera_csi_window win, uint
     if (w >= 4)
         return 0;
     m->read_count[w]++;
-    if (win == MARBLE_CSI_VFE && m->frame_ready) {
+    if (win == MARBLE_CSI_VFE && m->frame_ready && reg == 0xC28u) {
         m->vfe_status_reads++;
-        /* All-ones status satisfies any frame-done/IRQ mask the driver uses. */
-        return 0xffffffffu;
+        /* VFE680 BUS Client 24 RDI0 completion bit (comp_group 14). */
+        return 1u << 14;
     }
     if (reg / 4u < CSI_MAX_REGS)
         return m->regs[w][reg / 4u];
@@ -1449,7 +1449,7 @@ def compile_run(tmp, name, source, extra_sources, extra_flags=(), args=()):
 def check_capture_end_to_end(tmp, record_path):
     (tmp / 'camera_isp.h').write_text(CAMERA_ISP_STUB)
     exe = tmp / 'capture_camera'
-    subprocess.run([*flags, str(repo / 'scripts/capture_marble_camera.c'),
+    subprocess.run([*flags, '-I', str(tmp), str(repo / 'scripts/capture_marble_camera.c'),
                     '-o', str(exe)], check=True)
     record = record_path.read_bytes()
     result = subprocess.run([str(exe), '-'], input=record, capture_output=True)
