@@ -5,6 +5,20 @@ Uses pure-C/ObjC Liter8 RootHide helpers (no SSH/sshrd scripts), pinned
 ElleKit RootHide 1.2-3, pinned Irisin 5.1.11, Procursus 1900 bootstrap, and
 RelaxinUD managed Irisin source lists. Outputs tar archives ready for live
 Data-volume staging via marble-stage-apps (--allow-symlinks).
+
+The primary container carries the RootHide arming marker `.marble-roothide`
+(regular file, mode 0600, uid/gid 0 in the tar). All rootless `/usr/local/lib`
+and `/var/jb` Mach-O install names/loads/rpaths are rewritten to
+`@loader_path/.jbroot/...` before 16 KiB re-signing and verified fail-closed.
+`MobileSafety.dylib` is ElleKit's safemode UI library: its own LC_ID_DYLIB was
+`/usr/local/lib/libsafemode-ui.dylib` (not a missing LC_LOAD dependency), so its
+ID is rewritten and `usr/lib/libsafemode-ui.dylib` symlinks to it.
+
+The Irisin LaunchDaemon plist inside the container is rewritten to the stable
+`/private/var/db/marble/jbroot/usr/libexec/irisind` path and copied to
+`out/wiki.qaq.irisind.plist` for OS launchd staging
+(`/System/Library/LaunchDaemons/wiki.qaq.irisind.plist`, or
+`launchctl bootstrap system`), which the device/overlay build step owns.
 """
 import argparse
 import hashlib
@@ -25,11 +39,44 @@ PAGE_SIZE = 16384
 ELLEKIT_SHA256 = '741d3ffd332290c12b06a28f12e79443132203876d5539c7dd92ad18ab6a14d3'
 IRISIN_SHA256 = 'fc2ab90a57c713dae973bad016fd172b03c3637b37f3f70c309aefad24451740'
 MACHO_MAGICS = {b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'}
+STABLE_JBROOT = '/private/var/db/marble/jbroot'
+STABLE_IRISIND = STABLE_JBROOT + '/usr/libexec/irisind'
+ROOTHIDE_MARKER = '.marble-roothide'
+ROOTHIDE_MARKER_MODE = 0o600
+ROOTLESS_LIB_PREFIX = '/usr/local/lib/'
 
 
 def sha256_file(path: Path) -> str:
     with path.open('rb') as fh:
         return hashlib.file_digest(fh, 'sha256').hexdigest()
+
+
+def jbrand_checksum(val: int) -> int:
+    csum = 0
+    for shift in range(8, 64, 8):
+        csum ^= (val >> shift) & 0xFF
+    return csum
+
+
+def format_jbrand(val: int) -> str:
+    return f'{val:016X}'
+
+
+def parse_jbrand(text: str) -> int | None:
+    """Parse a persisted jbrand file: 16 uppercase hex digits + XOR checksum."""
+    s = text.strip()
+    if not re.fullmatch(r'[0-9A-F]{16}', s):
+        return None
+    val = int(s, 16)
+    if val == 0 or (val & 0xFF) != jbrand_checksum(val):
+        return None
+    return val
+
+
+def jbroot_name_for_jbrand(val: int) -> str:
+    if val == 0 or (val & 0xFF) != jbrand_checksum(val):
+        raise ValueError(f'Invalid jbrand value: {val:#x}')
+    return f'.jbroot-{format_jbrand(val)}'
 
 
 def generate_jbroot_name() -> str:
@@ -38,13 +85,9 @@ def generate_jbroot_name() -> str:
         hi = secrets.randbits(56)
         if hi == 0:
             continue
-        val = hi << 8
-        csum = 0
-        for shift in range(8, 64, 8):
-            csum ^= (val >> shift) & 0xFF
-        val |= csum
+        val = (hi << 8) | jbrand_checksum(hi << 8)
         if val != 0:
-            return f'.jbroot-{val:016X}'
+            return jbroot_name_for_jbrand(val)
 
 
 def is_macho(path: Path) -> bool:
@@ -132,6 +175,131 @@ def rewrite_var_jb_rpath(macho: Path, is_irisin: bool = False) -> bool:
                         changed = True
                     break
     return changed
+
+
+def macho_load_command_paths(macho: Path) -> list[tuple[str, str]]:
+    """Return (kind, path) for LC_ID_DYLIB/LC_LOAD_*/LC_REEXPORT_DYLIB/LC_RPATH."""
+    out = subprocess.run(['otool', '-l', str(macho)], capture_output=True, text=True, check=True).stdout
+    lines = out.splitlines()
+    result: list[tuple[str, str]] = []
+    for i, line in enumerate(lines):
+        cmd = line.strip()
+        if cmd == 'cmd LC_ID_DYLIB':
+            kind = 'id'
+        elif cmd in ('cmd LC_LOAD_DYLIB', 'cmd LC_LOAD_WEAK_DYLIB', 'cmd LC_REEXPORT_DYLIB'):
+            kind = 'load'
+        elif cmd == 'cmd LC_RPATH':
+            kind = 'rpath'
+        else:
+            continue
+        for j in range(i + 1, min(i + 6, len(lines))):
+            m = re.search(r'\b(?:name|path) ([^\s]+) \(offset', lines[j])
+            if m:
+                result.append((kind, m.group(1)))
+                break
+    return result
+
+
+def rewrite_rootless_install_names(prim: Path) -> set[str]:
+    """Rewrite /usr/local/lib Mach-O IDs/loads/rpaths to @loader_path/.jbroot/usr/lib."""
+    rewritten: set[str] = set()
+    for dirpath, _, filenames in os.walk(prim, followlinks=False):
+        dp = Path(dirpath)
+        for name in filenames:
+            p = dp / name
+            if not is_macho(p):
+                continue
+            entries = macho_load_command_paths(p)
+            if not any(path.startswith(ROOTLESS_LIB_PREFIX) for _, path in entries):
+                continue
+            changed = False
+            for kind, old in entries:
+                if not old.startswith(ROOTLESS_LIB_PREFIX):
+                    continue
+                new = '@loader_path/.jbroot/usr/lib/' + old[len(ROOTLESS_LIB_PREFIX):]
+                if kind == 'id':
+                    cmd = ['install_name_tool', '-id', new, str(p)]
+                elif kind == 'load':
+                    cmd = ['install_name_tool', '-change', old, new, str(p)]
+                else:
+                    cmd = ['install_name_tool', '-rpath', old, new, str(p)]
+                r = subprocess.run(cmd, check=False, capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise RuntimeError(f'install_name_tool failed on {p} ({old}): {r.stderr.strip()}')
+                changed = True
+            if changed:
+                rewritten.add(p.relative_to(prim).as_posix())
+    return rewritten
+
+
+def verify_no_rootless_install_names(prim: Path) -> None:
+    """Fail closed if any Mach-O still references /usr/local/lib or /var/jb."""
+    bad: list[str] = []
+    for dirpath, _, filenames in os.walk(prim, followlinks=False):
+        dp = Path(dirpath)
+        for name in filenames:
+            p = dp / name
+            if not is_macho(p):
+                continue
+            for kind, path in macho_load_command_paths(p):
+                if (path.startswith(ROOTLESS_LIB_PREFIX) or path == '/usr/local/lib'
+                        or path == '/var/jb' or path.startswith('/var/jb/')
+                        or path == '/private/var/jb' or path.startswith('/private/var/jb/')):
+                    bad.append(f'{p.relative_to(prim).as_posix()} {kind}={path}')
+    if bad:
+        raise RuntimeError(f'Leftover rootless Mach-O install names: {bad[:10]}')
+
+
+def slice_cdhashes(path: Path) -> dict[str, str]:
+    """Return per-architecture CDHashes for a thin or universal Mach-O."""
+    archs = subprocess.check_output(['lipo', '-archs', str(path)], text=True).split()
+    result: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix='rh-cdh-') as td:
+        for arch in archs:
+            if len(archs) == 1:
+                target = path
+            else:
+                target = Path(td) / f'{path.name}.{arch}'
+                run(['lipo', '-thin', arch, str(path), '-output', str(target)])
+            detail = subprocess.run(['codesign', '--display', '--verbose=4', str(target)],
+                                    check=True, capture_output=True, text=True).stderr
+            m = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.MULTILINE)
+            if not m:
+                raise RuntimeError(f'No CDHash for {path} slice {arch}')
+            result[arch] = m.group(1)
+    return result
+
+
+def rewrite_irisind_plist(plist_data: dict, jbroot_name: str) -> dict:
+    """Rewrite Irisin LaunchDaemon paths to the stable /private/var/db/marble/jbroot."""
+    dynamic_prefix = f'/private/var/containers/Bundle/Application/{jbroot_name}'
+
+    def rewrite(value):
+        if isinstance(value, str):
+            for pfx in (dynamic_prefix, '/private/var/jb', '/var/jb'):
+                if value == pfx:
+                    return STABLE_JBROOT
+                if value.startswith(pfx + '/'):
+                    return STABLE_JBROOT + value[len(pfx):]
+            if value.startswith('/usr/'):
+                return STABLE_JBROOT + value
+            return value
+        if isinstance(value, list):
+            return [rewrite(v) for v in value]
+        if isinstance(value, dict):
+            return {k: rewrite(v) for k, v in value.items()}
+        return value
+
+    plist_data = rewrite(plist_data)
+    args = plist_data.get('ProgramArguments')
+    if not isinstance(args, list) or not args or args[0] != STABLE_IRISIND:
+        plist_data['ProgramArguments'] = [STABLE_IRISIND]
+    if plist_data.get('UserName') != 'root':
+        raise RuntimeError('Irisin plist UserName must be root')
+    env = plist_data.get('EnvironmentVariables') or {}
+    if env.get('DISABLE_TWEAKS') != '1':
+        raise RuntimeError('Irisin plist must keep DISABLE_TWEAKS=1')
+    return plist_data
 
 
 def sign_16k(path: Path, identifier: str, entitlements: Path | None = None) -> str:
@@ -283,38 +451,45 @@ def main():
     helpers = out / 'helpers'
     helpers.mkdir()
     cdhashes = {}
+    cdhashes_by_arch = {}
+
+    def sign_record(key: str, path: Path, identifier: str, entitlements: Path | None = None) -> str:
+        cdh = sign_16k(path, identifier, entitlements)
+        cdhashes[key] = cdh
+        cdhashes_by_arch[key] = slice_cdhashes(path)
+        return cdh
 
     l8rh = helpers / 'l8roothide'
     build_universal(sdk, [l8dev / 'roothide/l8roothide.c'], l8rh,
                     ['-std=c99', '-I', str(l8dev / 'common'), '-I', str(l8dev / 'launchdhook')])
-    cdhashes['l8roothide'] = sign_16k(l8rh, 'com.liter8.l8roothide', l8dev / 'roothide/l8roothide.entitlements')
+    sign_record('l8roothide', l8rh, 'com.liter8.l8roothide', l8dev / 'roothide/l8roothide.entitlements')
 
     libroot = helpers / 'libroot.dylib'
     build_universal(sdk, [l8dev / 'libroot/libroot.c'], libroot,
                     ['-std=c99', '-I', str(l8dev / 'common')],
                     install_name='@loader_path/.jbroot/usr/lib/libroot.dylib', is_dylib=True)
-    cdhashes['libroot.dylib'] = sign_16k(libroot, 'com.liter8.libroot')
+    sign_record('libroot.dylib', libroot, 'com.liter8.libroot')
 
     libroothide = helpers / 'libroothide.dylib'
     build_universal(sdk, [REPO / 'package/roothide/libroothide.mm'], libroothide,
                     ['-std=c++17', '-fobjc-arc', '-I', str(l8dev / 'common'),
                      '-framework', 'Foundation', '-lc++'],
                     install_name='@loader_path/.jbroot/usr/lib/libroothide.dylib', is_dylib=True)
-    cdhashes['libroothide.dylib'] = sign_16k(libroothide, 'org.unixnu.libroothide')
+    sign_record('libroothide.dylib', libroothide, 'org.unixnu.libroothide')
 
     rhhooks = helpers / 'l8roothidehooks.dylib'
     build_universal(sdk, [l8dev / 'roothidehooks/l8roothidehooks.m'], rhhooks,
                     ['-fno-objc-arc', '-I', str(l8dev / 'common'), '-I', str(l8dev / 'launchdhook'),
                      '-framework', 'Foundation'],
                     install_name='@rpath/l8roothidehooks.dylib', is_dylib=True)
-    cdhashes['l8roothidehooks.dylib'] = sign_16k(rhhooks, 'com.liter8.l8roothidehooks')
+    sign_record('l8roothidehooks.dylib', rhhooks, 'com.liter8.l8roothidehooks')
 
     cfprefs = helpers / 'l8cfprefshook.dylib'
     build_universal(sdk, [l8dev / 'cfprefshook/l8cfprefshook.m'], cfprefs,
                     ['-fno-objc-arc', '-I', str(l8dev / 'common'), '-I', str(l8dev / 'launchdhook'),
                      '-framework', 'CoreFoundation', '-lobjc'],
                     install_name='@rpath/l8cfprefshook.dylib', is_dylib=True)
-    cdhashes['l8cfprefshook.dylib'] = sign_16k(cfprefs, 'com.liter8.l8cfprefshook')
+    sign_record('l8cfprefshook.dylib', cfprefs, 'com.liter8.l8cfprefshook')
 
     # 2. Assemble dual-container RootHide tree in a temp staging dir.
     apps_prefix = '/private/var/containers/Bundle/Application'
@@ -371,6 +546,14 @@ def main():
                                            check=False, capture_output=True)
                         if r.returncode == 0:
                             rpath_rewritten.add(rel)
+        # Rewrite rootless /usr/local/lib IDs/loads/rpaths (libellekit, libinjector,
+        # MobileSafety) to @loader_path/.jbroot/usr/lib before re-signing.
+        rootless_rewritten = rewrite_rootless_install_names(prim)
+        # MobileSafety.dylib is ElleKit's safemode UI lib whose LC_ID_DYLIB was
+        # /usr/local/lib/libsafemode-ui.dylib; expose that name via a symlink.
+        safe_ui = prim / 'usr/lib/libsafemode-ui.dylib'
+        if (prim / 'usr/lib/ellekit/MobileSafety.dylib').is_file() and not safe_ui.exists():
+            os.symlink('ellekit/MobileSafety.dylib', safe_ui)
         # Verify no /var/jb LC_RPATH remains anywhere.
         leftover_rpaths = []
         for dirpath, _, filenames in os.walk(prim, followlinks=False):
@@ -392,21 +575,18 @@ def main():
             if src.is_file():
                 shutil.copyfile(src, irisin_app / dst_name)
 
-        # Rewrite /var/jb/ paths across all LaunchDaemon plists to active randomized jbroot.
+        # Rewrite /var/jb/ paths across non-irisind LaunchDaemon plists to active randomized jbroot.
         daemons_dir = prim / 'Library/LaunchDaemons'
         if daemons_dir.is_dir():
             for plist_path in sorted(daemons_dir.glob('*.plist')):
-                if plist_path.is_symlink() or not plist_path.is_file():
+                if plist_path.is_symlink() or not plist_path.is_file() or plist_path.name == 'wiki.qaq.irisind.plist':
                     continue
                 plist_data = plistlib.loads(plist_path.read_bytes())
                 changed_plist = False
                 if 'ProgramArguments' in plist_data and isinstance(plist_data['ProgramArguments'], list):
                     new_args = [
                         a.replace('/var/jb/', f'{apps_prefix}/{jbroot_name}/')
-                        if isinstance(a, str) and a.startswith('/var/jb/')
-                        else (f'{apps_prefix}/{jbroot_name}{a}'
-                              if isinstance(a, str) and plist_path.name == 'wiki.qaq.irisind.plist' and a.startswith('/usr/')
-                              else a)
+                        if isinstance(a, str) and a.startswith('/var/jb/') else a
                         for a in plist_data['ProgramArguments']
                     ]
                     if new_args != plist_data['ProgramArguments']:
@@ -417,6 +597,15 @@ def main():
                     changed_plist = True
                 if changed_plist:
                     plist_path.write_bytes(plistlib.dumps(plist_data))
+        # Patch Irisin LaunchDaemon plist to the stable jbroot symlink path and
+        # emit an OS-launchd staging copy outside the container tar.
+        irisin_plist = prim / 'Library/LaunchDaemons/wiki.qaq.irisind.plist'
+        plist_data = plistlib.loads(irisin_plist.read_bytes())
+        plist_data = rewrite_irisind_plist(plist_data, jbroot_name)
+        plist_bytes = plistlib.dumps(plist_data)
+        irisin_plist.write_bytes(plist_bytes)
+        irisind_plist_staging = out / 'wiki.qaq.irisind.plist'
+        irisind_plist_staging.write_bytes(plist_bytes)
 
         # Install libroot, roothidehooks, cfprefshook + filter plists + markers.
         (prim / 'usr/lib/TweakInject').mkdir(parents=True, exist_ok=True)
@@ -432,6 +621,8 @@ def main():
         (prim / '.liter8-roothide-hooks').chmod(0o644)
         (prim / '.liter8-cfprefsd-hook').write_bytes(b'')
         (prim / '.liter8-cfprefsd-hook').chmod(0o644)
+        (prim / ROOTHIDE_MARKER).write_bytes(b'')
+        (prim / ROOTHIDE_MARKER).chmod(ROOTHIDE_MARKER_MODE)
 
         # Install non-SSH tweaksign scripts (do NOT install any Liter8 SSH tooling).
         tdir = prim / 'usr/libexec/liter8'
@@ -463,7 +654,7 @@ def main():
         if (irisin_app / '.jbroot').is_symlink():
             (irisin_app / '.jbroot').unlink()
         signed_count = 0
-        to_sign = sorted(rpath_rewritten | irisin_framework_machos | {
+        to_sign = sorted(rpath_rewritten | irisin_framework_machos | rootless_rewritten | {
             'usr/lib/libellekit.dylib',
             'usr/lib/ellekit/libinjector.dylib',
             'usr/lib/ellekit/MobileSafety.dylib',
@@ -476,6 +667,7 @@ def main():
             p = prim / rel
             if is_macho(p):
                 cdhashes[rel] = resign_preserving_entitlements(p, f'org.roothide.{p.name}')
+                cdhashes_by_arch[rel] = slice_cdhashes(p)
                 signed_count += 1
 
         # Ensure Irisin app has its relative .jbroot link, then normalize & verify links.
@@ -522,6 +714,9 @@ def main():
         if leaked_links:
             raise RuntimeError(f'Leftover rootless symlinks in jbroot: {leaked_links[:10]}')
 
+        # Fail closed if any Mach-O still references /usr/local/lib or /var/jb.
+        verify_no_rootless_install_names(prim)
+
         # Archive primary & secondary containers.
         prim_tar = out / 'jbroot-primary.tar'
         sec_tar = out / 'jbroot-secondary.tar'
@@ -541,6 +736,11 @@ def main():
         'page_size': PAGE_SIZE,
         'resigned_payload_machos': signed_count,
         'cdhashes': cdhashes,
+        'cdhashes_by_arch': cdhashes_by_arch,
+        'marker': {'path': ROOTHIDE_MARKER, 'mode': '0600', 'uid': 0, 'gid': 0},
+        'stable_jbroot': STABLE_JBROOT,
+        'stable_irisind': STABLE_IRISIND,
+        'irisind_plist_staging': str(irisind_plist_staging),
         'ssh_scripts_included': False,
         'package_manager': 'wiki.qaq.irisin 5.1.11',
     }
