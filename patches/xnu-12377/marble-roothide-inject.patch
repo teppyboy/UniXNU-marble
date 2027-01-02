@@ -223,13 +223,14 @@ index 2933c5e..58a11a1 100644
  	kauth_cred_t cred;
  	int error;
  
-@@ -2265,6 +2311,7 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
+@@ -2265,7 +2311,8 @@ mac_vnode_check_stat(vfs_context_t ctx, struct ucred *file_cred,
  {
  	int rh_error = native_marble_roothide_vnode_check(ctx, vp, NULL);
  	if (rh_error) return rh_error;
 +	if (native_marble_roothide_vnode_allow(ctx, vp, NULL, FALSE)) return 0;
  	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
  	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
+ 	if (native_jetpack_cache_metadata_path(ctx, vp, NULL)) return 0;
  
 @@ -2342,6 +2389,7 @@ int
  mac_vnode_check_write(vfs_context_t ctx, struct ucred *file_cred,

@@ -17,7 +17,7 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
 +	proc_t p = vfs_context_proc(ctx);
 +	uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
 +	if (!p || !vp || (uid != 0 && uid != 501) || vnode_vtype(vp) == VLNK) return FALSE;
-+	if (strcmp(p->p_name, "AppStore") != 0) return FALSE;
++	if (strcmp(p->p_name, "AppStore") != 0 && strcmp(p->p_name, "Music") != 0) return FALSE;
 +	char path[MAXPATHLEN];
 +	int length = sizeof(path);
 +	if (vn_getpath(vp, path, &length)) return FALSE;
@@ -80,6 +80,14 @@ diff --git a/security/mac_vfs.c b/security/mac_vfs.c
  	if (native_metal_cache_path(ctx, dvp, cnp)) return 0;
  	if (native_apsd_identity_read_path(ctx, dvp, cnp)) return 0;
 +	if (native_jetpack_cache_metadata_path(ctx, dvp, cnp)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -2261,6 +2310,7 @@
+ 	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
++	if (native_jetpack_cache_metadata_path(ctx, vp, NULL)) return 0;
  
  	kauth_cred_t cred;
  	int error;

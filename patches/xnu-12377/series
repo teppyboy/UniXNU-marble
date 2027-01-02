@@ -70,3 +70,5 @@ marble-roothide-hide.patch
 marble-jetpack-cache-sandbox.patch
 # feat(xnu): inject the RootHide hook and allow marked jbroot reads
 marble-roothide-inject.patch
+# fix(xnu): allow Music read-only access to os_eligibility eligibility.plist
+marble-music-eligibility-sandbox.patch
