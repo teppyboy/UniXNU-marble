@@ -113,6 +113,7 @@ public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
         setProperty("IOUserClientClass", "AppleVideoToolboxParavirtualizationUserClient");
+        setProperty("NativeSandboxGrantProcess", "*");
         // Synchronously: a process that writes kern.vt_paravirt finds the service as soon as the write returns.
         registerService(kIOServiceSynchronous);
         return true;
