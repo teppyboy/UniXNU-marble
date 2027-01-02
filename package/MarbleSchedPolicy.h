@@ -451,14 +451,14 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
     if (domain == 1u) {
         if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
             pct = MARBLE_THERM_D1_EMERG_PCT;
-        } else if (shared_valid && shared_mc >= 106000) {
-            pct = 50u - (uint32_t)(((uint64_t)(shared_mc - 106000) * 20ull) / 4000ull);
-        } else if (shared_valid && shared_mc >= 95000) {
-            pct = 55u - (uint32_t)(((uint64_t)(shared_mc - 95000) * 5ull) / 11000ull);
-        } else if (shared_valid && shared_mc >= 90000) {
-            pct = 65u - (uint32_t)(((uint64_t)(shared_mc - 90000) * 10ull) / 5000ull);
-        } else if (shared_valid && shared_mc >= 85000) {
-            pct = 100u - (uint32_t)(((uint64_t)(shared_mc - 85000) * 35ull) / 5000ull);
+        } else if (shared_valid && shared_mc >= 102000) {
+            pct = 50u - (uint32_t)(((uint64_t)(shared_mc - 102000) * 20ull) / 8000ull);
+        } else if (shared_valid && shared_mc >= 92000) {
+            pct = 55u - (uint32_t)(((uint64_t)(shared_mc - 92000) * 5ull) / 10000ull);
+        } else if (shared_valid && shared_mc >= 88000) {
+            pct = 65u - (uint32_t)(((uint64_t)(shared_mc - 88000) * 10ull) / 4000ull);
+        } else if (shared_valid && shared_mc >= 80000) {
+            pct = 100u - (uint32_t)(((uint64_t)(shared_mc - 80000) * 35ull) / 8000ull);
         }
         if (mem_thermal_active && pct > 85u) pct = 85u;
         if (sensor_fault && pct > MARBLE_THERM_D1_FAULT_PCT) pct = MARBLE_THERM_D1_FAULT_PCT;
@@ -466,14 +466,14 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
     }
     if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
         pct = MARBLE_THERM_D2_EMERG_PCT;
-    } else if (shared_valid && shared_mc >= 105000) {
-        pct = 40u - (uint32_t)(((uint64_t)(shared_mc - 105000) * 15ull) / 5000ull);
-    } else if (shared_valid && shared_mc >= 92000) {
-        pct = 50u - (uint32_t)(((uint64_t)(shared_mc - 92000) * 10ull) / 13000ull);
+    } else if (shared_valid && shared_mc >= 102000) {
+        pct = 40u - (uint32_t)(((uint64_t)(shared_mc - 102000) * 15ull) / 8000ull);
     } else if (shared_valid && shared_mc >= 89000) {
-        pct = 58u - (uint32_t)(((uint64_t)(shared_mc - 89000) * 8ull) / 3000ull);
-    } else if (shared_valid && shared_mc >= 82000) {
-        pct = 100u - (uint32_t)(((uint64_t)(shared_mc - 82000) * 42ull) / 7000ull);
+        pct = 50u - (uint32_t)(((uint64_t)(shared_mc - 89000) * 10ull) / 13000ull);
+    } else if (shared_valid && shared_mc >= 86000) {
+        pct = 58u - (uint32_t)(((uint64_t)(shared_mc - 86000) * 8ull) / 3000ull);
+    } else if (shared_valid && shared_mc >= 77000) {
+        pct = 100u - (uint32_t)(((uint64_t)(shared_mc - 77000) * 42ull) / 9000ull);
     }
     if (mem_thermal_active && pct > 85u) pct = 85u;
     if (sensor_fault && pct > MARBLE_THERM_D2_FAULT_PCT) pct = MARBLE_THERM_D2_FAULT_PCT;
