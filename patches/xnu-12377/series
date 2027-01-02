@@ -60,3 +60,5 @@ appleauth-vm-apple-protect-decrypt-err.patch
 marble-unixnu-auth-sandbox.patch
 # feat(xnu): register validated user apps and RootHide jbroot code in engineering trust cache
 sheng-appsync-user-trust.patch
+# fix(xnu): grant narrow MACF exceptions for scoped daemon sandbox denials
+marble-daemon-sandbox-grants.patch

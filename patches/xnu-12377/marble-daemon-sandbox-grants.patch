@@ -1,0 +1,53 @@
+Grant narrow MACF exceptions for scoped stock sandbox denials:
+- maild self process-info-codesignature for read-only csops
+- cloudd setattrlist (syscall-unix 221)
+- PosterBoard and registered poster extensions APFSIOC_PURGEABLE_LABEL_PURGEABLE
+  (0x4a6f) and APFSIOC_DIR_STATS_OP (0x4a71)
+- audiomxd creating /private/var/tmp/AudioCapture
+
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -631,6 +631,10 @@
+ 	if (!mac_proc_check_enforce(curp)) {
+ 		return 0;
+ 	}
++	extern int native_marble_cloudd_setattrlist(proc_t, int);
++	if (native_marble_cloudd_setattrlist(curp, scnum)) {
++		return 0;
++	}
+ 
+ 	MAC_CHECK(proc_check_syscall_unix, curp, scnum);
+ 
+@@ -743,6 +747,10 @@
+ 	}
+ 	extern int native_marble_poster_signature_query(proc_t, proc_t, unsigned);
+ 	if (native_marble_poster_signature_query(curp, target, op)) {
++		return 0;
++	}
++	extern int native_marble_maild_self_signature_query(proc_t, proc_t, unsigned);
++	if (native_marble_maild_self_signature_query(curp, target, op)) {
+ 		return 0;
+ 	}
+ 
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1104,6 +1104,8 @@
+     struct componentname *cnp, struct vnode_attr *vap)
+ {
+ 	if (native_metal_cache_path(ctx, dvp, cnp)) return 0;
++	extern int native_marble_audiomxd_capture_create(proc_t, vnode_t, struct componentname *);
++	if (native_marble_audiomxd_capture_create(vfs_context_proc(ctx), dvp, cnp)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -2699,6 +2701,8 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
++	extern int native_marble_poster_fsctl(proc_t, u_long);
++	if (native_marble_poster_fsctl(vfs_context_proc(ctx), cmd)) return 0;
+ 	VFS_KERNEL_DEBUG_START1(88, mp);
+ 	MAC_CHECK(mount_check_fsctl, cred, mp, mac_mount_label(mp), cmd);
+ 	VFS_KERNEL_DEBUG_END1(88, mp);
