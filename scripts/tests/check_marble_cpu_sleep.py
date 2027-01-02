@@ -96,14 +96,46 @@ def extract(source, signature):
 deadline_fn = extract(sleep_source, 'uint64_t marble_retained_deadline(')
 park_fn = extract(sleep_source, 'int marble_retained_park_wait(')
 
-# DTS-defined suspend parameter (firmware/marble_live.dts APSS_OFF).
-dts = (repo / 'firmware/marble_live.dts').read_text()
+# DTS-defined suspend parameter (firmware/inputs/marble_live.dts APSS_OFF).
+dts = (repo / 'firmware/inputs/marble_live.dts').read_text()
 apss = dts.index('APSS_OFF:')
 param_line = dts[apss:apss + 400].split('arm,psci-suspend-param = <')[1].split('>')[0]
 assert param_line == '0x4100c344', param_line
 assert '0x4100c344u' in sleep_source and 'MARBLE_PSCI_SUSPEND_APSS_OFF' in sleep_source
 assert 'armcpu_retained_standby' not in sleep_source
 assert 'marble_psci_cpu_suspend(MARBLE_PSCI_SUSPEND_APSS_OFF)' in sleep_source
+
+# Kernel wake deadline must be read from the virtual timer in virtual-counter
+# ticks and must not discard an already-due compare (that cancelled XNU's timer
+# and parked the boot CPU with no wake deadline).
+kernel_deadline_fn = extract(sleep_source, 'static uint64_t retained_kernel_deadline(')
+assert 'cntv_ctl_el0' in kernel_deadline_fn and 'cntv_cval_el0' in kernel_deadline_fn
+assert 'if (ctl & 1ULL) return cval;' in kernel_deadline_fn
+assert 'cval > now' not in kernel_deadline_fn
+assert 'retained_kernel_deadline(retained_counter())' not in sleep_source
+assert 'retained_kernel_deadline()' in sleep_source
+
+# The retained sleep loop always keeps a bounded recheck deadline so it cannot
+# park the boot CPU without any armed wake timer.
+assert 'true, recheck_deadline,' in sleep_source
+assert 'recheck_deadline = now + frequency;' in sleep_source
+assert 'needs_mailbox_timer && (!mailbox_check' not in sleep_source
+
+# Non-boot CPUs park with interrupts masked so they do not service wake
+# interrupts (or run network work) while the boot CPU sleeps.
+park = sleep_source.index('if(cdp!=&BootCpuData) {')
+park_end = sleep_source.index('goto resume_cpu;', park)
+park_block = sleep_source[park:park_end]
+assert 'ml_set_interrupts_enabled(false)' in park_block
+assert 'retained_parked[cpu],1' in park_block
+assert 'while(!__atomic_load_n(&retained_release[cpu],__ATOMIC_ACQUIRE))' in park_block
+assert park_block.index('ml_set_interrupts_enabled(false)') < park_block.index('retained_parked[cpu],1')
+assert park_block.index('ml_set_interrupts_enabled(interrupts)') > park_block.index('while(!__atomic_load_n(&retained_release[cpu],__ATOMIC_ACQUIRE))')
+
+# PMRD OSLog suppression follows the actual retained-sleep readiness instead of
+# only checking whether the weak symbol exists.
+patch = (repo / 'patches/xnu-11417/marble-retained-sleep.patch').read_text()
+assert '#define PMRD_OSLOG_ENABLED() (!native_marble_cpu_sleep_ready || !native_marble_cpu_sleep_ready())' in patch
 
 sleep_harness = r'''
 #include <assert.h>
@@ -119,6 +151,7 @@ int main(void) {
     assert(marble_retained_deadline(100, 0, 0, 0, false, 0, 0) == 0);
     // Kernel wake deadline is honored even when nothing else is pending.
     assert(marble_retained_deadline(100, 5000, 0, 0, false, 0, 0) == 5000);
+    assert(marble_retained_deadline(100, 0, 0, 0, true, 250, 0) == 250);
     assert(marble_retained_deadline(100, 5000, 0, 0, true, 1200, 0) == 1200);
     assert(marble_retained_deadline(100, 5000, 1, 800, false, 0, 0) == 800);
     assert(marble_retained_deadline(100, 5000, 1, 9000, false, 0, 0) == 5000);

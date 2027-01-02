@@ -38,7 +38,7 @@ static unsigned retained_sleep_enabled;
 static unsigned retained_user_wake;
 static unsigned retained_parked[8], retained_release[8];
 
-/* DTS idle-states (firmware/marble_live.dts:711-755): SILVER_OFF/GOLD_OFF
+/* DTS idle-states (firmware/inputs/marble_live.dts:711-755): SILVER_OFF/GOLD_OFF
  * rail-pc 0x40000004, CLUSTER_PWR_DN l3-off 0x41000044, APSS_OFF llcc-off
  * 0x4100c344. The last parked CPU requests the deepest advertised state. */
 #define MARBLE_PSCI_SUSPEND_APSS_OFF 0x4100c344u
@@ -59,18 +59,18 @@ static uint64_t retained_counter(void)
     return value;
 }
 
-/* Earliest retained-sleep deadline in physical-counter ticks; 0 = none.
+/* Earliest retained-sleep deadline in virtual-counter ticks; 0 = none.
  * kernel_deadline is XNU's pending virtual-timer compare, so a scheduled wake
  * is honored instead of being overwritten by the batching deadline. */
 uint64_t marble_retained_deadline(uint64_t now, uint64_t kernel_deadline,
-    int wifi_deferred, uint64_t wifi_deadline, _Bool needs_mailbox_timer,
-    uint64_t mailbox_check, uint64_t registered_deadline)
+    int wifi_deferred, uint64_t wifi_deadline, _Bool bounded_recheck,
+    uint64_t recheck_deadline, uint64_t registered_deadline)
 {
     uint64_t deadline = 0;
     (void)now;
     if (wifi_deferred) deadline = wifi_deadline;
-    if (needs_mailbox_timer && mailbox_check && (!deadline || mailbox_check < deadline))
-        deadline = mailbox_check;
+    if (bounded_recheck && recheck_deadline && (!deadline || recheck_deadline < deadline))
+        deadline = recheck_deadline;
     if (kernel_deadline && (!deadline || kernel_deadline < deadline))
         deadline = kernel_deadline;
     if (registered_deadline && (!deadline || registered_deadline < deadline))
@@ -102,13 +102,16 @@ int marble_retained_park_wait(unsigned required_mask, unsigned self,
     return 0;
 }
 
-/* Pending kernel wake deadline from the virtual timer XNU armed before sleep. */
-static uint64_t retained_kernel_deadline(uint64_t now)
+/* Pending kernel wake deadline from the virtual timer XNU armed before sleep.
+ * The compare value is in virtual-counter ticks (same clock as cntvct_el0),
+ * and a due compare must be returned even when already <= now: the loop then
+ * exits immediately instead of cancelling XNU's timer and sleeping forever. */
+static uint64_t retained_kernel_deadline(void)
 {
     uint64_t ctl = 0, cval = 0;
     __asm__ volatile("mrs %0,cntv_ctl_el0":"=r"(ctl));
     __asm__ volatile("mrs %0,cntv_cval_el0":"=r"(cval));
-    if ((ctl & 1ULL) && !(ctl & 2ULL) && cval > now) return cval;
+    if (ctl & 1ULL) return cval;
     return 0;
 }
 
@@ -174,6 +177,18 @@ void native_marble_retained_sleep(void *opaque)
     const unsigned physical=(mpidr>>8)&0xff;
     if(cpu>=8)__builtin_trap();
     __atomic_store_n(&retained_release[cpu],0,__ATOMIC_RELAXED);
+    if(cdp!=&BootCpuData) {
+        // Parked CPUs must stay quiescent during system sleep: mask IRQs before
+        // publishing readiness so pending wake interrupts are not consumed on
+        // a non-boot CPU while the boot CPU sleeps. Resume is via SEV/release.
+        const _Bool interrupts=ml_set_interrupts_enabled(false);
+        native_marble_cpu_idle(physical,1);
+        ++marble_system_sleep[8+cpu];
+        __atomic_store_n(&retained_parked[cpu],1,__ATOMIC_RELEASE);
+        while(!__atomic_load_n(&retained_release[cpu],__ATOMIC_ACQUIRE))__asm__ volatile("wfe":::"memory");
+        ml_set_interrupts_enabled(interrupts);
+        goto resume_cpu;
+    }
     native_marble_cpu_idle(physical,1);
     ++marble_system_sleep[8+cpu];
     // Publish readiness after the CPU's final clock vote and entry record.
@@ -203,7 +218,7 @@ void native_marble_retained_sleep(void *opaque)
         }
         marble_system_sleep[7] = parked_mask;
         // XNU's pending timer compare is the registered kernel wake deadline.
-        const uint64_t kernel_deadline = retained_kernel_deadline(retained_counter());
+        const uint64_t kernel_deadline = retained_kernel_deadline();
         __asm__ volatile("mrs %0,cntpct_el0":"=r"(start));
         native_marble_cpu_l3_sleep(1);
         // Each retained-sleep interval publishes its own wake source.
@@ -215,10 +230,11 @@ void native_marble_retained_sleep(void *opaque)
         // to the retained firmware's memory reader.
         marble_system_sleep[8]=marble_system_sleep[8];
         publish_retained_sleep();
-        // Only the legacy firmware mailbox needs a deadline. With Apple USB
-        // there is no mailbox, and newer resident firmware sends an SGI.
+        // The legacy firmware mailbox is polled when present, and every
+        // retained sleep also keeps a bounded recheck deadline so the boot CPU
+        // can never park without a wake timer.
         const _Bool needs_mailbox_timer = native_resident_usb_needs_poll();
-        uint64_t mailbox_check = 0, armed_deadline = 0;
+        uint64_t recheck_deadline = 0, armed_deadline = 0;
         uint64_t now;
         __asm__ volatile("mrs %0,cntvct_el0":"=r"(now));
         // Only defer a second WLAN interrupt close to the last WLAN wake.
@@ -247,12 +263,12 @@ void native_marble_retained_sleep(void *opaque)
                 wifi_deferred = 0;
                 ++marble_wifi_retained_batch[1];
             }
-            if (needs_mailbox_timer && (!mailbox_check || now >= mailbox_check)) {
-                mailbox_check = now + frequency;
+            if (!recheck_deadline || now >= recheck_deadline) {
+                recheck_deadline = now + frequency;
                 ++marble_system_sleep_wait[3];
             }
             const uint64_t deadline = marble_retained_deadline(now, kernel_deadline,
-                wifi_deferred, wifi_deadline, needs_mailbox_timer, mailbox_check,
+                wifi_deferred, wifi_deadline, true, recheck_deadline,
                 __atomic_load_n(&marble_wake_deadline,__ATOMIC_ACQUIRE));
             if (deadline != armed_deadline) {
                 __asm__ volatile("msr cntv_ctl_el0,%0\n\tisb"::"r"(2ULL):"memory");
@@ -328,8 +344,6 @@ void native_marble_retained_sleep(void *opaque)
         else ++marble_system_sleep[22];
         ++marble_system_sleep[2];marble_system_sleep[0]=3;
         publish_retained_sleep();
-    } else {
-        while(!__atomic_load_n(&retained_release[cpu],__ATOMIC_ACQUIRE))__asm__ volatile("wfe":::"memory");
     }
 resume_cpu:
     native_marble_cpu_idle(physical,0);

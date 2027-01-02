@@ -84,7 +84,7 @@
  
 +#if XNU_ARMCPU && defined(__arm64__) && !defined(XNU_TARGET_OS_OSX)
 +extern "C" int native_marble_cpu_sleep_ready(void) __attribute__((weak_import));
-+#define PMRD_OSLOG_ENABLED() (!native_marble_cpu_sleep_ready)
++#define PMRD_OSLOG_ENABLED() (!native_marble_cpu_sleep_ready || !native_marble_cpu_sleep_ready())
 +#else
 +#define PMRD_OSLOG_ENABLED() true
 +#endif
