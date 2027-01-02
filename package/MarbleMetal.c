@@ -17,6 +17,7 @@ volatile int native_xigua_clean[8];
 int native_marble_metal_prepare(proc_t, user_addr_t);
 extern void native_marble_bluetooth_addon_ready(void);
 extern void native_marble_video_start(void) __attribute__((weak_import));
+extern void IOLog(const char *, ...) __attribute__((format(printf, 1, 2)));
 volatile int marble_addon_install_result;
 boolean_t native_marble_haptics_vnode(vfs_context_t, vnode_t, struct componentname *);
 boolean_t native_marble_haptics_vnode(vfs_context_t context, vnode_t vnode, struct componentname *component)
