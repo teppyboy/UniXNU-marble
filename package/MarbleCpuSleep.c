@@ -237,8 +237,9 @@ void native_marble_retained_sleep(void *opaque)
         uint64_t recheck_deadline = 0, armed_deadline = 0;
         uint64_t now;
         __asm__ volatile("mrs %0,cntvct_el0":"=r"(now));
-        // Only defer a second WLAN interrupt close to the last WLAN wake.
-        // Let it remain pending in the GIC. No mask survives a CPU resume.
+        // Only defer a second WLAN interrupt within 750 microseconds of the
+        // last WLAN wake. Let it remain pending in the GIC. No mask survives
+        // a CPU resume.
         const uint64_t wifi_deadline = wifi_hold_until;
         _Bool wifi_deferred = wifi_batch_enabled && !needs_mailbox_timer &&
             now < wifi_deadline &&
@@ -331,7 +332,7 @@ void native_marble_retained_sleep(void *opaque)
         if (user_wake) wifi_hold_until = 0;
         else if (wifi_batch_enabled && reason == MarbleWifiMsiInterrupt) {
             __asm__ volatile("mrs %0,cntvct_el0":"=r"(now));
-            wifi_hold_until = now + 3 * frequency / 4;
+            wifi_hold_until = now + 3 * frequency / 4000;
         }
         __atomic_store_n(&retained_user_wake,user_wake,__ATOMIC_RELEASE);
         if (user_wake) ++marble_system_sleep[23];
