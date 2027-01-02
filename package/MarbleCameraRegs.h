@@ -76,6 +76,27 @@
 
 #define MARBLE_CAMCC_CPHY_RX_SRC 0x1104cu
 
+/* CPAS AHB / CAMNOC AXI / core AHB clock tree (camcc-sm8450.c). */
+#define MARBLE_CAMCC_SLOW_AHB_SRC 0x10034u
+#define MARBLE_CAMCC_CPAS_AHB_BRANCH 0x13164u
+#define MARBLE_CAMCC_CAMNOC_AXI_SRC 0x13194u
+#define MARBLE_CAMCC_CAMNOC_AXI_BRANCH 0x131acu
+#define MARBLE_CAMCC_CORE_AHB_BRANCH 0x131f0u
+#define MARBLE_CAMCC_GDSC_CLK_BRANCH 0x1320cu
+
+/* GCC camera AHB/AXI branches (gcc-sm8450.c). */
+#define MARBLE_GCC_BASE 0x00100000u
+#define MARBLE_GCC_SIZE 0x001f4200u
+#define MARBLE_GCC_CAMERA_AHB_CLK 0x36004u
+#define MARBLE_GCC_CAMERA_HF_AXI_CLK 0x36010u
+#define MARBLE_GCC_CAMERA_SF_AXI_CLK 0x36018u
+#define MARBLE_GCC_CAMERA_XO_CLK 0x36020u
+#define MARBLE_GCC_QUPV3_SE5_CLOCKS 0x62008u
+
+/* QUPv3 SE5 I2C engine (qupv3_se5_i2c, shared with MarbleUsb). */
+#define MARBLE_SE5_BASE 0x00994000u
+#define MARBLE_SE5_SIZE 0x00004000u
+
 /* ------------------------------------------------------------------------- */
 /* CCI global register offsets (LineageOS cam_cci_hwreg.h)                    */
 /* ------------------------------------------------------------------------- */
@@ -123,6 +144,7 @@
 
 #define MARBLE_CCI_RESET_MASTER_M0 0x3f1u
 #define MARBLE_CCI_RESET_MASTER_M1 0x3f001u
+#define MARBLE_CCI_RESET_ALL 0x0f73f3f7u
 #define MARBLE_CCI_RST_DONE_ACK 0x1000000u
 
 #define MARBLE_CCI_HALT_REQ_M0 0x1u

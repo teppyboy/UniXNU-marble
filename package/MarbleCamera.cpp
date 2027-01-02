@@ -19,6 +19,8 @@ extern "C" {
 #include "MarbleCameraWiring.h"
 #include "MarbleCameraCci.h"
 #include "MarbleCameraPower.h"
+#include "MarbleCameraPm8008.h"
+#include "GeniI2c.h"
 #include "QcomRpmh.h"
 }
 volatile int32_t native_camera_stats[16];
@@ -29,6 +31,10 @@ constexpr uint32_t kRscTcs = 0xd00;
 constexpr unsigned kOwnedTcs = 2; /* shared with USB/video through the TCS2 lock */
 constexpr uint64_t kTlmmGpioBase = 0x0f100000;
 constexpr uint64_t kTlmmGpioSize = 0x00100000;
+constexpr uint8_t kPm8008EnableGpio = 11;   /* pm8008j_active */
+constexpr uint8_t kSe5SclGpio = 206;        /* qupv3_se5_i2c_active */
+constexpr uint8_t kSe5SdaGpio = 207;
+constexpr uint8_t kQuP5Function = 96;       /* pinctrl-sm8450 qup5 */
 
 struct Window {
     IOMemoryMap *map;
@@ -54,11 +60,14 @@ void update(const Window &w, uint32_t at, uint32_t mask, uint32_t value)
 }
 
 struct Camera {
-    Window camcc, tlmm, cci[2], rsc;
+    Window camcc, tlmm, gcc, se5, cci[2], rsc;
     uint8_t *cmddb;
     QcomRscLayout layout;
-    bool mapped, rpmhReady, clocksOn;
+    bool mapped, rpmhReady, clocksOn, se5Ready;
     struct marble_camera_power power;
+    struct marble_camera_pm8008 pm8008;
+    struct marble_camera_pm8008_io pm8008Io;
+    GeniI2c se5Bus;
     struct marble_camera_cci cciDev[2][2];
     struct marble_camera_cci_io cciIo[2];
     struct marble_camera_power_io powerIo;
@@ -104,6 +113,21 @@ bool rpmhInit()
     cam->rpmhReady = true;
     return true;
 }
+struct Pm8008Rail {
+    enum marble_camera_rail rail;
+    enum marble_pm8008_ldo ldo;
+    uint32_t mv;
+};
+/* marble_live.dts pm8008j@d regulator@4000..4600 (L1J..L7J). */
+constexpr Pm8008Rail kPm8008Rails[] = {
+    {MARBLE_RAIL_L1J, MARBLE_PM8008_LDO_L1J, 1000},
+    {MARBLE_RAIL_L2J, MARBLE_PM8008_LDO_L2J, 1200},
+    {MARBLE_RAIL_L3J, MARBLE_PM8008_LDO_L3J, 2800},
+    {MARBLE_RAIL_L4J, MARBLE_PM8008_LDO_L4J, 2800},
+    {MARBLE_RAIL_L5J, MARBLE_PM8008_LDO_L5J, 1800},
+    {MARBLE_RAIL_L6J, MARBLE_PM8008_LDO_L6J, 2800},
+    {MARBLE_RAIL_L7J, MARBLE_PM8008_LDO_L7J, 2800},
+};
 int railSet(void *, enum marble_camera_rail rail, bool on)
 {
     if (rail == MARBLE_RAIL_CAMERA_W_AVDD || rail == MARBLE_RAIL_CAMERA_W_DVDD) {
@@ -113,19 +137,27 @@ int railSet(void *, enum marble_camera_rail rail, bool on)
         wr(cam->tlmm, gpio * 0x1000u, 1u << 9);
         return 0;
     }
-    static const char *const names[] = {
-        "ldoh4", "ldoj5", "ldoj1", "ldoj2", "ldoj3", "ldoj4", "ldoj6", "ldoj7",
-    };
-    static const uint32_t mv[] = {1800, 1800, 1000, 1200, 2800, 2800, 2800, 2800};
-    if ((unsigned)rail >= sizeof(names) / sizeof(names[0])) return -1;
+    for (const auto &entry : kPm8008Rails) {
+        if (entry.rail != rail) continue;
+        if (!cam->se5Ready) return -1;
+        const int rc = on
+            ? marble_camera_pm8008_ldo_enable(&cam->pm8008, entry.ldo, entry.mv)
+            : marble_camera_pm8008_ldo_disable(&cam->pm8008, entry.ldo);
+        if (rc)
+            IOLog("MarbleCamera: pm8008j ldo %u %s rc=%d\n", (unsigned)entry.ldo,
+                  on ? "on" : "off", rc);
+        return rc;
+    }
+    /* L4H is the only RPMh-owned camera rail. */
+    if (rail != MARBLE_RAIL_L4H) return -1;
     if (!rpmhInit()) return -1;
     QcomRpmhResource res = {};
-    if (qcom_cmd_db_find(cam->cmddb, kCmdDbSize, names[rail], &res)) {
-        IOLog("MarbleCamera: rail %s missing from cmd-db\n", names[rail]);
+    if (qcom_cmd_db_find(cam->cmddb, kCmdDbSize, "ldoh4", &res)) {
+        IOLog("MarbleCamera: rail ldoh4 missing from cmd-db\n");
         return -1;
     }
     if (on) {
-        if (!rpmhVote(res.address + 8, 7u) || !rpmhVote(res.address, mv[rail]) ||
+        if (!rpmhVote(res.address + 8, 7u) || !rpmhVote(res.address, 1800u) ||
             !rpmhVote(res.address + 4, 1u))
             return -1;
     } else {
@@ -153,6 +185,9 @@ bool camccGdscSet(bool on)
 {
     const uint32_t gdscr = MARBLE_CAMCC_TITAN_TOP_GDSC;
     if (on) {
+        /* Linux gdsc_init: software collapse, wait fields 2/2/15, GDSC clock branch. */
+        update(cam->camcc, gdscr, 0x00fff006u, 0x0022f000u);
+        update(cam->camcc, MARBLE_CAMCC_GDSC_CLK_BRANCH, 1u, 1u);
         update(cam->camcc, gdscr, kGdscSwCollapse, 0u);
         bool done = false;
         for (unsigned i = 0; i < 2000; ++i) {
@@ -178,7 +213,7 @@ bool rcgSet(uint32_t rcg, uint32_t cfg)
         IODelay(1);
     }
     if (ok) {
-        update(cam->camcc, rcg + 4u, 0x1fu | (7u << 8) | (3u << 12) | (1u << 20), cfg);
+        update(cam->camcc, rcg + 4u, 0xffu | (7u << 8) | (3u << 12) | (1u << 20), cfg);
         update(cam->camcc, rcg, kRcgUpdate, kRcgUpdate);
         ok = false;
         for (unsigned i = 0; i < 500; ++i) {
@@ -202,7 +237,7 @@ bool pll0Enable()
 {
     const uint32_t pll = 0u;
     const struct { uint32_t off, value; } writes[] = {
-        {CamccPllLVal, 0x3eu | (0x44u << 16) | (0x44u << 24)},
+        {CamccPllLVal, 0x3eu | (0x44u << 16)},
         {CamccPllAlpha, 0x8000u},
         {CamccPllConfigCtl, 0x20485699u},
         {CamccPllConfigCtlU, 0x00182261u},
@@ -225,22 +260,132 @@ bool pll0Enable()
         IODelay(1);
     }
     if (!locked) return false;
-    /* PLL0_OUT_EVEN post-divider /2 -> 600 MHz (camcc-sm8450.c). */
-    update(cam->camcc, pll + CamccPllMode, 0x3cu << 10, 1u << 10);
+    /* PLL0_OUT_EVEN post-divider /2 -> 600 MHz lives in USER_CTL bits 13:10. */
+    update(cam->camcc, pll + CamccPllUserCtl, 0x3cu << 10, 1u << 10);
     update(cam->camcc, pll + CamccPllUserCtl, 7u, 7u);
     update(cam->camcc, pll + CamccPllMode, kPllOutCtrl, kPllOutCtrl);
+    return true;
+}
+bool ahbClocksOn()
+{
+    /* GCC camera AHB/AXI branches: critical clocks the boot loader leaves on. */
+    update(cam->gcc, MARBLE_GCC_CAMERA_AHB_CLK, 1u, 1u);
+    update(cam->gcc, MARBLE_GCC_CAMERA_HF_AXI_CLK, 1u, 1u);
+    update(cam->gcc, MARBLE_GCC_CAMERA_SF_AXI_CLK, 1u, 1u);
+    update(cam->gcc, MARBLE_GCC_CAMERA_XO_CLK, 1u, 1u);
+    IODelay(10);
+    /* CPAS AHB source TCXO/1 = 19.2 MHz feeds cam_cc_cpas_ahb_clk and core AHB. */
+    if (!rcgSet(MARBLE_CAMCC_SLOW_AHB_SRC, 1u)) return false;
+    if (!branchSet(MARBLE_CAMCC_CPAS_AHB_BRANCH, true)) return false;
+    /* core AHB is BRANCH_HALT_DELAY: no halt bit, enable and settle. */
+    update(cam->camcc, MARBLE_CAMCC_CORE_AHB_BRANCH, 1u, 1u);
+    IODelay(1);
+    /* CAMNOC AXI source PLL0_OUT_EVEN/2 = 300 MHz. */
+    if (!rcgSet(MARBLE_CAMCC_CAMNOC_AXI_SRC, (2u << 8) | 3u)) return false;
+    if (!branchSet(MARBLE_CAMCC_CAMNOC_AXI_BRANCH, true)) return false;
     return true;
 }
 bool cciClocksOn()
 {
     if (cam->clocksOn) return true;
     if (!pll0Enable()) return false;
-    /* CCI source: PLL0_OUT_EVEN (source 1) / 16 = 37.5 MHz. */
-    const uint32_t cfg = (1u << 8) | (2u * 16u - 1u);
+    if (!ahbClocksOn()) return false;
+    /* CCI source: PLL0_OUT_EVEN (parent cfg 2, camcc parent map 0) / 16 = 37.5 MHz. */
+    const uint32_t cfg = (2u << 8) | (2u * 16u - 1u);
     if (!rcgSet(MARBLE_CAMCC_CCI0_SRC, cfg) || !rcgSet(MARBLE_CAMCC_CCI1_SRC, cfg)) return false;
     if (!branchSet(MARBLE_CAMCC_CCI0_BRANCH, true) || !branchSet(MARBLE_CAMCC_CCI1_BRANCH, true))
         return false;
     cam->clocksOn = true;
+    return true;
+}
+bool cciResetAll()
+{
+    for (unsigned master = 0; master < 2; ++master) {
+        wr(cam->cci[master], MARBLE_CCI_RESET_CMD, MARBLE_CCI_RESET_ALL);
+        bool done = false;
+        for (unsigned i = 0; i < 1000; ++i) {
+            if (rd(cam->cci[master], MARBLE_CCI_IRQ_STATUS_0) & MARBLE_CCI_RST_DONE_ACK) {
+                done = true;
+                break;
+            }
+            IODelay(100);
+        }
+        wr(cam->cci[master], MARBLE_CCI_IRQ_CLEAR_0, MARBLE_CCI_RST_DONE_ACK);
+        wr(cam->cci[master], MARBLE_CCI_IRQ_CLEAR_GLOBAL, 1u);
+        if (!done) return false;
+    }
+    return true;
+}
+
+/* ---- PM8008J camera PMIC over qupv3_se5_i2c ---- */
+uint32_t se5Read(void *, uint32_t reg) { return rd(cam->se5, reg); }
+void se5Write(void *, uint32_t reg, uint32_t value) { wr(cam->se5, reg, value); }
+void se5Delay(unsigned us)
+{
+    if (us >= 1000u) IOSleep((us + 999u) / 1000u);
+    else IODelay(us);
+}
+int se5Transaction()
+{
+    for (unsigned phase = 0; phase < 3; ++phase) {
+        for (unsigned tick = 0; tick < 2500; ++tick) {
+            const int result = geni_i2c_poll(&cam->se5Bus);
+            if (result == GeniDone) return 0;
+            if (result == GeniFailed) {
+                geni_i2c_recover(&cam->se5Bus, se5Delay);
+                return -1;
+            }
+            IODelay(10);
+        }
+        if (geni_i2c_busy(&cam->se5Bus) && geni_i2c_timeout(&cam->se5Bus) == GeniFailed) break;
+    }
+    geni_i2c_recover(&cam->se5Bus, se5Delay);
+    return -1;
+}
+int pm8008Write(void *, uint8_t addr, uint16_t reg, const uint8_t *data, uint8_t len)
+{
+    if (!cam->se5Ready || len == 0u || len > 4u) return -1;
+    uint8_t bytes[6] = {(uint8_t)(reg >> 8), (uint8_t)(reg & 0xffu), 0, 0, 0, 0};
+    for (uint8_t i = 0; i < len; ++i) bytes[2u + i] = data[i];
+    cam->se5Bus.address = addr;
+    if (geni_i2c_start_write_bytes(&cam->se5Bus, bytes, len + 2u)) return -1;
+    return se5Transaction();
+}
+int pm8008Read(void *, uint8_t addr, uint16_t reg, uint8_t *data, uint8_t len)
+{
+    if (!cam->se5Ready || len == 0u || len > 4u) return -1;
+    const uint8_t command[2] = {(uint8_t)(reg >> 8), (uint8_t)(reg & 0xffu)};
+    cam->se5Bus.address = addr;
+    if (geni_i2c_start_read_bytes(&cam->se5Bus, command, 2u, len)) return -1;
+    const int rc = se5Transaction();
+    if (rc) return rc;
+    for (uint8_t i = 0; i < len; ++i) data[i] = (uint8_t)(cam->se5Bus.rx >> (8u * i));
+    return 0;
+}
+void pm8008Delay(void *, unsigned us) { se5Delay(us); }
+bool pm8008Init()
+{
+    /* pm8008j_active: TLMM GPIO11 output high. */
+    wr(cam->tlmm, kPm8008EnableGpio * 0x1000u, 1u << 9);
+    wr(cam->tlmm, kPm8008EnableGpio * 0x1000u + 4u, 2u);
+    if (!cam->se5Ready) {
+        if (!mapWindow(cam->se5, MARBLE_SE5_BASE, MARBLE_SE5_SIZE)) return false;
+        /* SE5 clocks (same GCC vote MarbleUsb programs) and qup5 pinmux. */
+        update(cam->gcc, MARBLE_GCC_QUPV3_SE5_CLOCKS,
+               (1u << 15) | (1u << 9) | (1u << 8) | (1u << 7) | (1u << 6),
+               (1u << 15) | (1u << 9) | (1u << 8) | (1u << 7) | (1u << 6));
+        wr(cam->tlmm, kSe5SclGpio * 0x1000u, ((uint32_t)kQuP5Function << 2) | 3u);
+        wr(cam->tlmm, kSe5SdaGpio * 0x1000u, ((uint32_t)kQuP5Function << 2) | 3u);
+        GeniIo io = {se5Read, se5Write, nullptr};
+        uint32_t config = 0;
+        if (geni_i2c_prepare(&cam->se5Bus, &io, MARBLE_PM8008_ADDR_LDO, &config) != 0) {
+            IOLog("MarbleCamera: SE5 I2C prepare failed (config=0x%06x)\n", config);
+            return false;
+        }
+        cam->se5Ready = true;
+    }
+    cam->pm8008Io = {nullptr, pm8008Write, pm8008Read, pm8008Delay};
+    marble_camera_pm8008_init(&cam->pm8008, &cam->pm8008Io);
     return true;
 }
 int mclkSet(void *, uint8_t index, uint32_t hz, bool on)
@@ -312,6 +457,7 @@ bool start()
     cam = &cameraStorage;
     if (!mapWindow(cam->camcc, MARBLE_CAMCC_BASE, MARBLE_CAMCC_SIZE) ||
         !mapWindow(cam->tlmm, kTlmmGpioBase, kTlmmGpioSize) ||
+        !mapWindow(cam->gcc, MARBLE_GCC_BASE, MARBLE_GCC_SIZE) ||
         !mapWindow(cam->cci[0], MARBLE_CCI_BASE(0), 0x1000u) ||
         !mapWindow(cam->cci[1], MARBLE_CCI_BASE(1), 0x1000u)) {
         IOLog("MarbleCamera: MMIO map failed\n");
@@ -334,11 +480,18 @@ bool start()
         cam = nullptr;
         return false;
     }
-    IOLog("MarbleCamera: CCI hwver cci0=0x%08x cci1=0x%08x gdsc=0x%08x cci0_cbcr=0x%08x cci1_cbcr=0x%08x\n",
+    const bool resetOk = cciResetAll();
+    const bool pmOk = pm8008Init();
+    IOLog("MarbleCamera: CCI hwver cci0=0x%08x cci1=0x%08x gdsc=0x%08x cci0_cbcr=0x%08x cci1_cbcr=0x%08x cpas_cbcr=0x%08x core_cbcr=0x%08x slow_src=0x%08x reset=%d pm8008=%d\n",
           rd(cam->cci[0], 0u), rd(cam->cci[1], 0u),
           rd(cam->camcc, MARBLE_CAMCC_TITAN_TOP_GDSC + CamccGdscCfg),
           rd(cam->camcc, MARBLE_CAMCC_CCI0_BRANCH),
-          rd(cam->camcc, MARBLE_CAMCC_CCI1_BRANCH));
+          rd(cam->camcc, MARBLE_CAMCC_CCI1_BRANCH),
+          rd(cam->camcc, MARBLE_CAMCC_CPAS_AHB_BRANCH),
+          rd(cam->camcc, MARBLE_CAMCC_CORE_AHB_BRANCH),
+          rd(cam->camcc, MARBLE_CAMCC_SLOW_AHB_SRC),
+          resetOk ? 1 : 0, pmOk ? 1 : 0);
+    if (!pmOk) IOLog("MarbleCamera: pm8008j bus unavailable; camera LDOs will fail\n");
     return true;
 }
 
