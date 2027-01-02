@@ -152,12 +152,14 @@ To leave OrangeFox select "Reboot → System", or from OrangeFox ADB run `adb sh
 
 | Subsystem | Development configuration |
 | --- | --- |
-| Display and graphics | 1080 × 2400 panel, 120 Hz, DPU, BGRA, UBWC, NativeMetal, system AIR precompile cache |
+| Display and graphics | 1080 × 2400 panel, 120 Hz, DPU, BGRA, UBWC4 (`marble-dpu-ubwc=2`), WB_2/CWB_0 linear readback snapshots, NativeMetal, system AIR precompile cache |
 | Audio and haptics | AudioReach, AW88263 speaker, microphone, call path and haptics service |
-| Networking | WCN6855 Wi-Fi, authentication service, baseband, IPA, cellular data and voice |
-| Sensors and power | SLPI, sensor registry, HID, auto-brightness, charging and sleep |
-| System UI | Display geometry, Dynamic Island, landscape compositing, wallpaper extension, dynamic templates and localization resources |
-| Bluetooth | Default `bluetooth=0` disables Bluetooth services. `./marble build --bluetooth` enables the experimental controller, system services and audio plugin for that build |
+| Networking | WCN6855 Wi-Fi, authentication service, baseband/IPA 5.1/QRTR/RMTFS/TFTP (`OS3.0.4.0.VMRMIXM`); live cellular registration/data/voice/SMS requires a physical SIM (`BLOCKED_ON_USER_INPUT`) |
+| Sensors and power | SLPI, sensor registry, HID, auto-brightness, topology-derived EPSS masks, thermal governor (`86.0°C` peak / `48.3°C` idle on `ios-29`), charging and sleep |
+| System UI | Display geometry, Dynamic Island, landscape compositing, wallpaper extension, 31 system poster providers, `com.apple.email.maild` policy, `servicesintelligenced` debug stdio redirected to `/dev/null` |
+| Bluetooth | Default `bluetooth=0` (stock `BlueTool` job dropped). `./marble build --bluetooth` enables WCN6855 Bluetooth (`3 Mbps` UART, `state=2`, `error=0`, `0` DMA/timeout errors verified live on `ios-31-bt`; `bluetoothd` exited `code=100` 4 times on initial Broadcom scan start before staying up on attempt 5) |
+| 8-core & Apple USB | Default `cpus=7`, `rootstage-runtime-usb=3`. Live `cpus=8` boot verified (`8/8` `ArmCpu` active, `338` processes, LAN SSH up). `MarbleUsb` SMMU deferred-clear conflict scan fix is built in `dev-8core` and pending fastboot re-test |
+| AppSync & RootHide | `profiles/runtime/appsync-24c101.json` builds 16 KiB `arm64e` `UniXNUAppSync.dylib`, `libunixnu-ldid.dylib`, `unixnu-appinst`, and patched `installd`/helper/`SpringBoard` (`115.53 MiB` addon). Randomized `.jbroot-*` RootHide (`marble-roothide=1`) hides paths, `readdir`, `proc_pidpath`, and `kern.bootargs` policy tokens (`16/17` unprivileged probe PASS; `libroothide.dylib` and `libellekit.dylib` `dlopen` verified live; `csops.self` reflects platform bit on trust-cached probe binary). No Liter8 SSH/sshrd scripts are used |
 
 ### Wired charging and battery statistics
 
@@ -175,24 +177,23 @@ The resident USB kernel keeps the last 256 refreshes. After wall charging, recon
 
 Display composition uses the layer validation and frame synchronization logic from [GopFramebuffer 94af491](https://github.com/UniXNU/GopFramebuffer/commit/94af491). SM7475 uses VIG0 through VIG3, LM0, video-mode vertical sync interrupts and twelve 32 MiB mapping slots. Four-layer composition supports BGRA, UBWC4 BGRA, l10r and RGhA. Video YUV conversion is handled by Metal.
 
-Layer submission reuses physical addresses, reads compressed layouts and checks stride and allocation length. Frame switching is confirmed by hardware interrupt counters and CTL_FLUSH. NativeMetal rotation clears old pairs through UBW0; partial draws inherit the previous frame. Shader compilation and render pipelines use a persistent cache. The host precompiler and device driver share AIR source and cache format version 13; system shader packages are rebuilt with the compiler version.
+Layer submission reuses physical addresses, reads compressed layouts and checks stride and allocation length. Frame switching is confirmed by hardware interrupt counters and CTL_FLUSH. With `marble-dpu-ubwc=2`, `NativeLegacyDisplay::snapshot()` uses DPU `WB_2`/`CWB_0` linear readback (`CTL_FLUSH_MASK_CTL`) to capture native `1080 × 2400` screenshots directly from the live compositor output. NativeMetal rotation clears old pairs through UBW0; partial draws inherit the previous frame. Shader compilation and render pipelines use a persistent cache. The host precompiler and device driver share AIR source and cache format version 13; system shader packages are rebuilt with the compiler version.
 
 ### AppleAuthStore authentication compatibility
 
 This build integrates [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) at pinned commit `5dcd67fc9cec7cc8d71fd520f40c898de4a4c53d`, as explicitly authorized by the operator, including its kernel inject patch and ad-hoc signing (`codesign --sign -`) of this project's new components. It adds:
 
 - the compatibility dylib `/usr/lib/libunixnu_apple_auth_store.dylib`, loaded into allowlisted Apple platform binaries through `patches/xnu-12377/apple-auth-store-inject.patch`;
-- three loopback helper daemons `/usr/libexec/unixnu-anisetted`, `unixnu-nacd` and `unixnu-sapd` with their launchd jobs;
+- the in-process ad-hoc signer `/usr/lib/libunixnu-ldid.dylib` (`org.unixnu.ldid`, 16 KiB page size) in `appleauth-lib/`;
+- three loopback helper daemons `/usr/libexec/unixnu-anisetted`, `unixnu-nacd` and `unixnu-sapd` with their launchd jobs (with per-boot `0600` token enforcement on privileged endpoints and `16970` debug listener disabled);
 - an opt-in in-kernel FairPlay pager (`patches/xnu-12377/fairplay-pager.patch`, enabled by `unixnu-fp-pager=1`, off by default in the kernel);
-- boot arguments `ios-auth-compat=1` and `ios-store-compat=1`, and removal of `com.apple.fairplayd.H2` from `sheng-disable-jobs`.
+- boot arguments `ios-auth-compat=1` and `ios-store-compat=1`, with `com.apple.fairplayd.H2` disabled in `board.toml` (no Apple SEP or FairPlayIOKit on SM7475).
 
 Build scripts are `scripts/apple_auth_store.py` (compat dylib and `unixnu-anisetted`) and `scripts/apple_auth_daemons.py` (`unixnu-nacd` and `unixnu-sapd`); host checks are in `scripts/tests/test_appleauth.py`.
 
 Apple files are never re-signed. Licenses: compat dylib MIT; `unixnu-anisetted` MIT plus GPL-3.0-or-later (`redwood_fp_enroll`); `unixnu-nacd` GPL-3.0-or-later plus GPL-2.0 Unicorn; `unixnu-sapd` MPL-2.0 headers plus GPL-2.0 Unicorn; FairPlay pager MIT. Built binaries stay local.
 
-marble has no Apple SEP, so there is no hardware keybag, passcode, APFS content protection, SIK attestation, Anisette BAA, real activation, APNs, iCloud/Octagon or Apple Pay. `unixnu-nacd` and `unixnu-sapd` fetch macOS/OS X and Apple Music slices from Apple CDNs at runtime and contact Apple online services; those paths do not work offline.
-
-Not yet verified on device: full boot, entitlement acceptance for ad-hoc trust-cached binaries, the `/usr/lib` multi-union mount, addon headroom and app launch.
+marble has no Apple SEP, so there is no hardware keybag, passcode, APFS content protection, SIK attestation, Anisette BAA, hardware-backed Octagon or Apple Pay. Live on-device verification confirmed `unixnu-anisetted` (`127.0.0.1:6969/health` `200 OK`, `provisioned:true`, `store_provisioned:true`, `kbsync:true`, `login_code:true`; `/v1/fairplay/import` `403 root_token_required`), `unixnu-nacd` (`127.0.0.1:19836/health` `200 OK`, `apns_ready:true`, `apns_days_remaining:364`, APNs `5223` connected), `unixnu-sapd` (`127.0.0.1:8099/health` `200 OK`, `stub:true`), and port `16970` refused (`errno=61`). Interactive Apple ID sign-in / 2FA remains `BLOCKED_ON_USER_INPUT`.
 
 ## Maintenance
 
