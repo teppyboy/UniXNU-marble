@@ -59,7 +59,7 @@ struct Camera {
     QcomRscLayout layout;
     bool mapped, rpmhReady, clocksOn;
     struct marble_camera_power power;
-    struct marble_camera_cci cciDev[2];
+    struct marble_camera_cci cciDev[2][2];
     struct marble_camera_cci_io cciIo[2];
     struct marble_camera_power_io powerIo;
 };
@@ -329,17 +329,13 @@ bool start()
         cam = nullptr;
         return false;
     }
-    if (!marble_camera_cci_init(&cam->cciDev[0], &cam->cciIo[0], 0u) ||
-        !marble_camera_cci_init(&cam->cciDev[1], &cam->cciIo[1], 1u)) {
-        IOLog("MarbleCamera: CCI init failed\n");
-        cam = nullptr;
-        return false;
-    }
     if (!cciClocksOn()) {
         IOLog("MarbleCamera: CAMCC CCI clock/PLL setup failed\n");
         cam = nullptr;
         return false;
     }
+    IOLog("MarbleCamera: CCI hwver cci0=0x%08x cci1=0x%08x\n",
+          rd(cam->cci[0], 0u), rd(cam->cci[1], 0u));
     return true;
 }
 
@@ -353,15 +349,29 @@ void probeAll()
             continue;
         }
         const struct MarbleCameraRoute *route = &marble_camera_routes[slot];
+        if (route->cci > 1u || route->master > 1u) {
+            IOLog("MarbleCamera: slot=%u invalid route cci=%u master=%u\n",
+                  slot, route->cci, route->master);
+            (void)marble_camera_power_off(&cam->power, slot);
+            continue;
+        }
+        struct marble_camera_cci *cci = &cam->cciDev[route->cci][route->master];
+        const int initRc = marble_camera_cci_init(cci, &cam->cciIo[route->cci], route->master);
+        if (initRc != MARBLE_CCI_OK) {
+            IOLog("MarbleCamera: slot=%u cci=%u master=%u init rc=%d\n",
+                  slot, route->cci, route->master, initRc);
+            native_camera_stats[slot] = initRc;
+            (void)marble_camera_power_off(&cam->power, slot);
+            continue;
+        }
         struct marble_camera_probe probe;
-        marble_camera_probe_start(&probe, &cam->cciDev[route->master],
-                                  &marble_camera_sensors[slot]);
+        marble_camera_probe_start(&probe, cci, &marble_camera_sensors[slot]);
         const int rc = marble_camera_probe_run(&probe);
         native_camera_stats[slot] = rc == 1 ? (int32_t)probe.chip_id : rc;
         native_camera_stats[8 + slot] = rc == 1 ? (int32_t)probe.matched_addr : 0;
-        IOLog("MarbleCamera: slot=%u %s cci=%u master=%u addr=0x%02x chip=0x%06x rc=%d\n",
+        IOLog("MarbleCamera: slot=%u %s cci=%u master=%u addr=0x%02x chip=0x%06x rc=%d nacks=%u timeouts=%u\n",
               slot, marble_camera_sensors[slot].name, route->cci, route->master,
-              probe.matched_addr, probe.chip_id, rc);
+              probe.matched_addr, probe.chip_id, rc, cci->nacks, cci->timeouts);
         (void)marble_camera_power_off(&cam->power, slot);
     }
 }
