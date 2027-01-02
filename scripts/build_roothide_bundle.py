@@ -234,9 +234,9 @@ def main():
     if not re.fullmatch(r'\.jbroot-[0-9A-F]{16}', jbroot_name):
         raise ValueError(f'Invalid jbroot name: {jbroot_name}')
 
-    ellekit_deb = args.inputs / 'ellekit_1.2-3_iphoneos-arm64e.deb'
-    irisin_deb = args.inputs / 'wiki.qaq.irisin_5.1.11_iphoneos-arm64e.deb'
-    bootstrap_zst = args.liter8 / 'device/bootstrap_1900.tar.zst'
+    ellekit_deb = (args.inputs / 'ellekit_1.2-3_iphoneos-arm64e.deb').resolve()
+    irisin_deb = (args.inputs / 'wiki.qaq.irisin_5.1.11_iphoneos-arm64e.deb').resolve()
+    bootstrap_zst = (args.liter8 / 'device/bootstrap_1900.tar.zst').resolve()
     assert sha256_file(ellekit_deb) == ELLEKIT_SHA256, 'ellekit sha mismatch'
     assert sha256_file(irisin_deb) == IRISIN_SHA256, 'irisin sha mismatch'
     assert bootstrap_zst.is_file(), f'missing {bootstrap_zst}'
