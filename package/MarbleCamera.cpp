@@ -315,6 +315,7 @@ bool start()
         !mapWindow(cam->cci[0], MARBLE_CCI_BASE(0), 0x1000u) ||
         !mapWindow(cam->cci[1], MARBLE_CCI_BASE(1), 0x1000u)) {
         IOLog("MarbleCamera: MMIO map failed\n");
+        cam = nullptr;
         return false;
     }
     cam->mapped = true;
@@ -325,15 +326,18 @@ bool start()
     cciPins();
     if (!camccGdscSet(true)) {
         IOLog("MarbleCamera: titan_top GDSC enable failed\n");
+        cam = nullptr;
         return false;
     }
     if (!marble_camera_cci_init(&cam->cciDev[0], &cam->cciIo[0], 0u) ||
         !marble_camera_cci_init(&cam->cciDev[1], &cam->cciIo[1], 1u)) {
         IOLog("MarbleCamera: CCI init failed\n");
+        cam = nullptr;
         return false;
     }
     if (!cciClocksOn()) {
         IOLog("MarbleCamera: CAMCC CCI clock/PLL setup failed\n");
+        cam = nullptr;
         return false;
     }
     return true;
