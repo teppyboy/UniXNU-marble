@@ -48,3 +48,11 @@ marble-webkit-gpu-page-size.patch
 marble-vt-kobj-grant.patch
 # fix(xnu): authorize same-user persistent Metal shader cache directory
 marble-metal-cache-access.patch
+# fix(xnu): allow setattrlist timestamps on persistent Metal shader cache directory
+marble-metal-cache-times.patch
+# feat(xnu): log first 32 posix_spawn failures with pid, name, errno, and path
+marble-spawn-fail-log.patch
+# fix(xnu): serve CS_OPS_ENTITLEMENTS_BLOB and CS_OPS_TEAMID from ad-hoc XML entitlements
+appleauth-csops-entitlements-teamid.patch
+# fix(xnu): honor KERN_MEMORY_ERROR on Apple-protected page decryption failure
+appleauth-vm-apple-protect-decrypt-err.patch

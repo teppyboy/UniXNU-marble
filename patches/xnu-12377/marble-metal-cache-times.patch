@@ -1,0 +1,15 @@
+Allow setting attributes (timestamps) on the same-user persistent Metal
+shader cache directory.
+
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1968,6 +1968,8 @@
+ mac_vnode_check_setattrlist(vfs_context_t ctx, struct vnode *vp,
+     struct attrlist *alist)
+ {
++	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
++
+ 	kauth_cred_t cred;
+ 	int error;
+ 
