@@ -156,6 +156,7 @@ class FirstRuntime(unittest.TestCase):
                                  return_value={'verified_cdhash': lambda path, sig: 'd' * 40}), \
                     patch.object(build, 'INPUTS', Path(root)), patch('marble_ssh.INPUTS', Path(root)), \
                     patch.object(build, 'APPLE_AUTH_STAGING', apple_auth_fixture(root)), \
+                    patch.object(build, '_apple_auth_cdhash', side_effect=lambda p: APPLE_AUTH_HASHES[p.name]), \
                     patch.object(build.subprocess, 'run', side_effect=detached_signature) as run:
                 build.runtime_source(Path('/compiler'))
 
@@ -292,6 +293,7 @@ class InstalledRuntime(unittest.TestCase):
                                  return_value={'verified_cdhash': lambda path, sig: 'd' * 40}), \
                     patch('marble_ssh.INPUTS', Path(root)), \
                     patch.object(build, 'APPLE_AUTH_STAGING', apple_auth_fixture(root)), \
+                    patch.object(build, '_apple_auth_cdhash', side_effect=lambda p: APPLE_AUTH_HASHES[p.name]), \
                     patch.object(build.subprocess, 'run', side_effect=detached_signature):
                 build.runtime_build(Path('/compiler'))
 

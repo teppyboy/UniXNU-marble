@@ -1,8 +1,11 @@
 """Opt-in Marble controller and system service dependencies."""
 import hashlib
 import json
+import re
+import subprocess
+import sys
 
-from target import DEVICE, INPUTS, digest
+from target import DEVICE, INPUTS, PAGE_SIZE, digest
 
 JOBS = {'com.apple.bluetoothd', 'com.apple.bluetoothuserd', 'com.apple.bluetoothaudiod'}
 OVERLAYS = ('bluetooth-lib/QcaBTType0.dylib', 'bluetooth-bin/QcaBluetooth.runtime')
@@ -31,6 +34,46 @@ def remove_audio_plugin(files):
     for key in list(files):
         if key.startswith('wired-hal/BTAudioHALPlugin.driver/'):
             del files[key]
+
+
+def _verify_cdhash(path, expected):
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', str(path)],
+                            check=True, capture_output=True, text=True).stderr
+    page = re.search(r'^Page size=(\d+)$', detail, re.M)
+    if not page or int(page.group(1)) != PAGE_SIZE:
+        raise ValueError(f'Bluetooth binary page size mismatch: {path} (expected {PAGE_SIZE})')
+    match = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)
+    if not match or match.group(1) != expected:
+        raise ValueError(f'Bluetooth binary CDHash mismatch: {path}')
+    return bytes.fromhex(match.group(1))
+
+
+def stage_userland(files, added, out_dir, bluetoothd_path):
+    """Build (or reuse verified) 24C101 QcaBluetooth userland overlays and trust CDHashes."""
+    report_path = out_dir / 'report.json'
+    if not report_path.is_file():
+        subprocess.run([sys.executable, str(QBT / 'tools/build-userland.py'), str(out_dir),
+                        '--bluetoothd', str(bluetoothd_path),
+                        '--os', 'ios27-24c101', '--pagesize', str(PAGE_SIZE)], check=True)
+    report = _metadata(report_path)
+    mapping = {
+        'lib/QcaBTType0.dylib': 'bluetooth-lib/QcaBTType0.dylib',
+        'bin/BlueTool': 'bluetooth-bin/BlueTool',
+        'bin/bluetoothd': 'bluetooth-bin/bluetoothd',
+    }
+    for rel, dest in mapping.items():
+        meta = report['files'][rel]
+        src = out_dir / rel
+        data = src.read_bytes()
+        if hashlib.sha256(data).hexdigest() != meta['sha256']:
+            raise ValueError(f'Bluetooth userland SHA mismatch: {rel}')
+        added.add(_verify_cdhash(src, meta['cdhash']))
+        files[dest] = (0o755, data)
+    marker = json.dumps({'native_input_sha256': report['native_input_sha256'],
+                         'files': {k: v['sha256'] for k, v in report['files'].items()}},
+                        sort_keys=True).encode() + b'\n'
+    files['bluetooth-bin/QcaBluetooth.runtime'] = (0o644, marker)
+    return report.get('launchd_job_overrides', {})
 
 
 def stage(files, root=INPUTS/'firmware/bluetooth', manifest=None):

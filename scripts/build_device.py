@@ -612,6 +612,8 @@ def require_runtime_files(files, bluetooth=False):
     if {'bin/unixnu-sapd', 'daemons/org.unixnu.sapd.plist'} & files.keys():
         required.update(('bin/unixnu-sapd', 'daemons/org.unixnu.sapd.plist'))
     if bluetooth:
+        required.update(('bluetooth-lib/QcaBTType0.dylib', 'bluetooth-bin/BlueTool',
+                         'bluetooth-bin/bluetoothd', 'bluetooth-bin/QcaBluetooth.runtime'))
         plugin = 'wired-hal/BTAudioHALPlugin.driver/'
         required.add(plugin + 'Info.plist')
         if plugin + 'Info.plist' in files:
@@ -682,9 +684,15 @@ def native_metal_bundle(files, compiler, sign):
             'native_metal_commit': nm_rev}
 
 
-def launchd_cache(files, info, bluetooth, added):
+def launchd_cache(files, info, bluetooth, added, bt_overrides=None):
     """Merge the board services into the OS launchd cache and sign it."""
     cache = configure_jobs(files['xpc/launchd.plist'][1], bluetooth)
+    if bluetooth and bt_overrides:
+        for label, overrides in bt_overrides.items():
+            key = f'/System/Library/LaunchDaemons/{label}.plist'
+            if key not in cache['LaunchDaemons']:
+                raise ValueError(f'Missing Bluetooth launchd job for override: {label}')
+            cache['LaunchDaemons'][key].update(overrides)
     from marble_ssh import install_ssh
     install_ssh(files, cache, added)
     for key in sorted(files):
@@ -713,11 +721,11 @@ def launchd_cache(files, info, bluetooth, added):
             'detached_signature_sha256': digest(sig_path)}
 
 
-def runtime_finish(files, info, compiler, bluetooth, added):
+def runtime_finish(files, info, compiler, bluetooth, added, bt_overrides=None):
     """Build the board payload and report that both runtime producers share."""
     from marble_native_metal import pack_addon
     info.update(native_metal_bundle(files, compiler, _signer()))
-    sig = launchd_cache(files, info, bluetooth, added)
+    sig = launchd_cache(files, info, bluetooth, added, bt_overrides)
     for section in (info, info['cellular']):
         section['launchd'].update(output_sha256=digest(runtime/'launchd.plist'),
                                   removed_jobs=sorted(ANALYSIS_JOBS - bt.JOBS if bluetooth else ANALYSIS_JOBS),
@@ -742,8 +750,6 @@ def runtime_build(compiler, bluetooth=False):
     runtime.mkdir(parents=True, exist_ok=True)
     files = unpack_addon(base/'runtime.gpuaddon')
     bt.remove_audio_plugin(files)
-    if bluetooth:
-        bt.stage(files)
     # A device dump must replace the whole WCN6855 set together, including the M16T BDF.
     wifi_root = Path('firmware/ath11k/WCN6855/hw2.1')
     if (INPUTS / wifi_root).is_dir():
@@ -766,6 +772,10 @@ def runtime_build(compiler, bluetooth=False):
             del files[key]
     info = _read_json(base / 'report.json')
     resigned_retired, resigned_added = resign_addon_binaries(files, info, PAGE_SIZE)
+    bt_overrides = None
+    if bluetooth:
+        bt_overrides = bt.stage_userland(files, resigned_added, BUILD / 'bluetooth-userland', system / 'usr/sbin/bluetoothd')
+        bt.stage(files)
     install_wallpapers(files, info)
     for key in list(files):
         if key.startswith('haptics-hal/'):
@@ -779,7 +789,7 @@ def runtime_build(compiler, bluetooth=False):
                      bytes.fromhex(info['phone_ui_cdhash']),
                      bytes.fromhex(info['cdhash'])}
     retired = owner_retired | resigned_retired
-    runtime_finish(files, info, compiler, bluetooth, resigned_added)
+    runtime_finish(files, info, compiler, bluetooth, resigned_added, bt_overrides)
     tc = base/'owner.trustcache'
     records = {r[0] for r in struct.iter_unpack('24s',tc.read_bytes()[24:])}
     present = {row[:20] for row in records}
@@ -846,7 +856,9 @@ def runtime_source(compiler, bluetooth=False):
             'cellular_voice': True}
     added = set()
     board_services(files, added)
+    bt_overrides = None
     if bluetooth:
+        bt_overrides = bt.stage_userland(files, added, BUILD / 'bluetooth-userland', system / 'usr/sbin/bluetoothd')
         bt.stage(files)
     files.update(pinned_firmware())
     video.stage(files)
@@ -854,7 +866,7 @@ def runtime_source(compiler, bluetooth=False):
     stock_hal(files, bluetooth)
     stage_apple_auth(files, added)
     require_runtime_files(files, bluetooth)
-    runtime_finish(files, info, compiler, bluetooth, added)
+    runtime_finish(files, info, compiler, bluetooth, added, bt_overrides)
     write_owner(trust_records(info, added), info)
 
 
