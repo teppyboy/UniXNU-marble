@@ -157,8 +157,91 @@ def download(url: str, dest: Path, expected_sha256: str):
         raise SystemExit(f'SHA-256 mismatch for {url}: got {actual}, expected {expected_sha256}')
 
 
+def _patch_compat_passd_store(src: Path, work_src: Path) -> Path:
+    """Fix FinanceKit CoreData redirect so currentQueryGeneration works on a real SQLite store."""
+    text = src.read_text(encoding='utf-8')
+    old_async = '''\t\t\t\tif ([copyDesc respondsToSelector:setURLSel]) {
+\t\t\t\t\t((void (*)(id, SEL, id))objc_msgSend)(copyDesc, setURLSel,
+\t\t\t\t\t    [NSURL fileURLWithPath:@"/dev/null"]);
+\t\t\t\t}
+\t\t\t\tif ([copyDesc respondsToSelector:setOptSel]) {
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, nil, @"NSXPCStoreServiceName");
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, nil, @"NSXPCStoreDaemonize");
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, nil,
+\t\t\t\t\t    @"NSPersistentStoreRemoteChangeNotificationOptionKey");
+\t\t\t\t}'''
+    new_async = '''\t\t\t\tNSString *storeDir = @"/private/var/mobile/Library/Caches/com.apple.passd";
+\t\t\t\t[[NSFileManager defaultManager] createDirectoryAtPath:storeDir
+\t\t\t\t    withIntermediateDirectories:YES attributes:nil error:nil];
+\t\t\t\tNSString *storePath = [storeDir stringByAppendingPathComponent:@"financed-store.sqlite"];
+\t\t\t\tif ([copyDesc respondsToSelector:setURLSel]) {
+\t\t\t\t\t((void (*)(id, SEL, id))objc_msgSend)(copyDesc, setURLSel,
+\t\t\t\t\t    [NSURL fileURLWithPath:storePath]);
+\t\t\t\t}
+\t\t\t\tif ([copyDesc respondsToSelector:setOptSel]) {
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, nil, @"NSXPCStoreServiceName");
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, nil, @"NSXPCStoreDaemonize");
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, nil,
+\t\t\t\t\t    @"NSPersistentStoreRemoteChangeNotificationOptionKey");
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, @YES, @"NSPersistentHistoryTrackingKey");
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, @YES, @"NSMigratePersistentStoresAutomaticallyOption");
+\t\t\t\t\t((void (*)(id, SEL, id, id))objc_msgSend)(
+\t\t\t\t\t    copyDesc, setOptSel, @YES, @"NSInferMappingModelAutomaticallyOption");
+\t\t\t\t}'''
+    old_sync = '''\t\t\t[cleanOpts removeObjectForKey:@"NSXPCStoreServiceName"];
+\t\t\t[cleanOpts removeObjectForKey:@"NSXPCStoreDaemonize"];
+\t\t\t[cleanOpts removeObjectForKey:@"NSPersistentStoreRemoteChangeNotificationOptionKey"];
+\t\t\tstatic int type_redirect_logged = 0;
+\t\t\tif (__atomic_fetch_add(&type_redirect_logged, 1, __ATOMIC_RELAXED) < 4) {
+\t\t\t\trw_log("unixnu_auth[passd]: redirected CoreData sync NSXPCStore(%s) -> SQLite(/dev/null)\\n",
+\t\t\t\t    svcStr.UTF8String);
+\t\t\t}
+\t\t\tid (*psc_type_orig)(id, SEL, id, id, id, id, NSError *__autoreleasing *) =
+\t\t\t    __atomic_load_n(&orig_passd_psc_add_type, __ATOMIC_ACQUIRE);
+\t\t\tif (psc_type_orig != NULL) {
+\t\t\t\treturn psc_type_orig(self, _cmd, @"SQLite", configuration,
+\t\t\t\t    [NSURL fileURLWithPath:@"/dev/null"], cleanOpts, error);
+\t\t\t}'''
+    new_sync = '''\t\t\tNSString *storeDir = @"/private/var/mobile/Library/Caches/com.apple.passd";
+\t\t\t[[NSFileManager defaultManager] createDirectoryAtPath:storeDir
+\t\t\t    withIntermediateDirectories:YES attributes:nil error:nil];
+\t\t\tNSString *storePath = [storeDir stringByAppendingPathComponent:@"financed-store.sqlite"];
+\t\t\t[cleanOpts removeObjectForKey:@"NSXPCStoreServiceName"];
+\t\t\t[cleanOpts removeObjectForKey:@"NSXPCStoreDaemonize"];
+\t\t\t[cleanOpts removeObjectForKey:@"NSPersistentStoreRemoteChangeNotificationOptionKey"];
+\t\t\tcleanOpts[@"NSPersistentHistoryTrackingKey"] = @YES;
+\t\t\tcleanOpts[@"NSMigratePersistentStoresAutomaticallyOption"] = @YES;
+\t\t\tcleanOpts[@"NSInferMappingModelAutomaticallyOption"] = @YES;
+\t\t\tstatic int type_redirect_logged = 0;
+\t\t\tif (__atomic_fetch_add(&type_redirect_logged, 1, __ATOMIC_RELAXED) < 4) {
+\t\t\t\trw_log("unixnu_auth[passd]: redirected CoreData sync NSXPCStore(%s) -> SQLite(%s)\\n",
+\t\t\t\t    svcStr.UTF8String, storePath.UTF8String);
+\t\t\t}
+\t\t\tid (*psc_type_orig)(id, SEL, id, id, id, id, NSError *__autoreleasing *) =
+\t\t\t    __atomic_load_n(&orig_passd_psc_add_type, __ATOMIC_ACQUIRE);
+\t\t\tif (psc_type_orig != NULL) {
+\t\t\t\treturn psc_type_orig(self, _cmd, @"SQLite", configuration,
+\t\t\t\t    [NSURL fileURLWithPath:storePath], cleanOpts, error);
+\t\t\t}'''
+    if old_async not in text or old_sync not in text:
+        raise SystemExit('AppleAuthStoreCompat.mm passd redirect anchor missing')
+    work_src.write_text(text.replace(old_async, new_async, 1).replace(old_sync, new_sync, 1), encoding='utf-8')
+    return work_src
+
+
 def build_compat(src_root: Path, sdk: str, target: str, out: Path) -> Path:
-    src = src_root / 'compat/AppleAuthStoreCompat.mm'
+    src = _patch_compat_passd_store(
+        src_root / 'compat/AppleAuthStoreCompat.mm',
+        out / 'AppleAuthStoreCompat.patched.mm',
+    )
     dylib = out / 'libunixnu_apple_auth_store.dylib'
     run([
         'xcrun', 'clang++',
@@ -170,6 +253,7 @@ def build_compat(src_root: Path, sdk: str, target: str, out: Path) -> Path:
         '-fobjc-arc',
         '-Wl,-not_for_dyld_shared_cache',
         '-install_name', '/usr/lib/libunixnu_apple_auth_store.dylib',
+        f'-I{src_root / "compat"}',
         f'-I{src_root / "anisetted"}',
         str(src),
         '-lMobileGestalt',

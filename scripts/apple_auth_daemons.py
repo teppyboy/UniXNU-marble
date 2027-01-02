@@ -6,6 +6,7 @@ Apple CDN slices are fetched at runtime by the daemons, never at build time.
 """
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -256,9 +257,14 @@ def ensure_unicorn_archive(cache_dir: Path, sdk: str) -> tuple[Path, Path]:
     lib_path = cache_dir / 'libunicorn_all.a'
     inc_dir = cache_dir / 'include'
     arch_marker = cache_dir / 'unicorn-arch.txt'
+    commit_marker = cache_dir / 'unicorn-commit.txt'
+    patch_hash = hashlib.sha256(inspect.getsource(patch_unicorn_ios_wx).encode()).hexdigest()
+    patch_marker = cache_dir / 'unicorn-patch.sha256'
     if (lib_path.is_file() and (inc_dir / 'unicorn/unicorn.h').is_file()
             and (inc_dir / 'unicorn/x86.h').is_file() and arch_marker.is_file()
-            and arch_marker.read_text(encoding='utf-8').strip() == UNICORN_ARCHES):
+            and arch_marker.read_text(encoding='utf-8').strip() == UNICORN_ARCHES
+            and commit_marker.is_file() and commit_marker.read_text(encoding='utf-8').strip()
+            and patch_marker.is_file() and patch_marker.read_text(encoding='utf-8').strip() == patch_hash):
         print(f'Using cached Unicorn archive: {lib_path}')
         return lib_path, inc_dir
 
@@ -313,6 +319,7 @@ def ensure_unicorn_archive(cache_dir: Path, sdk: str) -> tuple[Path, Path]:
         shutil.move(str(tmp_lib), str(lib_path))
         arch_marker.write_text(UNICORN_ARCHES + '\n', encoding='utf-8')
         (cache_dir / 'unicorn-commit.txt').write_text(unicorn_sha + '\n', encoding='utf-8')
+        patch_marker.write_text(patch_hash + '\n', encoding='utf-8')
     return lib_path, inc_dir
 
 
