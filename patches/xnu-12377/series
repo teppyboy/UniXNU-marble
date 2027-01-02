@@ -62,3 +62,5 @@ marble-unixnu-auth-sandbox.patch
 sheng-appsync-user-trust.patch
 # fix(xnu): grant narrow MACF exceptions for scoped daemon sandbox denials
 marble-daemon-sandbox-grants.patch
+# fix(xnu): load native_marble_cellular_text_fixup() entries on xnu-12377
+marble-text-fixup-policy.patch

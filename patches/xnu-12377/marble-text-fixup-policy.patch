@@ -1,0 +1,31 @@
+Load board-supplied text fixups from native_marble_cellular_text_fixup() during
+cs_text_fixup_init() on XNU 12377 so 24C101 WirelessRadioManagerd, dasd,
+EmailDaemon, PowerlogCore, and 19.2 MHz CoreAudio/AudioToolbox clock fixups
+actually take effect (matching xnu-11417 arm64e.patch).
+
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -6289,9 +6289,22 @@ cs_text_fixup_parse(const char *arg, struct cs_text_fixup *f)
+ 	return true;
+ }
+ 
++extern const char *native_marble_cellular_text_fixup(unsigned int);
++
+ static void
+ cs_text_fixup_init(void)
+ {
++	for (unsigned int i = 0; ; i++) {
++		const char *entry = native_marble_cellular_text_fixup(i);
++		if (entry == NULL) {
++			break;
++		}
++		if (cs_text_fixup_count == CS_TEXT_FIXUP_MAX ||
++		    !cs_text_fixup_parse(entry, &cs_text_fixups[cs_text_fixup_count])) {
++			panic("Marble cellular text policy entry %u invalid", i);
++		}
++		cs_text_fixup_count++;
++	}
+ 	DTEntry chosen;
+ 	void const *table;
+ 	unsigned int size;
