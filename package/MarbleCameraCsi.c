@@ -388,6 +388,8 @@ int marble_camera_csi_start(struct marble_camera_csi *c, const struct marble_cam
 
     if (!io->read || !io->write || !io->dma_addr) return MARBLE_CSI_ERR_ARG;
     if (!cfg->ring) return MARBLE_CSI_ERR_ARG;
+    if (cfg->slot >= 4u || cfg->csiphy >= 4u || cfg->csid >= 3u || cfg->vfe >= 3u)
+        return MARBLE_CSI_ERR_ARG;
     if (cfg->width < 4u || cfg->width > 8192u || (cfg->width & 1u)) return MARBLE_CSI_ERR_DIM;
     if (cfg->height < 4u || cfg->height > 8192u || (cfg->height & 1u)) return MARBLE_CSI_ERR_DIM;
     if (cfg->lanes < 1u || cfg->lanes > 4u) return MARBLE_CSI_ERR_ARG;
@@ -399,6 +401,8 @@ int marble_camera_csi_start(struct marble_camera_csi *c, const struct marble_cam
         const uint64_t min_stride = ((uint64_t)cfg->width * 10u + 7u) / 8u;
         const uint64_t frame_bytes = (uint64_t)cfg->stride * cfg->height;
         if ((uint64_t)cfg->stride < min_stride) return MARBLE_CSI_ERR_ARG;
+        /* VFE bus stride must be 16-byte aligned (cam_vfe_bus_ver3). */
+        if ((cfg->stride & 15u) != 0u) return MARBLE_CSI_ERR_ARG;
         if (frame_bytes == 0u || frame_bytes > MARBLE_CSI_MAX_BYTES) return MARBLE_CSI_ERR_DIM;
         if (frame_bytes > (uint64_t)cfg->ring_bytes / cfg->frame_slots)
             return MARBLE_CSI_ERR_DMA;
@@ -514,6 +518,7 @@ int marble_camera_csi_stop(struct marble_camera_csi *c)
     reg_write(c, MARBLE_CSI_CSIPHY, CSIPHY_COMMON_LANE_ENABLE, 0u);
     reg_write(c, MARBLE_CSI_CSIPHY, CSIPHY_RESET_CMD, 1u);
 
+    c->has_frame = 0u;
     c->state = MARBLE_CSI_STATE_STOPPED;
     return MARBLE_CSI_OK;
 }
