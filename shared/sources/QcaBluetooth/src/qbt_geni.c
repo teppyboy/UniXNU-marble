@@ -160,8 +160,8 @@ bool qbt_geni_service(struct qbt_geni *g) {
 }
 bool qbt_geni_drained(struct qbt_geni *g) {
     if(g->tx_busy)return false;
-    /* M_GP_LENGTH keeps the finished command's byte count; it is not a pending count. */
-    return !(rd(g,G_STATUS)&G_M_ACTIVE) && !rd(g,G_TX_FIFO_STATUS);
+    /* M_GP_LENGTH keeps the finished command's byte count; mask TX_FIFO_STATUS to TX_FIFO_WC bits [27:0]. */
+    return !(rd(g,G_STATUS)&G_M_ACTIVE) && !(rd(g,G_TX_FIFO_STATUS)&0x0fffffffu);
 }
 size_t qbt_geni_write(struct qbt_geni *g,const uint8_t *bytes,size_t n) {
     if(g->state!=QBT_GENI_RUN || !bytes || !n || !qbt_geni_drained(g))return 0;

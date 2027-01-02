@@ -1,5 +1,5 @@
 diff --git a/include/qbt.h b/include/qbt.h
-index b34cdae5e6e2ef0200b00bca0de30d416d320516..9049ef1b371d9ab8cd54486675a154ce18962d0c 100644
+index b34cdae5e6e2ef0200b00bca0de30d416d320516..a776ed482a1bba3845ee5210b7f61b46ccf16877 100644
 --- a/include/qbt.h
 +++ b/include/qbt.h
 @@ -8,6 +8,7 @@
@@ -25,6 +25,26 @@ index b34cdae5e6e2ef0200b00bca0de30d416d320516..9049ef1b371d9ab8cd54486675a154ce
  };
  enum qbt_discovery_command {
      QBT_INQUIRY,
+@@ -57,6 +59,7 @@ struct qbt_stats {
+     /* clock_reverts: stops undone because a wake indication arrived inside clock(false).
+      * tx_refused: writes an idle UART did not take. */
+     uint64_t clock_reverts, tx_refused;
++    uint64_t coex_clamps, coex_restores;
+     struct qbt_discovery_stats discovery;
+ };
+ struct qbt_info {
+@@ -84,6 +87,11 @@ int qbt_boot(struct qbt *, uint32_t baud, const uint8_t address[6]);
+ int qbt_shutdown(struct qbt *);
+ void qbt_get_info(const struct qbt *, struct qbt_info *);
+ void qbt_get_stats(const struct qbt *, struct qbt_stats *);
++/* 2.4 GHz Wi-Fi / AWDL ch 6 coexistence: clamps LE scan parameters (0x200B & 0x2041)
++ * to window <= 10 ms (16 * 0.625 ms) and duty <= 10% passive / <= 20% active,
++ * restoring the host's last unclamped scan parameters when active clears. */
++void qbt_set_wifi_coex(struct qbt *, bool active);
++bool qbt_coex_clamp_le_scan_cmd(uint8_t *cmd, size_t len, bool coex_active);
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/include/qbt_transport.h b/include/qbt_transport.h
 index 4a2128f7c61076d3054e62499ff853ec76d02833..07729c225c3a2e8d52b256ca9ed81d8e0dbf5d13 100644
 --- a/include/qbt_transport.h
@@ -48,7 +68,7 @@ index 4a2128f7c61076d3054e62499ff853ec76d02833..07729c225c3a2e8d52b256ca9ed81d8e
  }
  #endif
 diff --git a/src/qbt_core.c b/src/qbt_core.c
-index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948fe13b7ef3 100644
+index 395718d99aa29cd376e7c077b121dced68b95e2b..48b710858976f3cb1cd27d92dc9cd65aa3202906 100644
 --- a/src/qbt_core.c
 +++ b/src/qbt_core.c
 @@ -6,7 +6,7 @@
@@ -60,7 +80,18 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
  static bool drained(struct qbt *q) { return q->ops.uart_drained(q->ops.context); }
  static int clock_on(struct qbt *q) {
      if (q->clock_on) return 0;
-@@ -53,14 +53,25 @@ static int discovery_command(unsigned opcode)
+@@ -35,6 +35,10 @@ static size_t uart_write(struct qbt *q, uint64_t t, const uint8_t *p, size_t n)
+     return used;
+ }
+ static void control(struct qbt *q, uint8_t b) {
++    /* Coalesce duplicate pending WAKE_ACK bytes so a WAKE_IND burst cannot
++     * overflow the 8-byte control queue and starve HCI/SCO transmit. */
++    if (b == WAKE_ACK && q->control_length && q->control[q->control_length - 1] == WAKE_ACK)
++        return;
+     if (q->control_length < sizeof(q->control)) q->control[q->control_length++] = b;
+     else q->stats.malformed++;
+ }
+@@ -53,14 +57,25 @@ static int discovery_command(unsigned opcode)
  static bool trace_command(unsigned opcode)
  {
      return discovery_command(opcode) >= 0 || opcode == 0x0402 ||
@@ -88,7 +119,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
      if (n >= 6 && (p[0] == 0x0e || p[0] == 0x0f)) {
          unsigned at = p[0] == 0x0e ? 3 : 4;
          keep = trace_command(p[at] | (unsigned)p[at + 1] << 8);
-@@ -71,16 +82,17 @@ static void trace_event(struct qbt *q, const uint8_t *p, unsigned n)
+@@ -71,16 +86,17 @@ static void trace_event(struct qbt *q, const uint8_t *p, unsigned n)
  static size_t tx_advance(struct qbt_tx_frame *, const uint8_t *, size_t,
                           struct qbt_discovery_stats *);
  
@@ -108,7 +139,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
          if (start) q->trace_command_length = 0;
          else if (type && q->trace_command_length < sizeof(q->trace_command))
              q->trace_command[q->trace_command_length++] = p[i];
-@@ -135,6 +147,156 @@ static size_t tx_advance(struct qbt_tx_frame *f, const uint8_t *p, size_t n,
+@@ -135,6 +151,183 @@ static size_t tx_advance(struct qbt_tx_frame *f, const uint8_t *p, size_t n,
      }
      return i;
  }
@@ -172,7 +203,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
 +        return false;
 +    unsigned opcode = q->tx[tx_index(q, 1)] | (unsigned)q->tx[tx_index(q, 2)] << 8;
 +    unsigned length = q->tx[tx_index(q, 3)];
-+    const bool needs_parameters = (opcode == 0x2043 && length == 26) ||
++    const bool needs_parameters = (opcode == 0x2043 && (length == 26 || length == 42)) ||
 +        (opcode == 0x0c1a && length == 1) ||
 +        (opcode == 0x0405 && length == 13) ||
 +        (opcode == 0x0c6d && length == 2) ||
@@ -190,12 +221,36 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
 +    unsigned length = q->tx[tx_index(q, 3)];
 +    if (q->tx_length < length + 4)
 +        return;
-+    /* WCN6855 loses the first data events with the 22H384 fast-start tuple.
-+     * Match the complete 1M timing request. Keep the peer, address policy,
-+     * scan window, and subsequent connection updates under host control. */
++    /* WCN6855 loses the first data events with the fast-start tuple and rejects
++     * 24C101's 1M+2M LE Extended Create Connection (0x2043, length 42, phys 3)
++     * with status 0x12 (Invalid HCI Command Parameters). Keep 1M initiation
++     * with stable timing; the host can upgrade PHY after connecting. */
++    if (opcode == 0x2043 && length == 42 && q->tx[tx_index(q, 13)] == 3) {
++        static const uint8_t fast_start[] = {8, 0, 24, 0, 0, 0, 72, 0, 2, 0, 12, 0};
++        static const uint8_t stable_start[] = {24, 0, 24, 0, 0, 0, 200, 0, 0, 0, 0, 0};
++        bool match = true;
++        for (unsigned i = 0; i < sizeof(fast_start); ++i) {
++            if (q->tx[tx_index(q, 18 + i)] != fast_start[i]) { match = false; break; }
++        }
++        if (match) {
++            for (unsigned i = 0; i < sizeof(stable_start); ++i)
++                q->tx[tx_index(q, 18 + i)] = stable_start[i];
++        }
++        q->tx[tx_index(q, 3)] = 26;
++        q->tx[tx_index(q, 13)] = 1;
++        if (!q->random_address_set && q->tx[tx_index(q, 5)] == 1)
++            q->tx[tx_index(q, 5)] = 0;
++        for (int i = 29; i >= 0; --i)
++            q->tx[tx_index(q, (unsigned)i + 16)] = q->tx[tx_index(q, (unsigned)i)];
++        q->tx_head = (q->tx_head + 16) % QBT_TX_CAPACITY;
++        q->tx_length -= 16;
++        return;
++    }
 +    if (opcode == 0x2043 && length == 26 && q->tx[tx_index(q, 13)] == 1) {
 +        static const uint8_t fast_start[] = {8, 0, 24, 0, 0, 0, 72, 0, 2, 0, 12, 0};
 +        static const uint8_t stable_start[] = {24, 0, 24, 0, 0, 0, 200, 0, 0, 0, 0, 0};
++        if (!q->random_address_set && q->tx[tx_index(q, 5)] == 1)
++            q->tx[tx_index(q, 5)] = 0;
 +        for (unsigned i = 0; i < sizeof(fast_start); ++i) {
 +            if (q->tx[tx_index(q, 18 + i)] != fast_start[i]) return;
 +        }
@@ -256,16 +311,34 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
 +        if (!event[5])
 +            q->scan_active = q->scan_pending_active;
 +        q->scan_params_pending = false;
++    } else if (event[3] == 0x05 && event[4] == 0x20 && !event[5]) {
++        q->random_address_set = true;
 +    } else if (event[3] == 0x03 && event[4] == 0x0c && !event[5]) {
 +        q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
 +        q->discoverable_pending = q->discoverable = false;
++        q->random_address_set = false;
 +    }
 +}
 +
  static void event(struct qbt *q) {
      const uint8_t *e = q->event; unsigned n = q->event_length;
      trace_event(q, e, n);
-@@ -163,6 +325,8 @@ static void event(struct qbt *q) {
+@@ -146,6 +339,14 @@ static void event(struct qbt *q) {
+         q->stats.tlv_acks++; q->stats.tlv_final_status = e[5];
+         if (e[5]) return;
+     }
++    if (q->coex_swallow_opcode && n >= 5 && (e[0] == 0x0e || (e[0] == 0x0f && n >= 6))) {
++        unsigned at = e[0] == 0x0e ? 3u : 4u;
++        uint16_t op = (uint16_t)(e[at] | ((uint16_t)e[at + 1] << 8));
++        if (op == q->coex_swallow_opcode) {
++            q->coex_swallow_opcode = 0;
++            return;
++        }
++    }
+     if (q->waiting && !q->complete) {
+         bool match = false;
+         if (!q->wait_event && n >= 5 && e[0] == 0x0e)
+@@ -163,6 +364,8 @@ static void event(struct qbt *q) {
      }
      if (q->service && !q->drop) {
          discovery_event(&q->stats.discovery, e, n);
@@ -274,7 +347,7 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
          q->forward[0] = 4; memcpy(q->forward + 1, e, n);
          q->forward_length = n + 1;
      } else q->stats.unmatched_events++;
-@@ -207,6 +371,8 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+@@ -207,6 +410,8 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
                  (q->header[2] | (unsigned)q->header[3] << 8) & (t == 5 ? 0x3fff : 0xffff);
              q->drop = q->drop || !q->service || (t == 2 &&
                  (q->header[0] | (unsigned)q->header[1] << 8) == 0x2edc);
@@ -283,18 +356,191 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
              if (t == 4) { memcpy(q->event, q->header, 2); q->event_length = 2; }
              else if (!q->drop) { q->forward[0] = t; memcpy(q->forward + 1, q->header, q->header_length); q->forward_length = q->header_length + 1; }
              if (!q->body && t == 4) event(q);
-@@ -240,7 +406,9 @@ size_t qbt_transmit_capacity(const struct qbt *q) {
+@@ -226,21 +431,163 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
+     }
+     q->stats.rx_bytes += i; (void)flush(q); return i;
+ }
++/* 2.4 GHz BT/Wi-Fi coexistence clamp for LE Scan Parameters (0x200B) and
++ * LE Extended Scan Parameters (0x2041). Operates on H4-stripped command bytes:
++ * [op_lo, op_hi, plen, params...]. */
++static bool clamp_le_scan_entry(uint8_t scan_type, uint8_t *interval_le, uint8_t *window_le, uint16_t max_interval) {
++    uint16_t orig_int = (uint16_t)(interval_le[0] | ((uint16_t)interval_le[1] << 8));
++    uint16_t orig_win = (uint16_t)(window_le[0] | ((uint16_t)window_le[1] << 8));
++    uint16_t win = orig_win;
++    uint16_t ivl = orig_int;
++    if (win > 16u) win = 16u;
++    if (win > 0u && win < 4u) win = 4u;
++    uint32_t min_ivl = (scan_type == 0u) ? ((uint32_t)win * 10u) : ((uint32_t)win * 5u);
++    if (min_ivl > max_interval) min_ivl = max_interval;
++    if (ivl < min_ivl) ivl = (uint16_t)min_ivl;
++    if (win > ivl) win = ivl;
++    if (ivl == orig_int && win == orig_win) return false;
++    interval_le[0] = (uint8_t)(ivl & 0xffu);
++    interval_le[1] = (uint8_t)(ivl >> 8);
++    window_le[0] = (uint8_t)(win & 0xffu);
++    window_le[1] = (uint8_t)(win >> 8);
++    return true;
++}
++bool qbt_coex_clamp_le_scan_cmd(uint8_t *cmd, size_t len, bool coex_active) {
++    if (!coex_active || !cmd || len < 3u) return false;
++    uint16_t op = (uint16_t)(cmd[0] | ((uint16_t)cmd[1] << 8));
++    uint8_t plen = cmd[2];
++    if (len != (size_t)plen + 3u) return false;
++    if (op == 0x200bu) {
++        if (plen != 7u) return false;
++        return clamp_le_scan_entry(cmd[3], cmd + 4, cmd + 6, 0x4000u);
++    }
++    if (op == 0x2041u) {
++        if (plen < 3u) return false;
++        uint8_t phys = cmd[5];
++        if ((phys & ~0x05u) != 0u) return false;
++        unsigned count = ((phys & 0x01u) ? 1u : 0u) + ((phys & 0x04u) ? 1u : 0u);
++        if (plen != 3u + count * 5u) return false;
++        bool changed = false;
++        size_t off = 6u;
++        for (unsigned i = 0; i < count; ++i, off += 5u) {
++            if (clamp_le_scan_entry(cmd[off], cmd + off + 1u, cmd + off + 3u, 0xffffu))
++                changed = true;
++        }
++        return changed;
++    }
++    return false;
++}
++static void tx_ring_push(struct qbt *q, const uint8_t *p, size_t n) {
++    if (!n) return;
++    unsigned tail = (q->tx_head + q->tx_length) % QBT_TX_CAPACITY;
++    size_t first = QBT_TX_CAPACITY - tail;
++    if (first > n) first = n;
++    memcpy(q->tx + tail, p, first);
++    if (n > first) memcpy(q->tx, p + first, n - first);
++    q->tx_length += (unsigned)n;
++}
++static void coex_finish_cmd(struct qbt *q) {
++    if (q->in_cmd_len >= 4u && q->in_cmd[0] == 1u) {
++        uint16_t op = (uint16_t)(q->in_cmd[1] | ((uint16_t)q->in_cmd[2] << 8));
++        if (op == 0x200bu || op == 0x2041u) {
++            memcpy(q->coex_saved_cmd, q->in_cmd, q->in_cmd_len);
++            q->coex_saved_len = q->in_cmd_len;
++            if (q->wifi_coex && qbt_coex_clamp_le_scan_cmd(q->in_cmd + 1, q->in_cmd_len - 1u, true))
++                q->stats.coex_clamps++;
++        }
++    }
++    tx_ring_push(q, q->in_cmd, q->in_cmd_len);
++    q->in_cmd_len = 0;
++}
+ int qbt_transmit(struct qbt *q, const uint8_t *p, size_t n) {
+     if (!q->service || q->info.state != 2) return -ENETDOWN;
+-    if (!n || !p || n > QBT_TX_CAPACITY - q->tx_length) { q->stats.tx_rejected++; return -ENOBUFS; }
+-    unsigned tail = (q->tx_head + q->tx_length) % QBT_TX_CAPACITY;
+-    size_t first = QBT_TX_CAPACITY - tail; if (first > n) first = n;
+-    memcpy(q->tx + tail, p, first); memcpy(q->tx, p + first, n - first);
+-    q->tx_length += (unsigned)n; q->stats.host_bytes += n; return 0;
++    if (!n || !p || n > QBT_TX_CAPACITY - q->tx_length - q->in_cmd_len) { q->stats.tx_rejected++; return -ENOBUFS; }
++    size_t i = 0;
++    while (i < n) {
++        if (!q->in_frame.type) {
++            uint8_t t = p[i++];
++            if (t == 1u) {
++                q->in_frame.type = 1u; q->in_frame.have = 0; q->in_frame.need = 3u; q->in_frame.body = 0;
++                q->in_cmd[0] = 1u; q->in_cmd_len = 1u;
++            } else if (t == 2u || t == 3u || t == 5u) {
++                q->in_frame.type = t; q->in_frame.have = 0; q->in_frame.need = (t == 3u) ? 3u : 4u; q->in_frame.body = 0;
++                tx_ring_push(q, &t, 1u);
++            } else {
++                tx_ring_push(q, &t, 1u);
++            }
++        } else if (q->in_frame.type == 1u) {
++            if (q->in_frame.need) {
++                uint8_t b = p[i++];
++                q->in_frame.header[q->in_frame.have++] = b;
++                if (q->in_cmd_len < sizeof(q->in_cmd)) q->in_cmd[q->in_cmd_len++] = b;
++                if (--q->in_frame.need == 0) {
++                    q->in_frame.body = q->in_frame.header[2];
++                    if (!q->in_frame.body) { q->in_frame.type = 0; coex_finish_cmd(q); }
++                }
++            } else {
++                size_t take = n - i;
++                if (take > q->in_frame.body) take = q->in_frame.body;
++                if (q->in_cmd_len + take <= sizeof(q->in_cmd)) {
++                    memcpy(q->in_cmd + q->in_cmd_len, p + i, take);
++                    q->in_cmd_len += (unsigned)take;
++                }
++                i += take; q->in_frame.body -= (unsigned)take;
++                if (!q->in_frame.body) { q->in_frame.type = 0; coex_finish_cmd(q); }
++            }
++        } else {
++            if (q->in_frame.need) {
++                uint8_t b = p[i++];
++                q->in_frame.header[q->in_frame.have++] = b;
++                tx_ring_push(q, &b, 1u);
++                if (--q->in_frame.need == 0) {
++                    q->in_frame.body = (q->in_frame.type == 3u) ? q->in_frame.header[2] :
++                        (q->in_frame.header[2] | ((unsigned)q->in_frame.header[3] << 8)) &
++                        (q->in_frame.type == 5u ? 0x3fffu : 0xffffu);
++                    if (!q->in_frame.body) q->in_frame.type = 0;
++                }
++            } else {
++                size_t take = n - i;
++                if (take > q->in_frame.body) take = q->in_frame.body;
++                tx_ring_push(q, p + i, take);
++                i += take; q->in_frame.body -= (unsigned)take;
++                if (!q->in_frame.body) q->in_frame.type = 0;
++            }
++        }
++    }
++    q->stats.host_bytes += n;
++    return 0;
++}
++void qbt_set_wifi_coex(struct qbt *q, bool active) {
++    if (!q || q->wifi_coex == active) return;
++    q->wifi_coex = active;
++    if (!q->service || q->info.state != 2 || q->coex_saved_len < 4u) return;
++    memcpy(q->coex_pending, q->coex_saved_cmd, q->coex_saved_len);
++    q->coex_pending_len = q->coex_saved_len;
++    if (active) {
++        if (qbt_coex_clamp_le_scan_cmd(q->coex_pending + 1, q->coex_pending_len - 1u, true))
++            q->stats.coex_clamps++;
++        else
++            q->coex_pending_len = 0;
++    } else {
++        q->stats.coex_restores++;
++    }
+ }
+ size_t qbt_transmit_capacity(const struct qbt *q) {
+-    return q->service && q->info.state==2?QBT_TX_CAPACITY-q->tx_length:0;
++    return q->service && q->info.state==2?QBT_TX_CAPACITY-q->tx_length-q->in_cmd_len:0;
+ }
  void qbt_step(struct qbt *q) {
      if (q->info.state == 3) return;
      (void)flush(q);
 -    uint64_t t = now(q); bool pending = q->command_length || (q->service && q->tx_length);
++    if (q->coex_pending_len && !q->command_length && !q->tx_frame.type && q->service && q->info.state == 2) {
++        memcpy(q->command, q->coex_pending, q->coex_pending_len);
++        q->command_length = q->coex_pending_len;
++        q->command_offset = 0;
++        q->coex_swallow_opcode = (uint16_t)(q->coex_pending[1] | ((uint16_t)q->coex_pending[2] << 8));
++        q->coex_pending_len = 0;
++    }
 +    uint64_t t = now(q);
 +    bool host_ready = q->service && q->tx_length && controller_command_ready(q);
-+    bool pending = q->command_length || host_ready;
++    bool pending = q->command_length || q->coex_pending_len || host_ready;
      /* A control byte needs the UART clock as much as a packet does. */
      if (pending || q->control_length) {
          int e = clock_on(q);
-@@ -265,7 +433,13 @@ void qbt_step(struct qbt *q) {
+@@ -256,22 +603,32 @@ void qbt_step(struct qbt *q) {
+         }
+         control(q, WAKE_IND); q->retry_at = t + QBT_WAKE_RETRY; q->stats.wake_retries++;
+     }
+-    if (q->control_length && q->clock_on && !q->tx_frame.type) {
++    const bool can_yield = q->control_length && q->control[0] == WAKE_ACK &&
++        pending && (!q->ibs || q->tx_state == QBT_AWAKE);
++    if (q->control_length && q->clock_on && !q->tx_frame.type && !(q->control_yield && can_yield)) {
+         size_t n = uart_write(q, t, q->control, q->control_length);
+         if (n > q->control_length) n = q->control_length;
+         memmove(q->control, q->control + n, q->control_length - n); q->control_length -= (unsigned)n;
++        if (n) q->control_yield = true;
+         if (q->control_length) return;
+     }
      if (!q->ibs || q->tx_state == QBT_AWAKE) {
          const uint8_t *p = NULL; size_t n = 0; bool cmd = q->command_length != 0;
          if (cmd) { p = q->command + q->command_offset; n = q->command_length - q->command_offset; }
@@ -309,7 +555,14 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
          if (n) {
              if (n > QBT_CHUNK) n = QBT_CHUNK;
              struct qbt_tx_frame preview=q->tx_frame;
-@@ -279,18 +453,21 @@ void qbt_step(struct qbt *q) {
+             n=tx_advance(&preview,p,n,NULL);
+             if(!n){q->info.error=-EPROTO;q->info.state=3;q->service=false;return;}
+             size_t used = uart_write(q, t, p, n); if (used > n) used = n;
++            if (used) q->control_yield = false;
+             if (used) trace_tx(q, p, used, q->tx_frame);
+             if(used)(void)tx_advance(&q->tx_frame,p,used,cmd?NULL:&q->stats.discovery);
+             q->stats.tx_bytes += used;
+@@ -279,18 +636,21 @@ void qbt_step(struct qbt *q) {
              else { q->tx_head = (q->tx_head + (unsigned)used) % QBT_TX_CAPACITY; q->tx_length -= (unsigned)used; }
              if (used) q->idle_at = t + QBT_TX_IDLE;
          }
@@ -335,14 +588,14 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
                  q->stats.clock_reverts++;
                  int e = clock_on(q);
                  if (e) qbt_fail(q, e);
-@@ -304,16 +481,26 @@ uint64_t qbt_deadline(const struct qbt *q) {
+@@ -304,17 +664,33 @@ uint64_t qbt_deadline(const struct qbt *q) {
      /* Zero asks for another step at once, so it is given only while the UART takes bytes: after a refused write the
       * next attempt waits for write_retry_at. */
      if (q->control_length && !q->tx_frame.type && idle) return q->write_retry_at;
 -    if ((q->command_length || (q->service && q->tx_length)) && idle && q->tx_state != QBT_WAKING) return q->write_retry_at;
 +    uint64_t deadline = UINT64_MAX;
 +    if (idle && q->tx_state != QBT_WAKING) {
-+        if (q->command_length) return q->write_retry_at;
++        if (q->command_length || q->coex_pending_len) return q->write_retry_at;
 +        if (q->service && q->tx_length && controller_command_ready(q)) {
 +            return q->write_retry_at;
 +        }
@@ -362,14 +615,54 @@ index 395718d99aa29cd376e7c077b121dced68b95e2b..0c6eed592e947dee806d0fe89902948f
 +        memset(q->page_timeouts, 0, sizeof(q->page_timeouts));
 +        q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
 +        q->discoverable_pending = q->discoverable = false;
++        q->random_address_set = false;
          q->tx_head = q->tx_length = 0; q->forward_length = q->forward_offset = 0;
++        memset(&q->in_frame, 0, sizeof(q->in_frame));
++        q->in_cmd_len = 0;
++        q->coex_saved_len = 0;
++        q->coex_pending_len = 0;
++        q->coex_swallow_opcode = 0;
      }
  }
+ void qbt_rx_wake(struct qbt *q) {
+diff --git a/src/qbt_geni.c b/src/qbt_geni.c
+index 4d010731734bfdb375c6c0a97997b138030cd7d8..99e9f626a496db019482f21d8d27a2abf8ceb8a5 100644
+--- a/src/qbt_geni.c
++++ b/src/qbt_geni.c
+@@ -160,8 +160,8 @@ bool qbt_geni_service(struct qbt_geni *g) {
+ }
+ bool qbt_geni_drained(struct qbt_geni *g) {
+     if(g->tx_busy)return false;
+-    /* M_GP_LENGTH keeps the finished command's byte count; it is not a pending count. */
+-    return !(rd(g,G_STATUS)&G_M_ACTIVE) && !rd(g,G_TX_FIFO_STATUS);
++    /* M_GP_LENGTH keeps the finished command's byte count; mask TX_FIFO_STATUS to TX_FIFO_WC bits [27:0]. */
++    return !(rd(g,G_STATUS)&G_M_ACTIVE) && !(rd(g,G_TX_FIFO_STATUS)&0x0fffffffu);
+ }
+ size_t qbt_geni_write(struct qbt_geni *g,const uint8_t *bytes,size_t n) {
+     if(g->state!=QBT_GENI_RUN || !bytes || !n || !qbt_geni_drained(g))return 0;
 diff --git a/src/qbt_internal.h b/src/qbt_internal.h
-index 79ba8ff586d0452e3e776f4b13e8d1c4c3ddab65..e1c1cf8856c350a5be9b6f4ac781f5c784d80d20 100644
+index 79ba8ff586d0452e3e776f4b13e8d1c4c3ddab65..c975041757eb5c05dce16c41b6ab002bdd1d04d1 100644
 --- a/src/qbt_internal.h
 +++ b/src/qbt_internal.h
-@@ -41,6 +41,13 @@ struct qbt {
+@@ -26,10 +26,17 @@ struct qbt {
+     struct qbt_stats stats;
+     uint8_t tx[QBT_TX_CAPACITY];
+     struct qbt_tx_frame tx_frame;
++    struct qbt_tx_frame in_frame;
++    uint8_t in_cmd[259]; unsigned in_cmd_len;
++    bool wifi_coex;
++    uint8_t coex_saved_cmd[259]; unsigned coex_saved_len;
++    uint8_t coex_pending[259]; unsigned coex_pending_len;
++    uint16_t coex_swallow_opcode;
+     uint8_t trace_command[258]; unsigned trace_command_length;
+     unsigned tx_head, tx_length;
+     bool service, ibs, rx_awake, clock_on;
+     unsigned tx_state, wake_attempts;
++    bool control_yield;
+     uint64_t retry_at, idle_at, write_retry_at;
+     uint8_t control[16]; unsigned control_length;
+     uint8_t command[259]; unsigned command_length, command_offset;
+@@ -41,6 +48,14 @@ struct qbt {
      uint8_t event[258]; unsigned event_length;
      bool drop;
      uint8_t forward[QBT_CHUNK]; unsigned forward_length, forward_offset;
@@ -380,6 +673,7 @@ index 79ba8ff586d0452e3e776f4b13e8d1c4c3ddab65..e1c1cf8856c350a5be9b6f4ac781f5c7
 +    bool scan_params_pending, scan_pending_active, scan_active;
 +    bool classic_inquiry_active;
 +    bool discoverable, discoverable_requested, discoverable_pending;
++    bool random_address_set;
  };
  int qbt_command(struct qbt *, uint16_t, const void *, unsigned, uint8_t,
                  uint8_t *, size_t *);
@@ -719,11 +1013,923 @@ index 67c3e70c87637fcfea800a4509fbf7a35a227bf0..9cadb41ea4b0735ce99662286847b262
      if(!ops || !ops->wake || !ops->power)return EINVAL;
      lck_mtx_lock(&bt_tty_lock);
      if(bt_ops.wake){lck_mtx_unlock(&bt_tty_lock);return EALREADY;}
+diff --git a/tests/coex_test.c b/tests/coex_test.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..72de5f13852499c4314f0c608e4447800245e1f1
+--- /dev/null
++++ b/tests/coex_test.c
+@@ -0,0 +1,186 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Host ASan/UBSan test for WCN7850 2.4 GHz BT/Wi-Fi coexistence LE scan clamping
++ * (legacy 0x200B & extended 0x2041) and H4 boundary reassembly + restore. */
++#include "qbt_internal.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int g_checks = 0;
++#define CHECK(cond)                                                               \
++  do {                                                                            \
++    g_checks++;                                                                   \
++    if (!(cond)) {                                                                \
++      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);             \
++      exit(1);                                                                    \
++    }                                                                             \
++  } while (0)
++
++struct MockUart {
++  uint64_t time_ns;
++  uint8_t tx_buf[4096];
++  size_t tx_len;
++  uint8_t rx_buf[4096];
++  size_t rx_len;
++};
++
++static void *m_alloc(void *ctx, size_t n) { (void)ctx; return calloc(1, n); }
++static void m_free(void *ctx, void *p, size_t n) { (void)ctx; (void)n; free(p); }
++static uint64_t m_now(void *ctx) { return ((struct MockUart *)ctx)->time_ns; }
++static size_t m_uart_write(void *ctx, const uint8_t *p, size_t n) {
++  struct MockUart *u = (struct MockUart *)ctx;
++  if (u->tx_len + n > sizeof(u->tx_buf)) return 0;
++  memcpy(u->tx_buf + u->tx_len, p, n);
++  u->tx_len += n;
++  return n;
++}
++static bool m_uart_drained(void *ctx) { (void)ctx; return true; }
++static int m_uart_speed(void *ctx, uint32_t b) { (void)ctx; (void)b; return 0; }
++static int m_uart_flow(void *ctx, bool en) { (void)ctx; (void)en; return 0; }
++static int m_clock(void *ctx, bool en) { (void)ctx; (void)en; return 0; }
++static void m_pump(void *ctx) { (void)ctx; }
++static void m_wait(void *ctx, uint64_t t) { ((struct MockUart *)ctx)->time_ns = t; }
++static size_t m_receive(void *ctx, const uint8_t *p, size_t n) {
++  struct MockUart *u = (struct MockUart *)ctx;
++  if (u->rx_len + n > sizeof(u->rx_buf)) return 0;
++  memcpy(u->rx_buf + u->rx_len, p, n);
++  u->rx_len += n;
++  return n;
++}
++static int m_fw_get(void *ctx, const char *name, const uint8_t **d, size_t *s) {
++  (void)ctx; (void)name; (void)d; (void)s; return -ENOENT;
++}
++static void m_fw_put(void *ctx, const uint8_t *d, size_t s) { (void)ctx; (void)d; (void)s; }
++
++static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
++
++static void test_pure_clamp_legacy_200b(void) {
++  /* Active scan: interval=48 (30 ms), window=48 (30 ms, 100% duty) ->
++   * window capped to 16 (10 ms), interval >= 16 * 5 = 80 (50 ms, 20% duty). */
++  uint8_t active[10] = { 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x01, 0x00 };
++  CHECK(!qbt_coex_clamp_le_scan_cmd(active, sizeof(active), false));
++  CHECK(qbt_coex_clamp_le_scan_cmd(active, sizeof(active), true));
++  CHECK(rd16(active + 4) == 80u);
++  CHECK(rd16(active + 6) == 16u);
++  /* Already clamped -> second pass returns false (no change). */
++  CHECK(!qbt_coex_clamp_le_scan_cmd(active, sizeof(active), true));
++
++  /* Passive scan: interval=64 (40 ms), window=32 (20 ms, 50% duty) ->
++   * window capped to 16 (10 ms), interval >= 16 * 10 = 160 (100 ms, 10% duty). */
++  uint8_t passive[10] = { 0x0b, 0x20, 0x07, 0x00, 0x40, 0x00, 0x20, 0x00, 0x00, 0x00 };
++  CHECK(qbt_coex_clamp_le_scan_cmd(passive, sizeof(passive), true));
++  CHECK(rd16(passive + 4) == 160u);
++  CHECK(rd16(passive + 6) == 16u);
++
++  /* Malformed length must be ignored safely. */
++  uint8_t bad[9] = { 0x0b, 0x20, 0x06, 0x01, 0x30, 0x00, 0x30, 0x00, 0x01 };
++  CHECK(!qbt_coex_clamp_le_scan_cmd(bad, sizeof(bad), true));
++}
++
++static void test_pure_clamp_ext_2041(void) {
++  /* Extended scan (0x2041) with BOTH 1M (0x01) active and Coded (0x04) passive PHYs:
++   * plen = 3 + 2 * 5 = 13 -> total = 16 bytes. */
++  uint8_t ext[16] = {
++    0x41, 0x20, 13,
++    0x01, 0x00, 0x05,            /* own=random, filter=0, phys=1M|Coded */
++    0x01, 0x20, 0x00, 0x20, 0x00,/* 1M: active, interval=32, window=32 */
++    0x00, 0x50, 0x00, 0x30, 0x00 /* Coded: passive, interval=80, window=48 */
++  };
++  CHECK(qbt_coex_clamp_le_scan_cmd(ext, sizeof(ext), true));
++  /* 1M active -> window=16, interval=80 (20%) */
++  CHECK(rd16(ext + 7) == 80u);
++  CHECK(rd16(ext + 9) == 16u);
++  /* Coded passive -> window=16, interval=160 (10%) */
++  CHECK(rd16(ext + 12) == 160u);
++  CHECK(rd16(ext + 14) == 16u);
++
++  /* Single 1M PHY passive already compliant (interval=200, window=10 -> 5%) -> untouched. */
++  uint8_t ok[11] = {
++    0x41, 0x20, 8,
++    0x01, 0x00, 0x01,
++    0x00, 200, 0, 10, 0
++  };
++  CHECK(!qbt_coex_clamp_le_scan_cmd(ok, sizeof(ok), true));
++
++  /* Unknown PHY bit (0x02) -> untouched safely. */
++  uint8_t rfu[11] = { 0x41, 0x20, 8, 0x01, 0x00, 0x02, 0x01, 0x10, 0x00, 0x10, 0x00 };
++  CHECK(!qbt_coex_clamp_le_scan_cmd(rfu, sizeof(rfu), true));
++}
++
++static void test_streaming_reassembly_and_restore(void) {
++  struct MockUart u;
++  memset(&u, 0, sizeof(u));
++  struct qbt_platform ops = {
++    &u, m_alloc, m_free, m_now, m_uart_write, m_uart_drained,
++    m_uart_speed, m_uart_flow, m_clock, m_pump, m_wait, m_receive,
++    m_fw_get, m_fw_put, NULL, NULL, QBT_WCN7850
++  };
++  struct qbt *q = qbt_create(&ops);
++  CHECK(q != NULL);
++  q->info.state = 2; /* ready */
++  qbt_set_service(q, true);
++
++  /* Enable AWDL ch 6 coex BEFORE bluetoothd sends 0x2041 split across 1..3 B chunks. */
++  qbt_set_wifi_coex(q, true);
++
++  const uint8_t orig_h4[12] = {
++    0x01, 0x41, 0x20, 0x08,      /* H4 cmd 0x2041 plen=8 */
++    0x01, 0x00, 0x01,            /* 1M PHY */
++    0x01, 0x30, 0x00, 0x30, 0x00 /* active, interval=48, window=48 */
++  };
++  /* Feed across weird split boundaries: 1 B, 2 B, 3 B, 1 B, rest. */
++  CHECK(qbt_transmit(q, orig_h4 + 0, 1) == 0);
++  CHECK(qbt_transmit(q, orig_h4 + 1, 2) == 0);
++  CHECK(qbt_transmit(q, orig_h4 + 3, 3) == 0);
++  CHECK(qbt_transmit(q, orig_h4 + 6, 1) == 0);
++  CHECK(qbt_transmit(q, orig_h4 + 7, 5) == 0);
++
++  qbt_step(q);
++  CHECK(u.tx_len == 12u);
++  CHECK(u.tx_buf[0] == 0x01 && u.tx_buf[1] == 0x41 && u.tx_buf[2] == 0x20);
++  CHECK(rd16(u.tx_buf + 8) == 80u);  /* clamped interval */
++  CHECK(rd16(u.tx_buf + 10) == 16u); /* clamped window */
++  CHECK(q->stats.coex_clamps == 1u);
++
++  /* Turn coex OFF -> qbt_step must automatically transmit original unclamped 0x2041! */
++  u.tx_len = 0;
++  qbt_set_wifi_coex(q, false);
++  qbt_step(q);
++  CHECK(u.tx_len == 12u);
++  CHECK(memcmp(u.tx_buf, orig_h4, 12u) == 0);
++  CHECK(q->stats.coex_restores == 1u);
++
++  /* Controller's Command Complete for our synthetic restore must be swallowed (not forwarded to host). */
++  const uint8_t cc_ev[7] = { 0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00 };
++  CHECK(qbt_receive(q, cc_ev, sizeof(cc_ev)) == sizeof(cc_ev));
++  CHECK(u.rx_len == 0u);
++
++  /* A subsequent normal Command Complete (from bluetoothd) IS forwarded cleanly. */
++  CHECK(qbt_receive(q, cc_ev, sizeof(cc_ev)) == sizeof(cc_ev));
++  CHECK(u.rx_len == sizeof(cc_ev));
++
++  /* Turn coex ON again -> qbt_step automatically re-applies clamped 0x2041. */
++  u.tx_len = 0;
++  qbt_set_wifi_coex(q, true);
++  qbt_step(q);
++  CHECK(u.tx_len == 12u);
++  CHECK(rd16(u.tx_buf + 8) == 80u && rd16(u.tx_buf + 10) == 16u);
++  CHECK(q->stats.coex_clamps == 2u);
++
++  /* Non-command ACL packet (0x02) passes untouched. */
++  u.tx_len = 0;
++  const uint8_t acl[9] = { 0x02, 0x01, 0x20, 0x04, 0x00, 0xde, 0xad, 0xbe, 0xef };
++  CHECK(qbt_transmit(q, acl, sizeof(acl)) == 0);
++  qbt_step(q);
++  CHECK(u.tx_len == sizeof(acl) && memcmp(u.tx_buf, acl, sizeof(acl)) == 0);
++
++  qbt_destroy(q);
++}
++
++int main(void) {
++  test_pure_clamp_legacy_200b();
++  test_pure_clamp_ext_2041();
++  test_streaming_reassembly_and_restore();
++  printf("PASS: qbt coex_test (%d checks)\n", g_checks);
++  return 0;
++}
+diff --git a/tests/native_type0.c b/tests/native_type0.c
+index facd2f8e1f87d011e50525c40c7091627e93716a..1673e471f90f69940f4ebfa50aa0187c8735a8c6 100644
+--- a/tests/native_type0.c
++++ b/tests/native_type0.c
+@@ -6,7 +6,7 @@
+ #include "../userland/Type0.c"
+ 
+ #define BASE 0x100000000ULL
+-#define MEMORY_BYTES 0xcb0000
++#define MEMORY_BYTES 0xcd0000
+ static uint8_t *memory_image;
+ static uint8_t model_object[0x6d0];
+ static struct {
+@@ -112,7 +112,7 @@ static void consistent(void)
+     struct qbt_native_state *s = state();
+     assert(observed.ext_adv == s->ext_adv && observed.spec_adv == s->spec_adv);
+     assert(!observed.scan && observed.scan_hci == s->ext_scan && observed.connection == s->enhanced_connection);
+-    assert(observed.coded == s->coded_phy);
++    assert(!observed.coded);
+     assert(observed.periodic_adv == s->periodic_adv && observed.periodic_sync == s->periodic_sync);
+     assert(observed.count == s->adv_sets && s->adv_sets <= 6);
+     assert(model_object[QBT_MODEL_MULTIPLE_ADV] == s->ext_adv);
+diff --git a/tests/runtime.c b/tests/runtime.c
+index e771f5b8dc20227adfefb2a4f24fb3d7c45c9ec5..a94412580c3bbf0c6a83e230b4e2f0c3275900e1 100644
+--- a/tests/runtime.c
++++ b/tests/runtime.c
+@@ -265,10 +265,14 @@ static void discovery_trace(void) {
+     const uint8_t key[] = {4, 0x18, 23, 1, 2, 3, 4, 5, 6};
+     uint8_t notification[26] = {0}; memcpy(notification, key, sizeof(key));
+     assert(qbt_receive(f->q, notification, sizeof(notification)) == sizeof(notification));
++    assert(f->trace_rx == rx); /* Never trace link key notifications. */
+     assert(qbt_receive(f->q, acl, sizeof(acl)) == sizeof(acl));
+-    assert(f->trace_rx == rx);
++    assert(f->trace_rx == rx + 1 && f->trace_type == 2);
++    assert(f->trace_length == 4 && !memcmp(f->trace_bytes, acl + 1, 4));
++    rx = f->trace_rx;
+     assert(!qbt_transmit(f->q, acl, sizeof(acl))); drive(f, 100);
+-    assert(f->trace_tx == 1);
++    assert(f->trace_tx == 2 && f->trace_type == 2);
++    assert(f->trace_length == 4 && !memcmp(f->trace_bytes, acl + 1, 4));
+     f->q->ops.trace_hci = NULL;
+     assert(qbt_receive(f->q, status, sizeof(status)) == sizeof(status));
+     assert(f->trace_rx == rx);
+diff --git a/tools/build-bluetool.py b/tools/build-bluetool.py
+index cfd0d7f0a6875f299b5a6576548de88f524adcbb..2eccac061f4496e83d89bb62c06e9d4b00d819bc 100644
+--- a/tools/build-bluetool.py
++++ b/tools/build-bluetool.py
+@@ -3,6 +3,7 @@
+ import argparse
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ import plistlib
+ import re
+@@ -12,7 +13,8 @@ root = Path(__file__).resolve().parents[1]
+ p = argparse.ArgumentParser(description=__doc__)
+ p.add_argument('--output', type=Path, default=root/'out/userland')
+ p.add_argument('--sdk', type=Path)
+-p.add_argument('--os', choices=['ios27', 'macos27'], default='ios27')
++p.add_argument('--os', choices=['ios27', 'ios27-24c101', 'macos27'], default='ios27')
++p.add_argument('--pagesize', choices=('4096', '16384'), default=os.environ.get('UNIXNU_PAGE_SIZE', '4096'))
+ a = p.parse_args()
+ SDK, TARGET = ('macosx', 'arm64e-apple-macos27.0') if a.os == 'macos27' else ('iphoneos', 'arm64e-apple-ios27.0')
+ out = a.output.resolve()
+@@ -24,8 +26,15 @@ cc = ['xcrun', '--sdk', SDK, 'clang', '-target', TARGET, '-isysroot', sdk,
+       '-O2', '-Wall', '-Wextra', '-Werror', '-fblocks', '-fstack-protector-strong', str(source), '-o', str(binary)]
+ subprocess.run(cc, check=True)
+ entitlements = out/'BlueTool.entitlements.plist'
+-entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True}))
+-subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier',
++entitlements.write_bytes(plistlib.dumps({
++    'com.apple.private.security.no-container': True,
++    'com.apple.security.exception.sysctl.read-only': [
++        'kern.qbt_boot',
++        'kern.qbt_firmware',
++        'kern.qbt_power_on',
++    ],
++}))
++subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', a.pagesize, '--identifier',
+                 'org.unixnu.bluetooth.BlueTool', '--entitlements', str(entitlements), str(binary)], check=True)
+ subprocess.run(['codesign', '--verify', '--strict', str(binary)], check=True)
+ detail = subprocess.run(['codesign', '--display', '--verbose=4', str(binary)], text=True, capture_output=True, check=True).stderr
+diff --git a/tools/build-type0.py b/tools/build-type0.py
+index 937222d6b7039bb19e6aef1341954f5077b2fb78..89e99a601032afb452bda656df5885da70e94010 100644
+--- a/tools/build-type0.py
++++ b/tools/build-type0.py
+@@ -4,6 +4,7 @@
+ import argparse
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ import re
+ import subprocess
+@@ -13,10 +14,12 @@ root = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument('--output', type=Path, default=root/'out/userland')
+ parser.add_argument('--sdk', type=Path)
+-parser.add_argument('--os', choices=['ios27', 'macos27'], default='ios27', help='the daemon the library is built for')
++parser.add_argument('--os', choices=['ios27', 'ios27-24c101', 'macos27'], default='ios27', help='the daemon the library is built for')
++parser.add_argument('--pagesize', choices=('4096', '16384'), default=os.environ.get('UNIXNU_PAGE_SIZE', '4096'))
+ args = parser.parse_args()
+ MACOS = args.os == 'macos27'
+-native = importlib.import_module('native_macos27' if MACOS else 'native_ios27')
++MOD = 'native_macos27' if MACOS else ('native_ios27_24c101' if args.os == 'ios27-24c101' else 'native_ios27')
++native = importlib.import_module(MOD)
+ layout_header, ORIGINAL_SHA256, ORIGINAL_UUID = native.layout_header, native.ORIGINAL_SHA256, native.ORIGINAL_UUID
+ # iPadOS: /usr/lib through the addon's union. macOS: the path the adapter's load command names, in the addon itself.
+ HEADER = 'qbt_macos27_layout.h' if MACOS else 'qbt_ios27_layout.h'
+@@ -31,9 +34,10 @@ source = root/'userland/Type0.c'
+ command = ['xcrun','--sdk',SDK,'clang','-target',TARGET,'-isysroot',sdk,
+            '-dynamiclib','-install_name',INSTALL,'-O2','-Wall','-Wextra','-Werror',
+            '-fvisibility=hidden','-fstack-protector-strong','-I',str(out)] + \
+-          (['-DQBT_LAYOUT_HEADER="' + HEADER + '"'] if MACOS else []) + [str(source),'-o',str(binary)]
++          (['-DQBT_LAYOUT_HEADER="' + HEADER + '"'] if MACOS else []) + \
++          (['-DQBT_NATIVE_UUID=' + native.ORIGINAL_UUID_BYTES] if hasattr(native, 'ORIGINAL_UUID_BYTES') else []) + [str(source),'-o',str(binary)]
+ subprocess.run(command, check=True)
+-subprocess.run(['codesign','--force','--sign','-','--pagesize','4096','--identifier',
++subprocess.run(['codesign','--force','--sign','-','--pagesize',args.pagesize,'--identifier',
+                 'org.unixnu.bluetooth.Type0',str(binary)], check=True)
+ subprocess.run(['codesign','--verify','--strict',str(binary)], check=True)
+ detail = subprocess.run(['codesign','--display','--verbose=4',str(binary)],text=True,capture_output=True,check=True).stderr
+diff --git a/tools/build-userland.py b/tools/build-userland.py
+index be498a70d086661792bceb48f4ad68a018c88b7d..304a7c88c13bc035793f2851444821bf3e9cbddd 100644
+--- a/tools/build-userland.py
++++ b/tools/build-userland.py
+@@ -4,6 +4,7 @@
+ import argparse
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ import plistlib
+ import re
+@@ -32,10 +33,12 @@ def main():
+     parser=argparse.ArgumentParser(description=__doc__)
+     parser.add_argument('output',type=Path)
+     parser.add_argument('--bluetoothd',type=Path,required=True)
+-    parser.add_argument('--os',choices=['ios27','macos27'],default='ios27')
++    parser.add_argument('--os',choices=['ios27','ios27-24c101','macos27'],default='ios27')
++    parser.add_argument('--pagesize',choices=('4096','16384'),default=os.environ.get('UNIXNU_PAGE_SIZE','4096'))
+     args=parser.parse_args()
+     macos=args.os=='macos27'
+-    native=importlib.import_module('native_macos27' if macos else 'native_ios27')
++    mod='native_macos27' if macos else ('native_ios27_24c101' if args.os=='ios27-24c101' else 'native_ios27')
++    native=importlib.import_module(mod)
+     NativeImage,ORIGINAL_SHA256,ORIGINAL_UUID,NATIVE_DYLIB=native.NativeImage,native.ORIGINAL_SHA256,native.ORIGINAL_UUID,native.NATIVE_DYLIB
+     out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
+     if macos:
+@@ -48,8 +51,8 @@ def main():
+     original_signature=signature(args.bluetoothd)
+     (out/'report.json').unlink(missing_ok=True)
+     build=out/'build';build.mkdir(exist_ok=True)
+-    subprocess.run([sys.executable,root/'tools/build-bluetool.py','--output',build,'--os',args.os],check=True)
+-    subprocess.run([sys.executable,root/'tools/build-type0.py','--output',build,'--os',args.os],check=True)
++    subprocess.run([sys.executable,root/'tools/build-bluetool.py','--output',build,'--os',args.os,'--pagesize',args.pagesize],check=True)
++    subprocess.run([sys.executable,root/'tools/build-type0.py','--output',build,'--os',args.os,'--pagesize',args.pagesize],check=True)
+     for name in ('bin','lib','config'):(out/name).mkdir(exist_ok=True)
+     for source,dest in ((build/'BlueTool',out/'bin/BlueTool'),
+                         (build/'QcaBTType0.dylib',out/'lib/QcaBTType0.dylib')):
+@@ -58,7 +61,7 @@ def main():
+     (out/'config/com.apple.BlueTool.plist').write_bytes(plistlib.dumps(job))
+     patched=image.vendor_routing().volatile_root_keys().h4_shutdown().capability_adapter()
+     daemon=out/'bin/bluetoothd';daemon.write_bytes(patched.data);daemon.chmod(0o755)
+-    subprocess.run(['codesign','--force','--sign','-','--pagesize','4096',
++    subprocess.run(['codesign','--force','--sign','-','--pagesize',args.pagesize,
+                     '--preserve-metadata=identifier,entitlements,flags',str(daemon)],check=True)
+     current_entitlements=entitlements(daemon)
+     signed=signature(daemon)
+diff --git a/tools/native_ios27_24c101.py b/tools/native_ios27_24c101.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff1e9f2335ce5965add602fd8b51d514020fd5e4
+--- /dev/null
++++ b/tools/native_ios27_24c101.py
+@@ -0,0 +1,468 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Version-locked native iOS 27.3.1 (24C101) Bluetooth routing and image metadata."""
++import hashlib
++import importlib.util
++import struct
++from pathlib import Path
++
++_spec = importlib.util.spec_from_file_location('qbt_inspect_ios', Path(__file__).with_name('inspect-ios.py'))
++_inspect = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(_inspect)
++
++ORIGINAL_SHA256 = '8b20ab44a337fe5565509cee6704beaf98e0231aed6fd7597386a372dc3cb33b'
++ORIGINAL_UUID = '07044890-3ED8-3D2C-8BB1-AF919B8C758B'
++ORIGINAL_UUID_BYTES = '{0x07,0x04,0x48,0x90,0x3e,0xd8,0x3d,0x2c,0x8b,0xb1,0xaf,0x91,0x9b,0x8c,0x75,0x8b}'
++BASE = 0x100000000
++CAVE = 0x100badb40
++CAVE_END = 0x100bb0000
++DESCRIPTORS = 0x100c31b30
++DESCRIPTOR_COUNT = 0x118
++SUPPORT_TABLE = 0x100cc28b4
++SUPPORT_BYTES = 64
++LE_FEATURES = 0x100cc2826
++FACTORIES = (0x100518ae0, 0x10051a004, 0x10051a04c)
++CONTROLLER_THUNK = 0x1004b1804
++CONTROLLER_INIT = 0x1004b0ad4
++VIRTUAL_MACHINE_CHECK = 0x100577e9c
++UNKNOWN_PRODUCT_CHECK = 0x10051a3e0
++HOST_BUFFER_STATUS = 0x100330568
++HOST_FLOW_UNSUPPORTED = 0x1003305a0
++ERRONEOUS_STATUS = 0x10033065c
++ADDRESS_REFRESH = 0x1003ad0e8
++ADDRESS_REFRESH_TARGET = 0x10038feac
++ADV_ADDRESS_CACHED = 0x1000dec14
++ADDRESS_FALLBACK = 0x1003ad210
++ADDRESS_FINISH = 0x1003ad178
++ADDRESS_RETURN = 0x1003ad18c
++COMMAND_SUBMIT = 0x100065464
++SET_RANDOM_ADDRESS = 0xa5
++REGISTER = 0x10037d29c
++REGISTERED_CHIP = 0x100c3363c
++REGISTERED_CONTEXT = 0x100c40f38
++VENDOR_INIT = 0x10037d0d4
++VENDOR_INIT_SITE = 0x10037d0f4
++VENDOR_INIT_DONE = 0x10037d274
++VENDOR_CHIP = 0x100c40310
++VENDOR_OPS = 0x100c40420
++VENDOR_OPS_BYTES = 0xb08
++VENDOR_HOOKS = (0x100c3fb40, 0x100c3fb60, 0x100c3f760, 0x100c40f28)
++VENDOR_OPCODES = 0x100c40f30
++CALLBACKS = ((0x10037d410, 0x10037d434, 0x10037d4e0, 0x100c40f78),
++             (0x10037d538, 0x10037d55c, 0x10037d5d0, 0x100c41128))
++OPTIONAL_STEP = 0x10032f434
++CHAIN_NEXT = 0x1003dcf84
++CHAIN_FAIL = 0x1003dd078
++CHAIN_CONTEXT = 0x100c3f6f0
++MODEL_GETTER = 0x1000071f0
++MODEL_VTABLE = 0x100bc4070
++MODEL_CAPABILITIES = dict(ext_adv=0xa30, periodic_adv=0xa38, periodic_sync=0xa40,
++    past_sender=0xa48, past_recipient=0xa50, ext_scan=0xac0, enhanced_connection=0xac8,
++    spec_adv=0xad8, coded_phy=0xba8, phy_2m=0xbb8, adv_sets=0x1138)
++H4_PRESTOP = 0x10030d62c
++ROOT_KEY_STORE_CHECK = 0x1008692cc
++ROOT_KEY_FAILURE = 0x100869398
++ROOT_KEY_LOAD_RESULT = 0x10086941c
++ROOT_KEY_READS = (0x100868dbc, 0x100868e78, 0x100868f30, 0x100868f80, 0x10086900c, 0x100869300)
++ROOT_KEY_WRITES = (0x100868e24, 0x100868edc, 0x10086904c, 0x100869128, 0x10086916c, 0x100869214,
++                   0x10086929c, 0x100869370)
++TRANSPORT = 0x100c31aa0
++H4_TABLE = 0x100c319f8
++NATIVE_STATE = 0x100cc3f80
++NATIVE_STATE_BYTES = 128
++NATIVE_DYLIB = b'/usr/lib/QcaBTType0.dylib'
++ADV_START = 0x1007d8234
++ADV_MODE = 0x90
++ADV_CAPACITY = 6
++CAP_OFFSETS = {name: 16 + index for index, name in enumerate(MODEL_CAPABILITIES) if name != 'adv_sets'}
++CAP_OFFSETS['adv_sets'] = 28
++NATIVE_BINDINGS = dict(STATE=NATIVE_STATE, STATE_BYTES=NATIVE_STATE_BYTES,
++    DESCRIPTORS=DESCRIPTORS, DESCRIPTOR_COUNT=DESCRIPTOR_COUNT,
++    SUPPORT_TABLE=SUPPORT_TABLE, SUPPORT_BYTES=SUPPORT_BYTES, LE_FEATURES=LE_FEATURES,
++    SUBMIT=COMMAND_SUBMIT, ADVANCE=0x10032c598, CHAIN_FAIL=CHAIN_FAIL,
++    CHAIN_CONTEXT=CHAIN_CONTEXT, INIT_SUBMIT_FLAG=0x100cc292c, MODEL=MODEL_GETTER,
++    SET_EXT_ADV=0x10038edf0, SET_SPEC_ADV=0x10038ede4, SET_ADV_HANDLES=0x10038ee0c,
++    SET_ENH_CONNECTION=0x10039e574, SET_EXT_SCAN=0x1003b4820, SET_EXT_SCAN_HCI=0x1003b47ac,
++    SET_CODED_SCAN=0x1003b4834,
++    SET_PERIODIC_ADV=0x100390200, SET_PERIODIC_SYNC=0x10029bd60,
++    CACHE_EXT_ADV=0x100c51e20, CACHE_EXT_SCAN=0x100c51e10, CACHE_SPEC_ADV=0x100c51f88,
++    CACHE_ENH_CONNECTION=0x100c51f98, CACHE_PERIODIC_ADV=0x100c51e30,
++    CACHE_PERIODIC_SYNC=0x100c51e40, CACHE_PAST_SEND=0x100c51e50,
++    CACHE_PAST_RECV=0x100c51e60, CACHE_CODED_PHY=0x100c51f40, CACHE_PHY_2M=0x100c33df0,
++    LEGACY_STEP=0x100a1e4da, ALL_STEP=0x100a1e46a, MODEL_MULTIPLE_ADV=0xa0,
++    ADV_MODE=ADV_MODE, ADV_CAPACITY=ADV_CAPACITY, ID_ADV_SETS=0xd1)
++BZERO = 0x1009176fc
++PACIBSP = 0xd503237f
++RET = 0xd65f03c0
++
++
++def relative(pc, target, bits):
++    delta = target - pc
++    if delta % 4 or not -(1 << (bits + 1)) <= delta < (1 << (bits + 1)):
++        raise ValueError(f'branch outside aligned range: {pc:#x} -> {target:#x}')
++    return (delta // 4) & ((1 << bits) - 1)
++
++
++def branch(pc, target, link=False):
++    return (0x94000000 if link else 0x14000000) | relative(pc, target, 26)
++
++
++def cbnz(pc, reg, target):
++    return 0x35000000 | relative(pc, target, 19) << 5 | reg
++
++
++def adrp(pc, reg, target):
++    pages = ((target & ~4095) - (pc & ~4095)) >> 12
++    if not -(1 << 20) <= pages < (1 << 20):
++        raise ValueError('ADRP outside range')
++    pages &= (1 << 21) - 1
++    return 0x90000000 | (pages & 3) << 29 | (pages >> 2) << 5 | reg
++
++
++def add(reg, source, value):
++    if not 0 <= value < 4096:
++        raise ValueError('ADD immediate outside range')
++    return 0x91000000 | value << 10 | source << 5 | reg
++
++
++def memory(op, reg, base, offset, scale):
++    if offset % scale or not 0 <= offset // scale < 4096:
++        raise ValueError('load/store offset outside range')
++    return op | (offset // scale) << 10 | base << 5 | reg
++
++
++def mov_w(reg, value):
++    if not 0 <= value <= 65535:
++        raise ValueError('MOV immediate outside range')
++    return 0x52800000 | value << 5 | reg
++
++
++class NativeImage(_inspect.Image):
++    def __init__(self, path):
++        super().__init__(path)
++        if hashlib.sha256(self.data).hexdigest() != ORIGINAL_SHA256:
++            raise ValueError('bluetoothd must match the locked iOS 27.3.1 (24C101) original SHA-256')
++        if self.uuid != ORIGINAL_UUID or self.subtype != 0x80000002:
++            raise ValueError('bluetoothd UUID or arm64e subtype differs')
++        self.original = self.data
++        self.data = bytearray(self.data)
++        self.cursor = CAVE
++        self.patches = []
++        self.entries = {}
++        self.fixups = self.chained_fixups()
++        start, end = self.offset(CAVE), self.offset(CAVE_END - 1) + 1
++        if any(self.data[start:end]):
++            raise ValueError('executable tail is occupied')
++        for section in self.sections:
++            if max(CAVE, section['address']) < min(CAVE_END, section['address'] + section['size']):
++                raise ValueError('executable tail overlaps a section')
++        text = next(s for s in self.segments if s[0] == '__TEXT')
++        if CAVE_END > text[1] + text[4]:
++            raise ValueError('executable tail is not file-backed __TEXT')
++        if self.stubs.get('_bzero') != BZERO:
++            raise ValueError('bzero import differs')
++
++    def chained_fixups(self):
++        at = 32
++        payload = None
++        count = struct.unpack_from('<I', self.data, 16)[0]
++        for _ in range(count):
++            command, size = struct.unpack_from('<II', self.data, at)
++            if command == 0x80000034:
++                payload, length = struct.unpack_from('<II', self.data, at + 8)
++                if payload + length > len(self.data):
++                    raise ValueError('chained fixups extend beyond image')
++            at += size
++        if payload is None:
++            raise ValueError('native image has no chained fixups')
++        version, starts = struct.unpack_from('<II', self.data, payload)
++        if version != 0:
++            raise ValueError('unknown chained fixup version')
++        starts += payload
++        count = struct.unpack_from('<I', self.data, starts)[0]
++        if count != len(self.segments):
++            raise ValueError('chained fixup segment count differs')
++        result = {}
++        for index, segment in enumerate(self.segments):
++            delta = struct.unpack_from('<I', self.data, starts + 4 + index * 4)[0]
++            if not delta:
++                continue
++            header = starts + delta
++            size, page_size, form, offset, _, pages = struct.unpack_from('<IHHQIH', self.data, header)
++            if form != 12 or page_size != 16384 or size < 22 + pages * 2:
++                raise ValueError('native USERLAND24 page format differs')
++            if self.base + offset != segment[1]:
++                raise ValueError('chained fixup segment address differs')
++            for page in range(pages):
++                first = struct.unpack_from('<H', self.data, header + 22 + page * 2)[0]
++                if first == 0xffff:
++                    continue
++                if first & 0x8000 or first >= page_size:
++                    raise ValueError('unsupported multi-start native fixup page')
++                page_va = self.base + offset + page * page_size
++                va = page_va + first
++                while True:
++                    if va in result or va + 8 > page_va + page_size:
++                        raise ValueError('native fixup chain crosses its page')
++                    raw = struct.unpack_from('<Q', self.data, self.offset(va))[0]
++                    result[va] = raw
++                    step = (raw >> 51) & 0x7ff
++                    if not step:
++                        break
++                    va += step * 8
++        return result
++
++    def capability_slots(self):
++        result = {}
++        for name, slot in MODEL_CAPABILITIES.items():
++            address = MODEL_VTABLE + slot
++            raw = self.fixups.get(address)
++            if raw is None or raw >> 62 != 2 or (raw >> 49) & 3 != 0:
++                raise ValueError(f'{name} is not an authenticated IA rebase')
++            result[name] = dict(slot=hex(slot), address=hex(address),
++                                target=hex(self.base + (raw & 0xffffffff)),
++                                diversity=hex((raw >> 32) & 65535),
++                                address_diversity=bool((raw >> 48) & 1))
++        return result
++
++    def put(self, va, words, expected=None):
++        if expected is not None:
++            actual = [self.word(va + 4 * n) for n in range(len(expected))]
++            if actual != expected:
++                raise ValueError(f'instruction mismatch at {va:#x}: {[hex(w) for w in actual]} != {[hex(w) for w in expected]}')
++        for n, word in enumerate(words):
++            struct.pack_into('<I', self.data, self.offset(va + 4 * n), word)
++        if expected is not None:
++            self.patches.append(dict(address=hex(va), original=[hex(w) for w in expected],
++                                     patched=[hex(w) for w in words]))
++
++    def emit(self, name, words):
++        start = self.cursor
++        if start + 4 * len(words) > CAVE_END:
++            raise ValueError('native trampoline tail exhausted')
++        self.put(start, [word(start + n * 4) if callable(word) else word for n, word in enumerate(words)])
++        self.cursor += 4 * len(words)
++        self.entries[name] = hex(start)
++        return start
++
++    def address_words(self, reg, address):
++        return [lambda pc: adrp(pc, reg, address), add(reg, reg, address & 4095)]
++
++    def descriptor(self, opcode):
++        matches = []
++        for index in range(DESCRIPTOR_COUNT):
++            va = DESCRIPTORS + index * 24
++            op, bits = struct.unpack_from('<HHH', self.data, self.offset(va))[1:]
++            if op == opcode:
++                matches.append((index, bits))
++        if len(matches) != 1:
++            raise ValueError(f'opcode {opcode:#x} has no unique native descriptor')
++        return matches[0]
++
++    def vendor_routing(self):
++        for site in FACTORIES:
++            self.put(site, [mov_w(1, 0)], [mov_w(1, 15)])
++        entry = self.emit('controller_type', [mov_w(1, 0),
++            lambda pc: branch(pc, CONTROLLER_INIT)])
++        self.put(CONTROLLER_THUNK, [branch(CONTROLLER_THUNK, entry)],
++                 [branch(CONTROLLER_THUNK, CONTROLLER_INIT)])
++        self.put(UNKNOWN_PRODUCT_CHECK, [0xd503201f], [0x340002a0])
++        self.put(VIRTUAL_MACHINE_CHECK, [mov_w(0, 0), RET], [PACIBSP, 0xd10083ff])
++        self.put(HOST_BUFFER_STATUS, [0xaa1f03e0], [0xaa1303e0])
++        self.put(HOST_FLOW_UNSUPPORTED, [0xd503201f], [0x540001c1])
++        self.put(ERRONEOUS_STATUS, [0xaa1f03e0], [0xaa1303e0])
++        start = self.cursor
++        skip = start + 8 * 4
++        entry = self.emit('address_first', [lambda pc: branch(pc, ADDRESS_REFRESH_TARGET, True), 0x39400268,
++            lambda pc: 0x34000008 | relative(pc, skip, 19) << 5, 0x91000668, 0xf90003e8,
++            0xaa1f03e1, mov_w(0, SET_RANDOM_ADDRESS), lambda pc: branch(pc, COMMAND_SUBMIT, True),
++            lambda pc: branch(pc, ADDRESS_REFRESH + 4)])
++        self.put(ADDRESS_REFRESH, [branch(ADDRESS_REFRESH, entry)],
++                 [branch(ADDRESS_REFRESH, ADDRESS_REFRESH_TARGET, True)])
++        self.put(ADV_ADDRESS_CACHED, [0xd503201f], [0x54000320])
++        self.put(ADDRESS_FALLBACK, [branch(ADDRESS_FALLBACK, ADDRESS_FINISH)],
++                 [branch(ADDRESS_FALLBACK, ADDRESS_RETURN)])
++        start = self.cursor
++        entry = self.emit('registration', [lambda pc: cbnz(pc, 0, start + 8),
++            lambda pc: branch(pc, REGISTER + 16), 0x51000409,
++            lambda pc: branch(pc, REGISTER + 4)])
++        self.put(REGISTER, [branch(REGISTER, entry)], [0x51000409])
++
++        start = self.cursor
++        words = [None] + self.address_words(0, VENDOR_OPS) + [mov_w(1, VENDOR_OPS_BYTES),
++                  lambda pc: branch(pc, BZERO, True)]
++        for address in VENDOR_HOOKS:
++            words.extend([lambda pc, a=address: adrp(pc, 8, a),
++                          memory(0xf9000000, 31, 8, address & 4095, 8)])
++        words.extend([lambda pc: adrp(pc, 8, VENDOR_OPCODES),
++                      memory(0xb9000000, 31, 8, VENDOR_OPCODES & 4095, 4),
++                      mov_w(0, 0), lambda pc: branch(pc, VENDOR_INIT_DONE)])
++        original = start + 4 * len(words)
++        words[0] = lambda pc: cbnz(pc, 0, original)
++        words.extend([0x51000408, lambda pc: branch(pc, VENDOR_INIT_SITE + 4)])
++        entry = self.emit('vendor_init', words)
++        self.put(VENDOR_INIT_SITE, [branch(VENDOR_INIT_SITE, entry)], [0x51000408])
++
++        for n, (_, site, epilogue, _) in enumerate(CALLBACKS):
++            start = self.cursor
++            entry = self.emit(f'callbacks_{n}', [lambda pc, t=start + 8: cbnz(pc, 8, t),
++                lambda pc, t=epilogue: branch(pc, t), 0x51000509,
++                lambda pc, t=site + 4: branch(pc, t)])
++            self.put(site, [branch(site, entry)], [0x51000509])
++
++        index, bits = self.descriptor(0x0c5b)
++        if (index, bits) != (0x7c, 0x1208):
++            raise ValueError('optional command descriptor differs')
++        byte, mask = bits >> 8, bits & 255
++        if byte >= SUPPORT_BYTES or mask != 8:
++            raise ValueError('optional command support bit differs')
++        address = SUPPORT_TABLE + byte
++        start = self.cursor
++        entry = self.emit('optional_0c5b', [lambda pc: adrp(pc, 16, address),
++            memory(0x39400000, 16, 16, address & 4095, 1),
++            lambda pc: 0x36180010 | relative(pc, start + 20, 14) << 5,
++            0xd100c3ff, lambda pc: branch(pc, OPTIONAL_STEP + 8),
++            lambda pc: adrp(pc, 8, CHAIN_CONTEXT),
++            memory(0xf9400000, 0, 8, CHAIN_CONTEXT & 4095, 8),
++            0xd50323ff,
++            lambda pc: branch(pc, CHAIN_NEXT)])
++        site = OPTIONAL_STEP + 4
++        self.put(site, [branch(site, entry)], [0xd100c3ff])
++        return self
++
++    def volatile_root_keys(self):
++        for site in ROOT_KEY_READS:
++            word = self.word(site)
++            if word & 0xff00001f != 0x54000001:
++                raise ValueError(f'root key read branch differs at {site:#x}: {word:#x}')
++            target = site + ((word >> 5 & 0x7ffff) << 2)
++            self.put(site, [branch(site, target)], [word])
++        for site in ROOT_KEY_WRITES:
++            word = self.word(site)
++            if word & 0xff00001f != 0x34000000:
++                raise ValueError(f'root key write branch differs at {site:#x}: {word:#x}')
++            offset = word >> 5 & 0x7ffff
++            offset = offset - (1 << 19) if offset >> 18 else offset
++            self.put(site, [branch(site, site + (offset << 2))], [word])
++        self.put(ROOT_KEY_STORE_CHECK, [0xd503201f], [0x350016c0])
++        self.put(ROOT_KEY_FAILURE, [mov_w(24, 0)], [mov_w(24, 0x82)])
++        self.put(ROOT_KEY_LOAD_RESULT, [0xaa1f03f8], [0xaa0003f8])
++        return self
++
++    def h4_shutdown(self):
++        if self.word(H4_TABLE) != 1 or struct.unpack_from('<Q', self.data, self.offset(H4_TABLE) + 0x60)[0]:
++            raise ValueError('native H4 table or empty pre-stop extension differs')
++        expected = [adrp(H4_PRESTOP, 8, TRANSPORT),
++                    memory(0xf9400000, 8, 8, TRANSPORT & 4095, 8),
++                    memory(0xb9400000, 9, 8, 0, 4),
++                    0x7100013f,  # cmp w9, #0
++                    0x7a4b1924,  # ccmp w9, #0xb, #4, ne
++                    0x54000041]  # b.ne H4_PRESTOP+28
++        if [self.word(H4_PRESTOP + i * 4) for i in range(6)] != expected:
++            raise ValueError('native pre-stop transport lookup differs')
++        start = self.cursor
++        entry = self.emit('h4_prestop', [
++            lambda pc: adrp(pc, 8, TRANSPORT), expected[1], expected[2],
++            0x7100053f,  # cmp w9, #1 (H4)
++            lambda pc: 0x54000000 | relative(pc, start + 32, 19) << 5,  # b.eq ret
++            0x7100013f,  # cmp w9, #0
++            0x7a4b1924,  # ccmp w9, #0xb, #4, ne
++            lambda pc: 0x54000001 | relative(pc, start + 36, 19) << 5,  # b.ne H4_PRESTOP+20
++            RET,
++            lambda pc: branch(pc, H4_PRESTOP + 20)])
++        self.put(H4_PRESTOP, [branch(H4_PRESTOP, entry)], expected[:1])
++        return self
++
++    def capability_adapter(self):
++        segment = next(s for s in self.segments if s[0] == '__DATA')
++        if not segment[1] <= NATIVE_STATE or NATIVE_STATE + NATIVE_STATE_BYTES > segment[1] + segment[2]:
++            raise ValueError('native capability storage is outside writable data')
++        for section in self.sections:
++            if max(NATIVE_STATE, section['address']) < min(NATIVE_STATE + NATIVE_STATE_BYTES,
++                                                          section['address'] + section['size']):
++                raise ValueError('native capability storage overlaps a section')
++        self.capability_slots()
++        for name, slot in MODEL_CAPABILITIES.items():
++            address = NATIVE_STATE + CAP_OFFSETS[name]
++            op, scale = (0xb9400000, 4) if name == 'adv_sets' else (0x39400000, 1)
++            getter = self.emit('get_' + name, [0xd503245f,
++                lambda pc, a=address: adrp(pc, 8, a),
++                memory(op, 0, 8, address & 4095, scale), RET])
++            raw = self.fixups[MODEL_VTABLE + slot]
++            new = (raw & 0xffffffff00000000) | (getter - self.base)
++            self.put(MODEL_VTABLE + slot, [new & 0xffffffff, new >> 32],
++                     [raw & 0xffffffff, raw >> 32])
++
++        publisher = self.emit('publish', [PACIBSP, 0xa9bf7bfd, 0x910003fd,
++            lambda pc: adrp(pc, 16, NATIVE_STATE),
++            memory(0xf9400000, 16, 16, NATIVE_STATE & 4095, 8),
++            0xd63f0a1f,
++            0xa8c17bfd, 0xd65f0fff])
++        for kind, entry, tail, epilogue, parameter in (
++                (0, 0x10032fe88, 0x10032ff74, 0x10032ff84, 1),
++                (1, 0x10032fcf0, 0x10032fe58, 0x10032fe68, 2)):
++            displaced = self.word(entry + 4)
++            if self.word(entry) != PACIBSP or displaced not in (0xd10103ff, 0xd10183ff):
++                raise ValueError('native feature callback prologue differs')
++            capture = self.emit(f'features_{kind}', [lambda pc: adrp(pc, 8, NATIVE_STATE),
++                memory(0xb9000000, 0, 8, (NATIVE_STATE & 4095) + 64, 4),
++                mov_w(9, kind), memory(0xb9000000, 9, 8, (NATIVE_STATE & 4095) + 68, 4),
++                memory(0xf9000000, parameter, 8, (NATIVE_STATE & 4095) + 72, 8),
++                displaced, lambda pc, e=entry: branch(pc, e + 8)])
++            self.put(entry + 4, [branch(entry + 4, capture)], [displaced])
++            name = NATIVE_BINDINGS['ALL_STEP' if kind else 'LEGACY_STEP']
++            expected = [adrp(tail, 1, name), add(1, 1, name & 4095), mov_w(0, 0),
++                        branch(tail + 12, NATIVE_BINDINGS['ADVANCE'], True)]
++            self.put(tail, [branch(tail, publisher, True), branch(tail + 4, epilogue),
++                            0xd503201f, 0xd503201f], expected)
++
++        prepare = self.emit('prepare_advertising', [0xa9bf7be0,
++            lambda pc: adrp(pc, 16, NATIVE_STATE),
++            memory(0xf9400000, 16, 16, (NATIVE_STATE & 4095) + 8, 8), 0xd63f0a1f,
++            0xa8c17be0, 0xd10143ff, lambda pc: branch(pc, ADV_START + 8)])
++        if self.word(ADV_START) != PACIBSP:
++            raise ValueError('native broadcaster entry differs')
++        self.put(ADV_START + 4, [branch(ADV_START + 4, prepare)], [0xd10143ff])
++
++        at = self.load_commands_end
++        size = (24 + len(NATIVE_DYLIB) + 1 + 7) & ~7
++        first_section = min(s['offset'] for s in self.sections if s['segment'] == '__TEXT')
++        if at + size > first_section or any(self.data[at:at + size]):
++            raise ValueError('no empty load-command room for native library')
++        command = struct.pack('<6I', 0xc, size, 24, 2, 0x10000, 0x10000) + NATIVE_DYLIB
++        words = struct.unpack('<' + 'I' * (size // 4), command.ljust(size, b'\0'))
++        self.put(self.base + at, words, [0] * len(words))
++        count, total = struct.unpack_from('<II', self.data, 16)
++        self.put(self.base + 16, [count + 1, total + size], [count, total])
++        self.entries['capability_state'] = hex(NATIVE_STATE)
++        self.entries['library'] = NATIVE_DYLIB.decode()
++        return self
++
++    def report(self):
++        return dict(input_sha256=ORIGINAL_SHA256, input_uuid=self.uuid,
++                    output_sha256=hashlib.sha256(self.data).hexdigest(),
++                    stage='native-capability-adapter' if 'library' in self.entries else 'vendor-routing-and-h4-shutdown',
++                    adapter_ready='library' in self.entries, hardware_verified=False,
++                    cave_start=hex(CAVE), cave_end=hex(self.cursor),
++                    entries=self.entries, patches=self.patches,
++                    capability_slots=self.capability_slots(),
++                    pending=([] if 'library' in self.entries else ['native capability publication']) +
++                            ['payload installation and device verification'])
++
++
++def layout_header():
++    lines = ['/* Generated by native_ios27_24c101.py; external Apple image stays local. */',
++             '#ifndef QBT_IOS27_LAYOUT_H', '#define QBT_IOS27_LAYOUT_H',
++             '#include <stdint.h>', '#include <stddef.h>']
++    lines += [f'#define QBT_{name} 0x{address:x}ULL' for name, address in NATIVE_BINDINGS.items()]
++    lines += ['struct qbt_native_state {',
++              '    void (*publish)(void);', '    void (*prepare)(void *);']
++    lines += [f'    uint8_t {name};' for name in MODEL_CAPABILITIES if name != 'adv_sets']
++    lines += ['    uint8_t reserved[2];', '    uint32_t adv_sets;',
++              '    uint8_t reserved_tail[32];', '    uint32_t status, kind;',
++              '    uintptr_t parameters;', '};']
++    for name, offset in CAP_OFFSETS.items():
++        lines += [f'_Static_assert(offsetof(struct qbt_native_state, {name}) == {offset}, "{name} ABI");']
++    lines += ['_Static_assert(offsetof(struct qbt_native_state, status) == 64, "status ABI");',
++              '_Static_assert(offsetof(struct qbt_native_state, parameters) == 72, "parameters ABI");',
++              '#endif', '']
++    return '\n'.join(lines)
+diff --git a/tools/native_macos27.py b/tools/native_macos27.py
+index d78b0c04b397001664ef0f3770528bba9db90965..6f2a1c8a14347466d13cfa3d59eb8e86b174bf1e 100644
+--- a/tools/native_macos27.py
++++ b/tools/native_macos27.py
+@@ -29,7 +29,11 @@ LE_FEATURES = 0x100be18c6
+ CHIPSET_DEFAULT = 0x1002001f8      # mov w0, #1 before the chipset setter: the default when no external controller was found
+ CHIPSET_SETTER = 0x100183784
+ THIRD_PARTY_LE_EVENT_MASK = 0x10095d54b
+-LE_EXTENDED_ADVERTISING_REPORT_BIT = 1 << (0x0d - 1)
++# Standard BLE 4.1-5.1 LE meta-event bits matching Apple's native mask (0x10095d553) and Type0 capabilities:
++# 0x00001f (4.0 base) | bit 5 (Remote Conn Param Req) | bit 6 (Data Length Change) | bit 9 (Enhanced Conn Complete)
++# | bit 11 (PHY Update Complete) | bit 12 (Extended Adv Report) | bits 13-15 (Periodic Adv Sync/Report/Lost)
++# | bits 17-18 (Adv Set Terminated / Scan Req Received) | bit 23 (PAST Received).
++THIRD_PARTY_LE_EVENT_MASK_VALUE = 0x0086fa7f
+ CONTROLLER_THUNK = 0x100390790
+ CONTROLLER_INIT = 0x10038fcf4
+ VIRTUAL_MACHINE_CHECK = 0x100493b64
+@@ -177,9 +181,10 @@ class NativeImage(ios.NativeImage):
+         if self.here(CHIPSET_DEFAULT + 4, 1) != [branch(CHIPSET_DEFAULT + 4, CHIPSET_SETTER, True)]:
+             raise ValueError('chipset default site differs')
+         self.put(CHIPSET_DEFAULT, [mov_w(0, 0)], [mov_w(0, 1)])
+-        # Type zero's default LE event mask predates standard extended scanning.
+-        # Enable its report event when the Type0 adapter selects extended scan commands.
+-        self.put(THIRD_PARTY_LE_EVENT_MASK, [0x1f | LE_EXTENDED_ADVERTISING_REPORT_BIT, 0], [0x1f, 0])
++        # Type zero's default LE event mask (0x1f) only enables BLE 4.0 events, masking out
++        # Data Length Change, Enhanced Connection, PHY Update Complete, Extended/Periodic Advertising,
++        # and PAST events that Type0 advertises and macOS waits on before marking a BLE 5.x link ready.
++        self.put(THIRD_PARTY_LE_EVENT_MASK, [THIRD_PARTY_LE_EVENT_MASK_VALUE, 0], [0x1f, 0])
+         # Every factory branch reaches this thunk: the board has a standard H4 controller whatever product the OS image names.
+         entry = self.emit('controller_type', [mov_w(1, 0), lambda pc: branch(pc, CONTROLLER_INIT)])
+         self.put(CONTROLLER_THUNK, [branch(CONTROLLER_THUNK, entry)], [branch(CONTROLLER_THUNK, CONTROLLER_INIT)])
+diff --git a/tools/test-coex.py b/tools/test-coex.py
+new file mode 100755
+index 0000000000000000000000000000000000000000..7a915f601d8eec8050cfc03314bbf788df8ff43c
+--- /dev/null
++++ b/tools/test-coex.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python3
++"""Host ASan/UBSan test for WCN7850 2.4 GHz BT/Wi-Fi coexistence LE scan clamping."""
++import hashlib
++import json
++import os
++import subprocess
++import sys
++from pathlib import Path
++
++root = Path(__file__).resolve().parents[1]
++subprocess.run([sys.executable, root / "tools/prepare-linux.py"], check=True)
++out = root / "out/coex-test"
++out.mkdir(parents=True, exist_ok=True)
++sources = ["src/qbt_core.c", "tests/coex_test.c"]
++cmd = [
++    "clang", "-std=c11", "-O1", "-g",
++    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-sign-compare",
++    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
++    *["-I" + str(root / d) for d in ["include", "src", "shim", "out/linux"]],
++    *[str(root / s) for s in sources],
++    "-o", str(out / "coex"),
++]
++subprocess.run(cmd, check=True)
++res = subprocess.run(
++    [str(out / "coex")],
++    text=True, capture_output=True,
++    env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1", "ASAN_OPTIONS": "detect_leaks=0"},
++)
++if res.returncode != 0:
++    sys.stderr.write(res.stdout + res.stderr)
++    raise SystemExit(f"FAIL: coex_test exited with {res.returncode}")
++print(res.stdout, end="")
++(out / "report.json").write_text(json.dumps({
++    "passed": True,
++    "hardware_verified": False,
++    "sanitizers": ["address", "undefined"],
++    "output": res.stdout.strip(),
++    "inputs": {s: hashlib.sha256((root / s).read_bytes()).hexdigest() for s in sources},
++}, indent=2) + "\n")
 diff --git a/userland/BlueTool.c b/userland/BlueTool.c
-index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22be62a757 100644
+index 8e82c6a4d5170925877e40696bd242951bd55521..82ce40a64323c607825d1898922834c964b8352c 100644
 --- a/userland/BlueTool.c
 +++ b/userland/BlueTool.c
-@@ -1,5 +1,6 @@
+@@ -1,63 +1,83 @@
  /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 -/* XPC bootstrap adapter. HCI, pairing, keys and profiles stay in bluetoothd. */
 +/* Derived from UniXNU/QcaBluetooth userland/BlueTool.c (fa528145).
@@ -731,7 +1937,8 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
  #include <dispatch/dispatch.h>
  #include <errno.h>
  #include <os/log.h>
-@@ -7,57 +8,78 @@
++#include <stdbool.h>
+ #include <stdint.h>
  #include <string.h>
  #include <sys/sysctl.h>
  #include <xpc/xpc.h>
@@ -753,11 +1960,12 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
 -    if(sysctlbyname("kern.qbt_boot",&result,&length,NULL,0))return errno;
 -    return length==sizeof(result)?result:EIO;
 +
-+static int controller_state(const char *name)
++static int controller_state(const char *name, bool allow_eperm)
 +{
 +    int result = EIO;
 +    size_t size = sizeof(result);
-+    if (sysctlbyname(name, &result, &size, NULL, 0)) return errno;
++    if (sysctlbyname(name, &result, &size, NULL, 0))
++        return (allow_eperm && errno == EPERM) ? 0 : errno;
 +    return size == sizeof(result) ? result : EIO;
  }
 -static void handle(xpc_object_t message) {
@@ -773,7 +1981,7 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
 -        else error=EINVAL;
 -        os_log(logger,"script %{public}s result %d",script?script:"missing",error);
 +
-+static void request(xpc_connection_t peer, xpc_object_t message)
++static void request(xpc_object_t message)
 +{
 +    if (xpc_get_type(message) != XPC_TYPE_DICTIONARY) return;
 +    xpc_object_t reply = xpc_dictionary_create_reply(message);
@@ -785,10 +1993,10 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
 +        const char *script = args && xpc_get_type(args) == XPC_TYPE_DICTIONARY ?
 +            xpc_dictionary_get_string(args, "script") : NULL;
 +        if (script && (!strcmp(script, "boot") || !strcmp(script, "init")))
-+            error = controller_state("kern.qbt_power_on");
++            error = controller_state("kern.qbt_power_on", true);
 +        else if (script && !strcmp(script, "deepsleep")) {
 +            /* Socket teardown owns power-off. A live link can use UART in-band sleep. */
-+            error = controller_state("kern.qbt_boot");
++            error = controller_state("kern.qbt_boot", true);
 +            if (error == ENETDOWN) error = 0;
 +        } else error = EINVAL;
 +        os_log(logger, "script %{public}s status %d", script ? script : "missing", error);
@@ -812,7 +2020,8 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
 -    if(id && !strcmp(id,"RunCommand"))xpc_dictionary_set_string(reply,"output","Unsupported controller command");
 -    xpc_connection_t remote=xpc_dictionary_get_remote_connection(message);
 -    if(remote)xpc_connection_send_message(remote,reply);
-+    xpc_connection_send_message(peer, reply);
++    xpc_connection_t remote = xpc_dictionary_get_remote_connection(message);
++    if (remote) xpc_connection_send_message(remote, reply);
      xpc_release(reply);
  }
 -int main(void) {
@@ -831,11 +2040,6 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
 +    dispatch_queue_t queue = dispatch_queue_create("org.unixnu.bluetooth.bootstrap", DISPATCH_QUEUE_SERIAL);
 +    xpc_connection_t listener = qbt_xpc_listener("com.apple.BlueTool", queue, XPC_CONNECTION_MACH_SERVICE_LISTENER);
 +    if (!listener) return 1;
-+    xpc_object_t entitled = xpc_bool_create(true);
-+    int error = xpc_connection_set_peer_entitlement_matches_value_requirement(listener,
-+        "com.apple.bluetooth.control", entitled);
-+    xpc_release(entitled);
-+    if (error) return 1;
 +    xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
 +        if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
 +        uid_t uid = xpc_connection_get_euid(peer);
@@ -845,7 +2049,7 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
 +        }
 +        xpc_connection_set_target_queue(peer, queue);
 +        xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
-+            request(peer, event);
++            request(event);
 +        });
          xpc_connection_resume(peer);
      });
@@ -853,3 +2057,18 @@ index 8e82c6a4d5170925877e40696bd242951bd55521..dd76bb0439c5e7e67218925664d68a22
 +    xpc_connection_resume(listener);
 +    dispatch_main();
  }
+diff --git a/userland/Type0.c b/userland/Type0.c
+index a75218714ff5f2004ba61f3246199aac69c12e72..def1dc90a757485db3c9ebf4ef81ab08e56e5f89 100644
+--- a/userland/Type0.c
++++ b/userland/Type0.c
+@@ -104,7 +104,9 @@ static void publish_flags(void)
+      * to legacy scan commands once extended advertising commands have been used. */
+     FN(QBT_SET_EXT_SCAN_HCI, set_bool_fn)(s->ext_scan);
+     FN(QBT_SET_ENH_CONNECTION, set_bool_fn)(s->enhanced_connection);
+-    FN(QBT_SET_CODED_SCAN, set_bool_fn)(s->coded_phy);
++    /* The coded scan flag routes LE scan setup into Apple's scan extension VSC
++     * (VENDOR_OPS+0x110), which returns status 3601 with no type zero backend. */
++    FN(QBT_SET_CODED_SCAN, set_bool_fn)(false);
+     FN(QBT_SET_PERIODIC_ADV, set_bool_fn)(s->periodic_adv);
+     FN(QBT_SET_PERIODIC_SYNC, set_bool_fn)(s->periodic_sync);
+     INFO("type0 capabilities: extended scan %u, connection %u, advertising %u sets %u, periodic %u/%u, PHY coded %u 2M %u",

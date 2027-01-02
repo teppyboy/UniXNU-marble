@@ -26,10 +26,17 @@ struct qbt {
     struct qbt_stats stats;
     uint8_t tx[QBT_TX_CAPACITY];
     struct qbt_tx_frame tx_frame;
+    struct qbt_tx_frame in_frame;
+    uint8_t in_cmd[259]; unsigned in_cmd_len;
+    bool wifi_coex;
+    uint8_t coex_saved_cmd[259]; unsigned coex_saved_len;
+    uint8_t coex_pending[259]; unsigned coex_pending_len;
+    uint16_t coex_swallow_opcode;
     uint8_t trace_command[258]; unsigned trace_command_length;
     unsigned tx_head, tx_length;
     bool service, ibs, rx_awake, clock_on;
     unsigned tx_state, wake_attempts;
+    bool control_yield;
     uint64_t retry_at, idle_at, write_retry_at;
     uint8_t control[16]; unsigned control_length;
     uint8_t command[259]; unsigned command_length, command_offset;
@@ -48,6 +55,7 @@ struct qbt {
     bool scan_params_pending, scan_pending_active, scan_active;
     bool classic_inquiry_active;
     bool discoverable, discoverable_requested, discoverable_pending;
+    bool random_address_set;
 };
 int qbt_command(struct qbt *, uint16_t, const void *, unsigned, uint8_t,
                 uint8_t *, size_t *);

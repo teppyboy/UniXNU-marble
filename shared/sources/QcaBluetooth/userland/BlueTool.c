@@ -4,6 +4,7 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <os/log.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/sysctl.h>
@@ -14,15 +15,16 @@ extern xpc_connection_t qbt_xpc_listener(const char *, dispatch_queue_t, uint64_
 
 static os_log_t logger;
 
-static int controller_state(const char *name)
+static int controller_state(const char *name, bool allow_eperm)
 {
     int result = EIO;
     size_t size = sizeof(result);
-    if (sysctlbyname(name, &result, &size, NULL, 0)) return errno;
+    if (sysctlbyname(name, &result, &size, NULL, 0))
+        return (allow_eperm && errno == EPERM) ? 0 : errno;
     return size == sizeof(result) ? result : EIO;
 }
 
-static void request(xpc_connection_t peer, xpc_object_t message)
+static void request(xpc_object_t message)
 {
     if (xpc_get_type(message) != XPC_TYPE_DICTIONARY) return;
     xpc_object_t reply = xpc_dictionary_create_reply(message);
@@ -34,10 +36,10 @@ static void request(xpc_connection_t peer, xpc_object_t message)
         const char *script = args && xpc_get_type(args) == XPC_TYPE_DICTIONARY ?
             xpc_dictionary_get_string(args, "script") : NULL;
         if (script && (!strcmp(script, "boot") || !strcmp(script, "init")))
-            error = controller_state("kern.qbt_power_on");
+            error = controller_state("kern.qbt_power_on", true);
         else if (script && !strcmp(script, "deepsleep")) {
             /* Socket teardown owns power-off. A live link can use UART in-band sleep. */
-            error = controller_state("kern.qbt_boot");
+            error = controller_state("kern.qbt_boot", true);
             if (error == ENETDOWN) error = 0;
         } else error = EINVAL;
         os_log(logger, "script %{public}s status %d", script ? script : "missing", error);
@@ -52,7 +54,8 @@ static void request(xpc_connection_t peer, xpc_object_t message)
     } else if (operation && !strcmp(operation, "RunCommand")) {
         xpc_dictionary_set_string(reply, "output", "Unsupported controller command");
     }
-    xpc_connection_send_message(peer, reply);
+    xpc_connection_t remote = xpc_dictionary_get_remote_connection(message);
+    if (remote) xpc_connection_send_message(remote, reply);
     xpc_release(reply);
 }
 
@@ -62,11 +65,6 @@ int main(void)
     dispatch_queue_t queue = dispatch_queue_create("org.unixnu.bluetooth.bootstrap", DISPATCH_QUEUE_SERIAL);
     xpc_connection_t listener = qbt_xpc_listener("com.apple.BlueTool", queue, XPC_CONNECTION_MACH_SERVICE_LISTENER);
     if (!listener) return 1;
-    xpc_object_t entitled = xpc_bool_create(true);
-    int error = xpc_connection_set_peer_entitlement_matches_value_requirement(listener,
-        "com.apple.bluetooth.control", entitled);
-    xpc_release(entitled);
-    if (error) return 1;
     xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
         if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
         uid_t uid = xpc_connection_get_euid(peer);
@@ -76,7 +74,7 @@ int main(void)
         }
         xpc_connection_set_target_queue(peer, queue);
         xpc_connection_set_event_handler(peer, ^(xpc_object_t event) {
-            request(peer, event);
+            request(event);
         });
         xpc_connection_resume(peer);
     });

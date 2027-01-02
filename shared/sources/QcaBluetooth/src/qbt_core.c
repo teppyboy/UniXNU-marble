@@ -35,6 +35,10 @@ static size_t uart_write(struct qbt *q, uint64_t t, const uint8_t *p, size_t n) 
     return used;
 }
 static void control(struct qbt *q, uint8_t b) {
+    /* Coalesce duplicate pending WAKE_ACK bytes so a WAKE_IND burst cannot
+     * overflow the 8-byte control queue and starve HCI/SCO transmit. */
+    if (b == WAKE_ACK && q->control_length && q->control[q->control_length - 1] == WAKE_ACK)
+        return;
     if (q->control_length < sizeof(q->control)) q->control[q->control_length++] = b;
     else q->stats.malformed++;
 }
@@ -207,7 +211,7 @@ static bool controller_command_ready(const struct qbt *q)
         return false;
     unsigned opcode = q->tx[tx_index(q, 1)] | (unsigned)q->tx[tx_index(q, 2)] << 8;
     unsigned length = q->tx[tx_index(q, 3)];
-    const bool needs_parameters = (opcode == 0x2043 && length == 26) ||
+    const bool needs_parameters = (opcode == 0x2043 && (length == 26 || length == 42)) ||
         (opcode == 0x0c1a && length == 1) ||
         (opcode == 0x0405 && length == 13) ||
         (opcode == 0x0c6d && length == 2) ||
@@ -225,12 +229,36 @@ static void prepare_controller_command(struct qbt *q)
     unsigned length = q->tx[tx_index(q, 3)];
     if (q->tx_length < length + 4)
         return;
-    /* WCN6855 loses the first data events with the 22H384 fast-start tuple.
-     * Match the complete 1M timing request. Keep the peer, address policy,
-     * scan window, and subsequent connection updates under host control. */
+    /* WCN6855 loses the first data events with the fast-start tuple and rejects
+     * 24C101's 1M+2M LE Extended Create Connection (0x2043, length 42, phys 3)
+     * with status 0x12 (Invalid HCI Command Parameters). Keep 1M initiation
+     * with stable timing; the host can upgrade PHY after connecting. */
+    if (opcode == 0x2043 && length == 42 && q->tx[tx_index(q, 13)] == 3) {
+        static const uint8_t fast_start[] = {8, 0, 24, 0, 0, 0, 72, 0, 2, 0, 12, 0};
+        static const uint8_t stable_start[] = {24, 0, 24, 0, 0, 0, 200, 0, 0, 0, 0, 0};
+        bool match = true;
+        for (unsigned i = 0; i < sizeof(fast_start); ++i) {
+            if (q->tx[tx_index(q, 18 + i)] != fast_start[i]) { match = false; break; }
+        }
+        if (match) {
+            for (unsigned i = 0; i < sizeof(stable_start); ++i)
+                q->tx[tx_index(q, 18 + i)] = stable_start[i];
+        }
+        q->tx[tx_index(q, 3)] = 26;
+        q->tx[tx_index(q, 13)] = 1;
+        if (!q->random_address_set && q->tx[tx_index(q, 5)] == 1)
+            q->tx[tx_index(q, 5)] = 0;
+        for (int i = 29; i >= 0; --i)
+            q->tx[tx_index(q, (unsigned)i + 16)] = q->tx[tx_index(q, (unsigned)i)];
+        q->tx_head = (q->tx_head + 16) % QBT_TX_CAPACITY;
+        q->tx_length -= 16;
+        return;
+    }
     if (opcode == 0x2043 && length == 26 && q->tx[tx_index(q, 13)] == 1) {
         static const uint8_t fast_start[] = {8, 0, 24, 0, 0, 0, 72, 0, 2, 0, 12, 0};
         static const uint8_t stable_start[] = {24, 0, 24, 0, 0, 0, 200, 0, 0, 0, 0, 0};
+        if (!q->random_address_set && q->tx[tx_index(q, 5)] == 1)
+            q->tx[tx_index(q, 5)] = 0;
         for (unsigned i = 0; i < sizeof(fast_start); ++i) {
             if (q->tx[tx_index(q, 18 + i)] != fast_start[i]) return;
         }
@@ -291,9 +319,12 @@ static void note_scan_result(struct qbt *q, const uint8_t *event, unsigned size)
         if (!event[5])
             q->scan_active = q->scan_pending_active;
         q->scan_params_pending = false;
+    } else if (event[3] == 0x05 && event[4] == 0x20 && !event[5]) {
+        q->random_address_set = true;
     } else if (event[3] == 0x03 && event[4] == 0x0c && !event[5]) {
         q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
         q->discoverable_pending = q->discoverable = false;
+        q->random_address_set = false;
     }
 }
 
@@ -307,6 +338,14 @@ static void event(struct qbt *q) {
     if (n >= 7 && e[0] == 0x0e && e[3] == 0x00 && e[4] == 0xfc && e[6] == 0x1e) {
         q->stats.tlv_acks++; q->stats.tlv_final_status = e[5];
         if (e[5]) return;
+    }
+    if (q->coex_swallow_opcode && n >= 5 && (e[0] == 0x0e || (e[0] == 0x0f && n >= 6))) {
+        unsigned at = e[0] == 0x0e ? 3u : 4u;
+        uint16_t op = (uint16_t)(e[at] | ((uint16_t)e[at + 1] << 8));
+        if (op == q->coex_swallow_opcode) {
+            q->coex_swallow_opcode = 0;
+            return;
+        }
     }
     if (q->waiting && !q->complete) {
         bool match = false;
@@ -392,23 +431,163 @@ size_t qbt_receive(struct qbt *q, const uint8_t *data, size_t length) {
     }
     q->stats.rx_bytes += i; (void)flush(q); return i;
 }
+/* 2.4 GHz BT/Wi-Fi coexistence clamp for LE Scan Parameters (0x200B) and
+ * LE Extended Scan Parameters (0x2041). Operates on H4-stripped command bytes:
+ * [op_lo, op_hi, plen, params...]. */
+static bool clamp_le_scan_entry(uint8_t scan_type, uint8_t *interval_le, uint8_t *window_le, uint16_t max_interval) {
+    uint16_t orig_int = (uint16_t)(interval_le[0] | ((uint16_t)interval_le[1] << 8));
+    uint16_t orig_win = (uint16_t)(window_le[0] | ((uint16_t)window_le[1] << 8));
+    uint16_t win = orig_win;
+    uint16_t ivl = orig_int;
+    if (win > 16u) win = 16u;
+    if (win > 0u && win < 4u) win = 4u;
+    uint32_t min_ivl = (scan_type == 0u) ? ((uint32_t)win * 10u) : ((uint32_t)win * 5u);
+    if (min_ivl > max_interval) min_ivl = max_interval;
+    if (ivl < min_ivl) ivl = (uint16_t)min_ivl;
+    if (win > ivl) win = ivl;
+    if (ivl == orig_int && win == orig_win) return false;
+    interval_le[0] = (uint8_t)(ivl & 0xffu);
+    interval_le[1] = (uint8_t)(ivl >> 8);
+    window_le[0] = (uint8_t)(win & 0xffu);
+    window_le[1] = (uint8_t)(win >> 8);
+    return true;
+}
+bool qbt_coex_clamp_le_scan_cmd(uint8_t *cmd, size_t len, bool coex_active) {
+    if (!coex_active || !cmd || len < 3u) return false;
+    uint16_t op = (uint16_t)(cmd[0] | ((uint16_t)cmd[1] << 8));
+    uint8_t plen = cmd[2];
+    if (len != (size_t)plen + 3u) return false;
+    if (op == 0x200bu) {
+        if (plen != 7u) return false;
+        return clamp_le_scan_entry(cmd[3], cmd + 4, cmd + 6, 0x4000u);
+    }
+    if (op == 0x2041u) {
+        if (plen < 3u) return false;
+        uint8_t phys = cmd[5];
+        if ((phys & ~0x05u) != 0u) return false;
+        unsigned count = ((phys & 0x01u) ? 1u : 0u) + ((phys & 0x04u) ? 1u : 0u);
+        if (plen != 3u + count * 5u) return false;
+        bool changed = false;
+        size_t off = 6u;
+        for (unsigned i = 0; i < count; ++i, off += 5u) {
+            if (clamp_le_scan_entry(cmd[off], cmd + off + 1u, cmd + off + 3u, 0xffffu))
+                changed = true;
+        }
+        return changed;
+    }
+    return false;
+}
+static void tx_ring_push(struct qbt *q, const uint8_t *p, size_t n) {
+    if (!n) return;
+    unsigned tail = (q->tx_head + q->tx_length) % QBT_TX_CAPACITY;
+    size_t first = QBT_TX_CAPACITY - tail;
+    if (first > n) first = n;
+    memcpy(q->tx + tail, p, first);
+    if (n > first) memcpy(q->tx, p + first, n - first);
+    q->tx_length += (unsigned)n;
+}
+static void coex_finish_cmd(struct qbt *q) {
+    if (q->in_cmd_len >= 4u && q->in_cmd[0] == 1u) {
+        uint16_t op = (uint16_t)(q->in_cmd[1] | ((uint16_t)q->in_cmd[2] << 8));
+        if (op == 0x200bu || op == 0x2041u) {
+            memcpy(q->coex_saved_cmd, q->in_cmd, q->in_cmd_len);
+            q->coex_saved_len = q->in_cmd_len;
+            if (q->wifi_coex && qbt_coex_clamp_le_scan_cmd(q->in_cmd + 1, q->in_cmd_len - 1u, true))
+                q->stats.coex_clamps++;
+        }
+    }
+    tx_ring_push(q, q->in_cmd, q->in_cmd_len);
+    q->in_cmd_len = 0;
+}
 int qbt_transmit(struct qbt *q, const uint8_t *p, size_t n) {
     if (!q->service || q->info.state != 2) return -ENETDOWN;
-    if (!n || !p || n > QBT_TX_CAPACITY - q->tx_length) { q->stats.tx_rejected++; return -ENOBUFS; }
-    unsigned tail = (q->tx_head + q->tx_length) % QBT_TX_CAPACITY;
-    size_t first = QBT_TX_CAPACITY - tail; if (first > n) first = n;
-    memcpy(q->tx + tail, p, first); memcpy(q->tx, p + first, n - first);
-    q->tx_length += (unsigned)n; q->stats.host_bytes += n; return 0;
+    if (!n || !p || n > QBT_TX_CAPACITY - q->tx_length - q->in_cmd_len) { q->stats.tx_rejected++; return -ENOBUFS; }
+    size_t i = 0;
+    while (i < n) {
+        if (!q->in_frame.type) {
+            uint8_t t = p[i++];
+            if (t == 1u) {
+                q->in_frame.type = 1u; q->in_frame.have = 0; q->in_frame.need = 3u; q->in_frame.body = 0;
+                q->in_cmd[0] = 1u; q->in_cmd_len = 1u;
+            } else if (t == 2u || t == 3u || t == 5u) {
+                q->in_frame.type = t; q->in_frame.have = 0; q->in_frame.need = (t == 3u) ? 3u : 4u; q->in_frame.body = 0;
+                tx_ring_push(q, &t, 1u);
+            } else {
+                tx_ring_push(q, &t, 1u);
+            }
+        } else if (q->in_frame.type == 1u) {
+            if (q->in_frame.need) {
+                uint8_t b = p[i++];
+                q->in_frame.header[q->in_frame.have++] = b;
+                if (q->in_cmd_len < sizeof(q->in_cmd)) q->in_cmd[q->in_cmd_len++] = b;
+                if (--q->in_frame.need == 0) {
+                    q->in_frame.body = q->in_frame.header[2];
+                    if (!q->in_frame.body) { q->in_frame.type = 0; coex_finish_cmd(q); }
+                }
+            } else {
+                size_t take = n - i;
+                if (take > q->in_frame.body) take = q->in_frame.body;
+                if (q->in_cmd_len + take <= sizeof(q->in_cmd)) {
+                    memcpy(q->in_cmd + q->in_cmd_len, p + i, take);
+                    q->in_cmd_len += (unsigned)take;
+                }
+                i += take; q->in_frame.body -= (unsigned)take;
+                if (!q->in_frame.body) { q->in_frame.type = 0; coex_finish_cmd(q); }
+            }
+        } else {
+            if (q->in_frame.need) {
+                uint8_t b = p[i++];
+                q->in_frame.header[q->in_frame.have++] = b;
+                tx_ring_push(q, &b, 1u);
+                if (--q->in_frame.need == 0) {
+                    q->in_frame.body = (q->in_frame.type == 3u) ? q->in_frame.header[2] :
+                        (q->in_frame.header[2] | ((unsigned)q->in_frame.header[3] << 8)) &
+                        (q->in_frame.type == 5u ? 0x3fffu : 0xffffu);
+                    if (!q->in_frame.body) q->in_frame.type = 0;
+                }
+            } else {
+                size_t take = n - i;
+                if (take > q->in_frame.body) take = q->in_frame.body;
+                tx_ring_push(q, p + i, take);
+                i += take; q->in_frame.body -= (unsigned)take;
+                if (!q->in_frame.body) q->in_frame.type = 0;
+            }
+        }
+    }
+    q->stats.host_bytes += n;
+    return 0;
+}
+void qbt_set_wifi_coex(struct qbt *q, bool active) {
+    if (!q || q->wifi_coex == active) return;
+    q->wifi_coex = active;
+    if (!q->service || q->info.state != 2 || q->coex_saved_len < 4u) return;
+    memcpy(q->coex_pending, q->coex_saved_cmd, q->coex_saved_len);
+    q->coex_pending_len = q->coex_saved_len;
+    if (active) {
+        if (qbt_coex_clamp_le_scan_cmd(q->coex_pending + 1, q->coex_pending_len - 1u, true))
+            q->stats.coex_clamps++;
+        else
+            q->coex_pending_len = 0;
+    } else {
+        q->stats.coex_restores++;
+    }
 }
 size_t qbt_transmit_capacity(const struct qbt *q) {
-    return q->service && q->info.state==2?QBT_TX_CAPACITY-q->tx_length:0;
+    return q->service && q->info.state==2?QBT_TX_CAPACITY-q->tx_length-q->in_cmd_len:0;
 }
 void qbt_step(struct qbt *q) {
     if (q->info.state == 3) return;
     (void)flush(q);
+    if (q->coex_pending_len && !q->command_length && !q->tx_frame.type && q->service && q->info.state == 2) {
+        memcpy(q->command, q->coex_pending, q->coex_pending_len);
+        q->command_length = q->coex_pending_len;
+        q->command_offset = 0;
+        q->coex_swallow_opcode = (uint16_t)(q->coex_pending[1] | ((uint16_t)q->coex_pending[2] << 8));
+        q->coex_pending_len = 0;
+    }
     uint64_t t = now(q);
     bool host_ready = q->service && q->tx_length && controller_command_ready(q);
-    bool pending = q->command_length || host_ready;
+    bool pending = q->command_length || q->coex_pending_len || host_ready;
     /* A control byte needs the UART clock as much as a packet does. */
     if (pending || q->control_length) {
         int e = clock_on(q);
@@ -424,10 +603,13 @@ void qbt_step(struct qbt *q) {
         }
         control(q, WAKE_IND); q->retry_at = t + QBT_WAKE_RETRY; q->stats.wake_retries++;
     }
-    if (q->control_length && q->clock_on && !q->tx_frame.type) {
+    const bool can_yield = q->control_length && q->control[0] == WAKE_ACK &&
+        pending && (!q->ibs || q->tx_state == QBT_AWAKE);
+    if (q->control_length && q->clock_on && !q->tx_frame.type && !(q->control_yield && can_yield)) {
         size_t n = uart_write(q, t, q->control, q->control_length);
         if (n > q->control_length) n = q->control_length;
         memmove(q->control, q->control + n, q->control_length - n); q->control_length -= (unsigned)n;
+        if (n) q->control_yield = true;
         if (q->control_length) return;
     }
     if (!q->ibs || q->tx_state == QBT_AWAKE) {
@@ -446,6 +628,7 @@ void qbt_step(struct qbt *q) {
             n=tx_advance(&preview,p,n,NULL);
             if(!n){q->info.error=-EPROTO;q->info.state=3;q->service=false;return;}
             size_t used = uart_write(q, t, p, n); if (used > n) used = n;
+            if (used) q->control_yield = false;
             if (used) trace_tx(q, p, used, q->tx_frame);
             if(used)(void)tx_advance(&q->tx_frame,p,used,cmd?NULL:&q->stats.discovery);
             q->stats.tx_bytes += used;
@@ -483,7 +666,7 @@ uint64_t qbt_deadline(const struct qbt *q) {
     if (q->control_length && !q->tx_frame.type && idle) return q->write_retry_at;
     uint64_t deadline = UINT64_MAX;
     if (idle && q->tx_state != QBT_WAKING) {
-        if (q->command_length) return q->write_retry_at;
+        if (q->command_length || q->coex_pending_len) return q->write_retry_at;
         if (q->service && q->tx_length && controller_command_ready(q)) {
             return q->write_retry_at;
         }
@@ -501,7 +684,13 @@ void qbt_set_service(struct qbt *q, bool enabled) {
         memset(q->page_timeouts, 0, sizeof(q->page_timeouts));
         q->scan_params_pending = q->scan_active = q->classic_inquiry_active = false;
         q->discoverable_pending = q->discoverable = false;
+        q->random_address_set = false;
         q->tx_head = q->tx_length = 0; q->forward_length = q->forward_offset = 0;
+        memset(&q->in_frame, 0, sizeof(q->in_frame));
+        q->in_cmd_len = 0;
+        q->coex_saved_len = 0;
+        q->coex_pending_len = 0;
+        q->coex_swallow_opcode = 0;
     }
 }
 void qbt_rx_wake(struct qbt *q) {

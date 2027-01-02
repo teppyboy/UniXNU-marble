@@ -91,9 +91,9 @@
     "url": "https://github.com/UniXNU/QcaBluetooth.git",
     "base": "fa528145aee3073c47533d74ea260eb2818b6b63",
     "source": "shared/sources/QcaBluetooth",
-    "files": 23,
-    "index_sha256": "16289d42cfbfad5680da925231ed86a33b769034022fc6c2c2fd82233a88758c",
-    "sha256": "ef0b7441cc44293c6b8a69fb976512c85e734cec9b6a343bbcd4f4928870a075"
+    "files": 43,
+    "index_sha256": "9972a7383a9e8c167d93032c8fec45e2c5ede2a033b9fa23fe187e49173ff3de",
+    "sha256": "8e4278003a09440637cf36618d30072dfa95940319f6545c7c882c74ff23d51e"
   },
   "QcomGeniSpi": {
     "url": "https://github.com/UniXNU/QcomGeniSpi.git",
