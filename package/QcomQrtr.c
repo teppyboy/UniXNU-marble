@@ -91,8 +91,9 @@ static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
     const uint32_t service = le32(w), instance = le32(w + 4), node = le32(w + 8), port = le32(w + 12);
     if (!service && !instance && !node && !port) return;  /* the end of a listing */
     for (uint32_t i = 0; i < q->remote_count; ++i) {
-        if (q->remote[i].node != node || q->remote[i].port != port) continue;
-        if (add) {q->remote[i].service = service; q->remote[i].instance = instance; return;}
+        if (q->remote[i].node != node || q->remote[i].port != port ||
+            q->remote[i].service != service || q->remote[i].instance != instance) continue;
+        if (add) return;
         q->remote[i] = q->remote[--q->remote_count];
         return;
     }
@@ -111,6 +112,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
     const uint8_t *data = packet + QCOM_QRTR_HEADER;
     q->rx_packets++;
     if (type == QCOM_QRTR_DATA) {
+        if (dst_node != q->local_node && dst_node != QCOM_QRTR_NODE_BROADCAST) {q->rx_unrouted++; return 0;}
         q->rx_data++;
         unsigned i = 0;
         while (i < q->local_count && q->local[i].port != dst_port) ++i;

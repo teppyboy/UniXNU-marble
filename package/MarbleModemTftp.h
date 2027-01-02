@@ -7,6 +7,10 @@
 
 enum { MftMaxBlock=7680, MftMaxWindow=4, MftIndexBytes=69736, MftFileCount=415,
        MftPackBytes=47992244, MftRecordBytes=168, MftSessions=4 };
+struct MftPackSpec {
+    uint32_t files, indexBytes, packBytes;
+    uint8_t sha256[32];
+};
 struct MftRequest {
     char name[128];
     uint32_t block, window, timeout, size, seek, present;
@@ -84,17 +88,20 @@ static inline unsigned mft_parse(const uint8_t *p,unsigned n,MftRequest &r) {
     }
     return 0;
 }
-static inline bool mft_catalog(const uint8_t *pack,size_t len) {
-    return pack && len==MftPackBytes && !__builtin_memcmp(pack,"MPRFS001",8) &&
-        mft_le32(pack+8)==MftFileCount && mft_le32(pack+12)==MftIndexBytes;
+static inline bool mft_catalog(const uint8_t *pack,size_t len,
+                               uint32_t files=MftFileCount,uint32_t indexBytes=MftIndexBytes) {
+    return pack && len>=16 && !__builtin_memcmp(pack,"MPRFS001",8) &&
+        mft_le32(pack+8)==files && mft_le32(pack+12)==indexBytes &&
+        indexBytes==16u+files*MftRecordBytes && indexBytes<=len;
 }
-static inline const uint8_t *mft_file(const uint8_t *pack,const char *name,unsigned &size,unsigned &index) {
+static inline const uint8_t *mft_file(const uint8_t *pack,const char *name,unsigned &size,unsigned &index,
+                                      uint32_t files=MftFileCount,uint32_t indexBytes=MftIndexBytes,size_t packBytes=MftPackBytes) {
     if (!pack || !name) return nullptr;
-    for (unsigned i=0;i<MftFileCount;++i) {
+    for (unsigned i=0;i<files;++i) {
         const uint8_t *entry=pack+16u+i*MftRecordBytes;
         if (!mft_equal(name,reinterpret_cast<const char *>(entry))) continue;
         const unsigned off=mft_le32(entry+128), n=mft_le32(entry+132);
-        if (off<MftIndexBytes || off>MftPackBytes || n>MftPackBytes-off) return nullptr;
+        if (off<indexBytes || off>packBytes || n>packBytes-off) return nullptr;
         size=n; index=i; return pack+off;
     }
     return nullptr;
