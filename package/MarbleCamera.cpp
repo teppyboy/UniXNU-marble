@@ -457,7 +457,11 @@ int gpioSet(void *, uint8_t gpio, bool high)
     wr(cam->tlmm, gpio * 0x1000u + 4u, high ? 2u : 0u);
     return 0;
 }
-void delayUs(void *, unsigned us) { IODelay(us); }
+void delayUs(void *, unsigned us)
+{
+    if (us >= 1000u) IOSleep((us + 999u) / 1000u);
+    else IODelay(us);
+}
 
 /* ---- CCI ops ---- */
 uint32_t cciRead(void *ctx, uint32_t reg)
@@ -474,8 +478,15 @@ void cciDelay(void *, unsigned us) { IODelay(us); }
 
 bool cciPins()
 {
-    /* CCI0 GPIO110/111, CCI1 GPIO112/113: cci_i2c is TLMM PINGROUP f1, pull-up, 2 mA. */
-    for (unsigned gpio = 110; gpio <= 113; ++gpio)
+    /* marble_live.dts:
+     *   cam_cci0 m0_active (cci0_active): GPIO110/111, cci_i2c f1, pull-up, 2 mA
+     *   cam_cci0 m1_active (cci1_active): GPIO112/113, cci_i2c f1, pull-up, 4 mA
+     *   cam_cci1 m0_active (cci2_active): GPIO114/115, cci_i2c f1, pull-up, 2 mA */
+    for (unsigned gpio = 110; gpio <= 111; ++gpio)
+        wr(cam->tlmm, gpio * 0x1000u, ((uint32_t)kCciI2cFunction << 2) | 3u);
+    for (unsigned gpio = 112; gpio <= 113; ++gpio)
+        wr(cam->tlmm, gpio * 0x1000u, ((uint32_t)kCciI2cFunction << 2) | (1u << 6) | 3u);
+    for (unsigned gpio = 114; gpio <= 115; ++gpio)
         wr(cam->tlmm, gpio * 0x1000u, ((uint32_t)kCciI2cFunction << 2) | 3u);
     return true;
 }
@@ -555,9 +566,34 @@ void probeAll()
         const int rc = marble_camera_probe_run(&probe);
         native_camera_stats[slot] = rc == 1 ? (int32_t)probe.chip_id : rc;
         native_camera_stats[8 + slot] = rc == 1 ? (int32_t)probe.matched_addr : 0;
-        IOLog("MarbleCamera: slot=%u %s cci=%u master=%u addr=0x%02x chip=0x%06x rc=%d nacks=%u timeouts=%u\n",
+        IOLog("MarbleCamera: slot=%u %s cci=%u master=%u addr=0x%02x chip=0x%06x rc=%d nacks=%u timeouts=%u irq=0x%08x\n",
               slot, marble_camera_sensors[slot].name, route->cci, route->master,
-              probe.matched_addr, probe.chip_id, rc, cci->nacks, cci->timeouts);
+              probe.matched_addr, probe.chip_id, rc, cci->nacks, cci->timeouts,
+              rd(cam->cci[route->cci], MARBLE_CCI_IRQ_STATUS_0));
+        if (rc != 1) {
+            IOLog("MarbleCamera: slot=%u gpio cci0=%u/%u cci1=%u/%u cci2=%u/%u w=%u/%u rst=%u mclk_cbcr=0x%08x\n",
+                  slot,
+                  rd(cam->tlmm, 110u * 0x1000u + 4u) & 1u, rd(cam->tlmm, 111u * 0x1000u + 4u) & 1u,
+                  rd(cam->tlmm, 112u * 0x1000u + 4u) & 1u, rd(cam->tlmm, 113u * 0x1000u + 4u) & 1u,
+                  rd(cam->tlmm, 114u * 0x1000u + 4u) & 1u, rd(cam->tlmm, 115u * 0x1000u + 4u) & 1u,
+                  rd(cam->tlmm, 64u * 0x1000u + 4u) & 1u, rd(cam->tlmm, 2u * 0x1000u + 4u) & 1u,
+                  rd(cam->tlmm, (uint32_t)route->reset_gpio * 0x1000u + 4u) & 1u,
+                  rd(cam->camcc, route->mclk == 0u ? MARBLE_CAMCC_MCLK0_BRANCH
+                               : route->mclk == 1u ? MARBLE_CAMCC_MCLK1_BRANCH
+                               : route->mclk == 2u ? MARBLE_CAMCC_MCLK2_BRANCH
+                                                   : MARBLE_CAMCC_MCLK5_BRANCH));
+            if (cci->timeouts == 0u) {
+                const uint32_t n0 = cci->nacks, t0 = cci->timeouts;
+                const uint8_t rb = marble_camera_sensors[slot].chip_reg_bytes;
+                for (uint8_t addr = 0x08u; addr <= 0x77u; ++addr) {
+                    uint8_t id = 0;
+                    if (marble_camera_cci_read(cci, addr, 0x0000u, rb, &id, 1u) == MARBLE_CCI_OK)
+                        IOLog("MarbleCamera: slot=%u scan ACK addr=0x%02x reg0=0x%02x\n", slot, addr, id);
+                }
+                IOLog("MarbleCamera: slot=%u scan done +nacks=%u +timeouts=%u\n",
+                      slot, cci->nacks - n0, cci->timeouts - t0);
+            }
+        }
         (void)marble_camera_power_off(&cam->power, slot);
     }
 }

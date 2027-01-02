@@ -192,14 +192,15 @@ int marble_camera_power_on(struct marble_camera_power *p, uint8_t slot)
         goto fail;
     }
     mclk_on = true;
-    delay_us(p, 1000);
+    delay_us(p, 2000);
     rc = gpio_set(p, route->reset_gpio, true);
     if (rc != 0) {
         rc = MARBLE_CAMERA_POWER_ERR_RESET_HIGH;
         goto fail;
     }
     reset_raised = true;
-    delay_us(p, 1000);
+    /* OV64B40/S5K3P9SP04 require >= 5 ms after XSHUTDOWN rises before I2C. */
+    delay_us(p, 10000);
 
     p->slot_on |= (1u << slot);
     return MARBLE_CAMERA_POWER_OK;
