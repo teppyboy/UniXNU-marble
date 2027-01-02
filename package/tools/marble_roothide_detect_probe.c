@@ -159,6 +159,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 int main(int argc, char **argv)
 {
     bool expect_hidden = true;
+    bool as_mobile = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
@@ -167,8 +168,16 @@ int main(int argc, char **argv)
             else { fprintf(stderr, "bad --expect: %s\n", v); return 2; }
         } else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
             g_root = argv[++i];
+        } else if (strcmp(argv[i], "--as-mobile") == 0) {
+            as_mobile = true;
         } else {
-            fprintf(stderr, "usage: %s [--expect hidden|visible] [--root DIR]\n", argv[0]);
+            fprintf(stderr, "usage: %s [--expect hidden|visible] [--root DIR] [--as-mobile]\n", argv[0]);
+            return 2;
+        }
+    }
+    if (as_mobile) {
+        if (setgid(501) != 0 || setuid(501) != 0) {
+            fprintf(stderr, "drop to mobile(501) failed: %s\n", strerror(errno));
             return 2;
         }
     }
