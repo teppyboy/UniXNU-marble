@@ -412,8 +412,9 @@ extern "C" int xigua_baseband_tx_batch(uint32_t mux,const XiguaBasebandTxPacket 
         while (i<count && (baseband.protocol!=9 || i-first<native_xigua_data[18])) {
             const auto &pkt=packets[i];
             if (!pkt.ip || !qm_ip_packet_family(pkt.ip,pkt.bytes)) return EINVAL;
-            const unsigned room=baseband.protocol==9 ? native_xigua_data[19] : unsigned(MwTxStride);
-            unsigned step=marbleQmapAppend(frame+bytes,room-bytes,mux,pkt.ip,pkt.bytes,baseband.protocol==9);
+            const unsigned configured=baseband.protocol==9 ? native_xigua_data[19] : unsigned(MwTxStride);
+            const unsigned room=configured<unsigned(MwTxStride) ? configured : unsigned(MwTxStride);
+            unsigned step=bytes<room ? marbleQmapAppend(frame+bytes,room-bytes,mux,pkt.ip,pkt.bytes,baseband.protocol==9) : 0;
             if (!step) break;
             bytes+=step;
             ++i;
