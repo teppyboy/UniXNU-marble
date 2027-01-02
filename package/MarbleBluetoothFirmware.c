@@ -25,7 +25,7 @@ int marble_bt_firmware_read(const char *name,uint8_t **data,size_t *size) {
     if (__atomic_load_n(&marble_addon_install_result, __ATOMIC_ACQUIRE) != 1) return EAGAIN;
     char path[160];snprintf(path,sizeof(path),"%s/%s",MARBLE_BT_FIRMWARE_ROOT,name+4);
     vfs_context_t ctx=vfs_context_kernel();vnode_t vp=NULL;
-    int error=vnode_open(path,FREAD,0,0,&vp,ctx);uint8_t *buffer=NULL;size_t length=0;
+    int error=vnode_open(path,FREAD|O_NOFOLLOW,0,0,&vp,ctx);uint8_t *buffer=NULL;size_t length=0;
     if(!error) {
         struct vnode_attr va;VATTR_INIT(&va);VATTR_WANTED(&va,va_data_size);
         error=vnode_getattr(vp,&va,ctx);

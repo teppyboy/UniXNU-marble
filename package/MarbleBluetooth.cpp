@@ -614,11 +614,22 @@ void sampleController() {
 void worker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "marble-bluetooth");
     native_bluetooth_stats[10] = 2;
-    const uint64_t addonDeadline = nowNs(nullptr) + 30000000000ULL;
+    const uint64_t startNs = nowNs(nullptr);
     int addon;
-    while ((addon = __atomic_load_n(&marble_addon_install_result, __ATOMIC_ACQUIRE)) == 0 &&
-           nowNs(nullptr) < addonDeadline) waitUntil(nullptr, addonDeadline);
-    int error = addon < 0 ? -addon : addon == 0 ? ETIMEDOUT : address() ? 0 : ENOENT;
+    // Large addons (~115 MiB) on first boot can take longer than 30 s to inflate
+    // and write to Data; keep waiting while the installer is still running and
+    // emit periodic progress logs instead of terminating the Bluetooth worker.
+    uint64_t nextLogNs = startNs + 30000000000ULL;
+    while ((addon = __atomic_load_n(&marble_addon_install_result, __ATOMIC_ACQUIRE)) == 0) {
+        const uint64_t now = nowNs(nullptr);
+        if (now >= nextLogNs) {
+            printf("[bluetooth] waiting for addon install (%llus elapsed)\n",
+                   (unsigned long long)((now - startNs) / 1000000000ULL));
+            nextLogNs = now + 15000000000ULL;
+        }
+        waitUntil(nullptr, now + 500000000ULL);
+    }
+    int error = addon < 0 ? -addon : address() ? 0 : ENOENT;
     if (error) {
         native_bluetooth_stats[0] = 3;
         native_bluetooth_stats[1] = (uint64_t)(int64_t)-error;
