@@ -364,6 +364,43 @@ static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) 
             if (apply_owner) (void)lchown(full, (uid_t)uid, (gid_t)gid);
             if (pad && !skip_full(STDIN_FILENO, pad)) { rc = 1; break; }
             links++;
+        } else if (type == '1') {
+            char raw_target[PATH_MAX], rel_target[PATH_MAX], full_target[PATH_MAX];
+            if (has_pax_link) {
+                strlcpy(raw_target, pax_link, sizeof(raw_target));
+            } else {
+                memcpy(raw_target, hdr + 157, 100);
+                raw_target[100] = '\0';
+            }
+            has_pax_link = false;
+            pax_link[0] = '\0';
+            if (!safe_rel_path(raw_target, rel_target, sizeof(rel_target)) || strcmp(rel_target, ".") == 0) {
+                fprintf(stderr, "rejected hardlink target: %s\n", raw_target);
+                rc = 1; break;
+            }
+            int tlen = snprintf(full_target, sizeof(full_target), "%s/%s", root, rel_target);
+            if (tlen < 0 || (size_t)tlen >= sizeof(full_target)) {
+                fprintf(stderr, "hardlink target too long: %s\n", rel_target);
+                rc = 1; break;
+            }
+            struct stat tsb;
+            errno = 0;
+            if (lstat(full_target, &tsb) != 0 || !S_ISREG(tsb.st_mode)) {
+                fprintf(stderr, "invalid hardlink target %s: %s\n", rel_target,
+                        errno ? strerror(errno) : "not a regular file");
+                rc = 1; break;
+            }
+            if (!mkdir_parents(full, apply_owner ? tsb.st_uid : 0, apply_owner ? tsb.st_gid : 0)) {
+                fprintf(stderr, "mkdir_parents %s: %s\n", full, strerror(errno));
+                rc = 1; break;
+            }
+            (void)unlink(full);
+            if (link(full_target, full) != 0) {
+                fprintf(stderr, "link %s -> %s: %s\n", full, full_target, strerror(errno));
+                rc = 1; break;
+            }
+            if (pad && !skip_full(STDIN_FILENO, pad)) { rc = 1; break; }
+            files++;
         } else {
             fprintf(stderr, "rejected tar entry type '%c' for %s\n", (char)type, rel);
             rc = 1; break;
