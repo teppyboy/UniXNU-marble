@@ -306,33 +306,38 @@ static const struct {
 };
 #undef POSTER
 
-static void marble_publish_posters(proc_t process, user_addr_t scratch)
+static int marble_publish_posters(proc_t process, user_addr_t scratch)
 {
     volatile int stage = 0, status = 0;
+    int failed = 0;
     const unsigned count = sizeof(poster_providers) / sizeof(poster_providers[0]);
     native_gpu_addon_mount(process, scratch, 0x400, POSTER_ROOT, sizeof(POSTER_ROOT),
         POSTER_TARGET, sizeof(POSTER_TARGET), POSTER_TARGET "/CollectionsPoster.appex/Info.plist",
         poster_providers[0].info, &stage, &status);
     if (status) {
-        printf("MarblePosters: ExtensionKit mount=%d/%d\n", stage, status);
-        return;
+        IOLog("MarblePosters: ExtensionKit mount=%d/%d\n", stage, status);
+        return 1;
     }
     for (unsigned i = 0; i < count; ++i)
-        if (marble_bb_lookup(poster_providers[i].info)) return;
+        if (marble_bb_lookup(poster_providers[i].info)) return 1;
     /* lsd scans Applications, AppPlaceholders, then ExtensionKit. An earlier
      * embedded record wins even when its parent is pending installation.
      * Publish each provider at one path, after all original mounts succeed. */
     static const char empty[] = "/private/var/ngpu/poster-empty-v1";
-    if (native_gpu_addon_parents(process, scratch, "/private/var/ngpu/poster-empty-v1/")) return;
+    if (native_gpu_addon_parents(process, scratch, "/private/var/ngpu/poster-empty-v1/")) return 1;
     for (unsigned i = 0; i < count; ++i) {
         if (i && !strcmp(poster_providers[i].embedded, poster_providers[i-1].embedded)) continue;
         const char *paths[] = { poster_providers[i].embedded, poster_providers[i].placeholder };
         for (unsigned j = 0; j < 2; ++j) {
             native_gpu_addon_mount_flags(0, process, scratch, 0x400, empty, sizeof(empty),
                 paths[j], strlen(paths[j]) + 1, paths[j], poster_providers[i].info, &stage, &status);
-            if (status) printf("MarblePosters: %s mask=%d/%d\n", paths[j], stage, status);
+            if (status) {
+                IOLog("MarblePosters: %s mask=%d/%d\n", paths[j], stage, status);
+                failed = 1;
+            }
         }
     }
+    return failed;
 }
 
 /* These signed texture resources are too large for the boot addon. Read
@@ -530,7 +535,7 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
         "/System/Library/Extensions/NativeAdrenoMetal.bundle/Info.plist",
         "/System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
         &native_gpu_addon_stage, &native_gpu_addon_status);
-    printf("MarbleMetal: addon files=%d written=%d reused=%d failed=%d mount=%d/%d\n",
+    IOLog("MarbleMetal: addon files=%d written=%d reused=%d failed=%d mount=%d/%d\n",
         native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same,
         native_gpu_addon_failed, native_gpu_addon_stage, native_gpu_addon_status);
     if (native_gpu_addon_status) return native_gpu_addon_status;
@@ -542,10 +547,14 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
         "/Library/Wallpaper/Collections/Stripe.wallpaperCollection/WallpaperCollection.plist",
         "/Library/Wallpaper" WALLPAPER_DEFAULT "Wallpaper.plist",
         &native_gpu_addon2_stage, &native_gpu_addon2_status);
-    printf("MarbleMetal: wallpaper mount=%d/%d\n", native_gpu_addon2_stage, native_gpu_addon2_status);
+    IOLog("MarbleMetal: wallpaper mount=%d/%d\n", native_gpu_addon2_stage, native_gpu_addon2_status);
     if (native_gpu_addon2_status) return native_gpu_addon2_status;
-    if (local_posters) marble_publish_posters(process, scratch);
     int overlay_enabled = 0, overlay_failed = 0;
+    if (local_posters && marble_publish_posters(process, scratch)) {
+        ++overlay_failed;
+        IOLog("MarblePosters: publish failed\n");
+    }
+    int bluetooth_failed = 0, appsync_failed = 0, auth_failed = 0;
     uint32_t bluetooth = 0;
     PE_parse_boot_argn("bluetooth", &bluetooth, sizeof(bluetooth));
     uint32_t appsync = 0;
@@ -564,9 +573,11 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
                 "/usr/sbin", sizeof("/usr/sbin"), "/usr/sbin/notifyd", "/usr/sbin/QcaBluetooth.runtime",
                 &marble_bluetooth_overlay_stage[1], &marble_bluetooth_overlay_status[1]);
         }
-        if (marble_bluetooth_overlay_status[0] || marble_bluetooth_overlay_status[1])
+        if (marble_bluetooth_overlay_status[0] || marble_bluetooth_overlay_status[1]) {
             ++overlay_failed;
-        printf("MarbleBluetooth: library=%d/%d services=%d/%d\n",
+            bluetooth_failed = 1;
+        }
+        IOLog("MarbleBluetooth: library=%d/%d services=%d/%d\n",
             marble_bluetooth_overlay_stage[0], marble_bluetooth_overlay_status[0],
             marble_bluetooth_overlay_stage[1], marble_bluetooth_overlay_status[1]);
     }
@@ -595,9 +606,11 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
                 "/System/Library/CoreServices/SystemVersion.plist",
                 "/System/Library/CoreServices/SpringBoard.app/UniXNUAppSync.runtime", &stages[3], &status[3]);
         }
-        if (status[0] || status[1] || status[2] || status[3])
+        if (status[0] || status[1] || status[2] || status[3]) {
             ++overlay_failed;
-        printf("MarbleAppSync: library=%d/%d installd=%d/%d helper=%d/%d SpringBoard=%d/%d\n",
+            appsync_failed = 1;
+        }
+        IOLog("MarbleAppSync: library=%d/%d installd=%d/%d helper=%d/%d SpringBoard=%d/%d\n",
             stages[0], status[0], stages[1], status[1], stages[2], status[2], stages[3], status[3]);
     }
     if (auth_compat == 1) {
@@ -613,35 +626,45 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
             ldid_status = vnode_lookup("/usr/lib/libunixnu-ldid.dylib", 0, &ldid_vp, vfs_context_current());
             if (!ldid_status) vnode_put(ldid_vp);
         }
-        if (auth_status || ldid_status)
+        if (auth_status || ldid_status) {
             ++overlay_failed;
+            auth_failed = 1;
+        }
         IOLog("MarbleAppleAuth: library=%d/%d ldid=%d\n", auth_stage, auth_status, ldid_status);
         /* Fail closed: the FairPlay decrypt path loads ldid at runtime, so a
          * missing signer dylib must not silently leave auth armed. */
         if (auth_status) return auth_status;
         if (ldid_status) return ldid_status;
     }
-    /* Verify stacked /usr/lib union visibility after all /usr/lib overlays finish. */
+    /* Verify stacked /usr/lib union visibility after all /usr/lib overlays finish.
+     * A feature whose block already failed is counted once, not again here. */
     if (bluetooth == 1) {
         int bt_vis = marble_bb_lookup("/usr/lib/QcaBTType0.dylib");
         if (bt_vis) {
-            ++overlay_failed;
+            if (!bluetooth_failed) ++overlay_failed;
             IOLog("MarbleOverlay: post-stack missing /usr/lib/QcaBTType0.dylib rc=%d\n", bt_vis);
         }
     }
     if (appsync == 1) {
         int as_vis = marble_bb_lookup("/usr/lib/UniXNUAppSync.dylib");
         if (as_vis) {
-            ++overlay_failed;
+            if (!appsync_failed) ++overlay_failed;
             IOLog("MarbleOverlay: post-stack missing /usr/lib/UniXNUAppSync.dylib rc=%d\n", as_vis);
         }
     }
-    IOLog("MarbleOverlay: enabled=%d failed=%d\n", overlay_enabled, overlay_failed);
+    if (auth_compat == 1) {
+        int auth_vis = marble_bb_lookup("/usr/lib/libunixnu_apple_auth_store.dylib");
+        if (auth_vis) {
+            if (!auth_failed) ++overlay_failed;
+            IOLog("MarbleOverlay: post-stack missing /usr/lib/libunixnu_apple_auth_store.dylib rc=%d\n", auth_vis);
+        }
+    }
     uint32_t wifi_service = 0;
     PE_parse_boot_argn("marble-wifi-service", &wifi_service, sizeof(wifi_service));
     /* AppleAuth daemons and launchd jobs share the addon bin/ and xpc/ trees
      * with Wi-Fi. Mount them whenever either feature is enabled so enabling
      * auth compatibility never depends on marble-wifi-service. */
+    int wifi_error = 0;
     if (wifi_service || auth_compat) {
         static const char wifi_xpc[] = "/private/var/ngpu/xpc";
         static const char wifi_bin[] = "/private/var/ngpu/bin";
@@ -652,15 +675,23 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
             "/usr/libexec", sizeof("/usr/libexec"),
             "/usr/libexec/launchd_cache_loader", "/usr/libexec/unixnu-wpa_supplicant",
             &wifi_stage, &wifi_status);
-        printf("MarbleWifi: service binary mount=%d/%d\n", wifi_stage, wifi_status);
-        if (wifi_status) return wifi_status;
-        native_gpu_addon_mount(process, scratch, 0x400, wifi_xpc, sizeof(wifi_xpc),
-            "/System/Library/xpc", sizeof("/System/Library/xpc"),
-            "/System/Library/xpc/launchd.plist", "/System/Library/xpc/launchd.plist.sig",
-            &wifi_stage, &wifi_status);
-        printf("MarbleWifi: launchd cache mount=%d/%d\n", wifi_stage, wifi_status);
-        if (wifi_status) return wifi_status;
+        IOLog("MarbleWifi: service binary mount=%d/%d\n", wifi_stage, wifi_status);
+        if (wifi_status) {
+            ++overlay_failed;
+            wifi_error = wifi_status;
+        } else {
+            native_gpu_addon_mount(process, scratch, 0x400, wifi_xpc, sizeof(wifi_xpc),
+                "/System/Library/xpc", sizeof("/System/Library/xpc"),
+                "/System/Library/xpc/launchd.plist", "/System/Library/xpc/launchd.plist.sig",
+                &wifi_stage, &wifi_status);
+            IOLog("MarbleWifi: launchd cache mount=%d/%d\n", wifi_stage, wifi_status);
+            if (wifi_status) {
+                ++overlay_failed;
+                wifi_error = wifi_status;
+            }
+        }
     }
+    IOLog("MarbleOverlay: enabled=%d failed=%d\n", overlay_enabled, overlay_failed);
     uint32_t haptics = 0;
     PE_parse_boot_argn("marble-haptics", &haptics, sizeof(haptics));
     if (haptics >= 2) {
@@ -722,5 +753,7 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
             }
         }
     }
-    return 0;
+    /* Keep the existing fatal contract for a failed wifi mount while still
+     * staging haptics, video and modem first. */
+    return wifi_error;
 }
