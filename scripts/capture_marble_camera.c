@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Read one HackiOS camera frame (or a saved record on stdin), emit half-size BGRA.
+#include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,13 +11,24 @@
 #include "MarbleCameraPreview.h"
 #include "MarbleCameraWiring.h"
 
+_Static_assert(sizeof(struct hakios_camera_frame) == 120,
+               "struct hakios_camera_frame ABI size changed");
+_Static_assert(offsetof(struct hakios_camera_frame, header_bytes) == 8,
+               "struct hakios_camera_frame header_bytes offset changed");
+_Static_assert(offsetof(struct hakios_camera_frame, sensor) == 92,
+               "struct hakios_camera_frame sensor offset changed");
+
 static bool valid_header(const struct hakios_camera_frame *h)
 {
-    return !memcmp(h->magic, HAKIOS_CAMERA_MAGIC, 8) && h->header_bytes == sizeof(*h) &&
-           h->sensor < sizeof(marble_camera_routes)/sizeof(marble_camera_routes[0]) &&
-           h->sequence && h->bayer <= 3 && h->black < 1023 &&
-           h->width && h->height && !(h->width & 1u) && !(h->height & 1u) && h->stride &&
-           isp_frame_readable(h) && h->width <= 8192 && h->height <= 8192 &&
+    if (memcmp(h->magic, HAKIOS_CAMERA_MAGIC, 8) || h->header_bytes != sizeof(*h) ||
+        h->format != 1u ||
+        h->sensor >= sizeof(marble_camera_routes)/sizeof(marble_camera_routes[0]) ||
+        !h->sequence || h->bayer > 3 || h->black >= 1023 ||
+        !h->width || !h->height || (h->width & 1u) || (h->height & 1u) ||
+        !h->stride || h->width > 8192 || h->height > 8192)
+        return false;
+    const uint64_t min_stride = ((uint64_t)h->width * 10u + 7u) / 8u;
+    return h->stride >= min_stride && isp_frame_readable(h) &&
            (uint64_t)h->stride * h->height <= (64u << 20);
 }
 
@@ -26,11 +39,21 @@ static bool read_exact(int fd, void *buffer, size_t bytes, bool from_stdin)
     while (done < bytes) {
         if (from_stdin) {
             const size_t got = fread(p + done, 1, bytes - done, stdin);
-            if (!got) return false;
+            if (!got) {
+                if (ferror(stdin) && errno == EINTR) {
+                    clearerr(stdin);
+                    continue;
+                }
+                return false;
+            }
             done += got;
         } else {
             const ssize_t got = read(fd, p + done, bytes - done);
-            if (got <= 0) return false;
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (!got) return false;
             done += (size_t)got;
         }
     }
@@ -43,7 +66,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s [-] > preview.bgra\n", argv[0]);
         return 1;
     }
-    int fd = argc == 1 ? open(HAKIOS_CAMERA_DEVICE, O_RDONLY) : STDIN_FILENO;
+    int fd = argc == 1 ? open(HAKIOS_CAMERA_DEVICE, O_RDONLY | O_CLOEXEC) : STDIN_FILENO;
     if (fd < 0) { perror(HAKIOS_CAMERA_DEVICE); return 1; }
     struct hakios_camera_frame h;
     bool complete = read_exact(fd, &h, sizeof(h), argc != 1);
@@ -54,7 +77,11 @@ int main(int argc, char **argv)
     }
     size_t size = sizeof(h) + (size_t)h.stride * h.height;
     struct hakios_camera_frame *frame = malloc(size);
-    if (!frame) { if (argc == 1) close(fd); return 1; }
+    if (!frame) {
+        if (argc == 1) close(fd);
+        fprintf(stderr, "Out of memory allocating %zu-byte camera frame\n", size);
+        return 1;
+    }
     int result = 1;
     if (argc == 1) {
         // Every device read starts a new record. A second opener can change modes.
@@ -68,6 +95,10 @@ int main(int argc, char **argv)
     const unsigned width = h.width / 2, height = h.height / 2;
     size_t bytes = (size_t)width * height * 4;
     uint8_t *pixels = malloc(bytes);
+    if (!pixels) {
+        fprintf(stderr, "Out of memory allocating %zu-byte preview buffer\n", bytes);
+        goto done;
+    }
     struct isp isp;
     isp_init(&isp);
     if (marble_preview(&isp, frame, (uint8_t *)(frame + 1), size - sizeof(h), pixels, bytes, width, height) &&

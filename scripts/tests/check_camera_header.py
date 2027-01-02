@@ -78,13 +78,14 @@ static inline void isp_render_bgra(const struct isp *isp, const struct hakios_ca
 #include <errno.h>
 static unsigned calls;
 int camera_open(const char *path, int flags, ...) {
-    return !strcmp(path, "/dev/hakios-camera") && flags == O_RDONLY ? dup(0) : -1;
+    return !strcmp(path, "/dev/hakios-camera") && flags == (O_RDONLY | O_CLOEXEC) ? dup(0) : -1;
 }
 ssize_t camera_read(int fd, void *data, size_t bytes) {
     if (fd < 0) { errno = EBADF; return -1; }
     calls++;
-    if (calls == 1) return read(fd, data, bytes / 2);
-    if (calls == 2) return read(fd, data, bytes - 0);
+    if (calls == 1) { errno = EINTR; return -1; }
+    if (calls == 2) return read(fd, data, bytes / 2);
+    if (calls == 3) return read(fd, data, bytes - 0);
     return read(fd, data, bytes > 64 ? 64 : bytes);
 }
 ''')

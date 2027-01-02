@@ -50,7 +50,7 @@ with tempfile.TemporaryDirectory() as tmp:
 #include <string.h>
 #include <errno.h>
 int camera_open(const char *path, int flags, ...) {
-    return !strcmp(path, "/dev/hakios-camera") && flags == O_RDONLY ? dup(0) : -1;
+    return !strcmp(path, "/dev/hakios-camera") && flags == (O_RDONLY | O_CLOEXEC) ? dup(0) : -1;
 }
 ssize_t camera_read(int fd, void *data, size_t bytes) {
     if (fd < 0) {errno=EBADF;return -1;}
