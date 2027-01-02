@@ -316,14 +316,30 @@ def main():
         for macho in (irisin_app / 'irisin', prim / 'usr/libexec/irisind',
                       prim / 'usr/libexec/irisin-install', prim / 'usr/bin/irisin-cli'):
             rewrite_var_jb_rpath(macho, is_irisin=True)
-        # Also rewrite /var/jb LC_RPATH in all bootstrap Mach-Os (remember to re-sign below).
+        # Also rewrite /var/jb LC_RPATH in all bootstrap Mach-Os and ensure sudo tools
+        # resolve @rpath/libsudo_util.0.dylib from @loader_path/.jbroot/usr/libexec/sudo.
         rpath_rewritten = set()
+        irisin_framework_machos = set()
         for dirpath, _, filenames in os.walk(prim, followlinks=False):
             dp = Path(dirpath)
             for name in filenames:
                 p = dp / name
-                if is_macho(p) and rewrite_var_jb_rpath(p, is_irisin=False):
-                    rpath_rewritten.add(p.relative_to(prim).as_posix())
+                if not is_macho(p):
+                    continue
+                rel = p.relative_to(prim).as_posix()
+                if rel.startswith('Applications/irisin.app/Frameworks/'):
+                    irisin_framework_machos.add(rel)
+                if rewrite_var_jb_rpath(p, is_irisin=False):
+                    rpath_rewritten.add(rel)
+                ot = subprocess.run(['otool', '-L', str(p)], capture_output=True, text=True).stdout
+                if '@rpath/libsudo_util.0.dylib' in ot:
+                    orl = subprocess.run(['otool', '-l', str(p)], capture_output=True, text=True).stdout
+                    sudo_rpath = '@loader_path' if rel.startswith('usr/libexec/sudo/') else '@loader_path/.jbroot/usr/libexec/sudo'
+                    if sudo_rpath not in orl:
+                        r = subprocess.run(['install_name_tool', '-add_rpath', sudo_rpath, str(p)],
+                                           check=False, capture_output=True)
+                        if r.returncode == 0:
+                            rpath_rewritten.add(rel)
         # Verify no /var/jb LC_RPATH remains anywhere.
         leftover_rpaths = []
         for dirpath, _, filenames in os.walk(prim, followlinks=False):
@@ -345,17 +361,31 @@ def main():
             if src.is_file():
                 shutil.copyfile(src, irisin_app / dst_name)
 
-        # Patch Irisin LaunchDaemon plist path to active randomized jbroot.
-        irisin_plist = prim / 'Library/LaunchDaemons/wiki.qaq.irisind.plist'
-        plist_data = plistlib.loads(irisin_plist.read_bytes())
-        if 'ProgramArguments' in plist_data:
-            plist_data['ProgramArguments'] = [
-                a.replace('/var/jb/', f'{apps_prefix}/{jbroot_name}/')
-                if isinstance(a, str) and a.startswith('/var/jb/')
-                else (f'{apps_prefix}/{jbroot_name}{a}' if isinstance(a, str) and a.startswith('/usr/') else a)
-                for a in plist_data['ProgramArguments']
-            ]
-        irisin_plist.write_bytes(plistlib.dumps(plist_data))
+        # Rewrite /var/jb/ paths across all LaunchDaemon plists to active randomized jbroot.
+        daemons_dir = prim / 'Library/LaunchDaemons'
+        if daemons_dir.is_dir():
+            for plist_path in sorted(daemons_dir.glob('*.plist')):
+                if plist_path.is_symlink() or not plist_path.is_file():
+                    continue
+                plist_data = plistlib.loads(plist_path.read_bytes())
+                changed_plist = False
+                if 'ProgramArguments' in plist_data and isinstance(plist_data['ProgramArguments'], list):
+                    new_args = [
+                        a.replace('/var/jb/', f'{apps_prefix}/{jbroot_name}/')
+                        if isinstance(a, str) and a.startswith('/var/jb/')
+                        else (f'{apps_prefix}/{jbroot_name}{a}'
+                              if isinstance(a, str) and plist_path.name == 'wiki.qaq.irisind.plist' and a.startswith('/usr/')
+                              else a)
+                        for a in plist_data['ProgramArguments']
+                    ]
+                    if new_args != plist_data['ProgramArguments']:
+                        plist_data['ProgramArguments'] = new_args
+                        changed_plist = True
+                if isinstance(plist_data.get('Program'), str) and plist_data['Program'].startswith('/var/jb/'):
+                    plist_data['Program'] = plist_data['Program'].replace('/var/jb/', f'{apps_prefix}/{jbroot_name}/', 1)
+                    changed_plist = True
+                if changed_plist:
+                    plist_path.write_bytes(plistlib.dumps(plist_data))
 
         # Install libroot, roothidehooks, cfprefshook + filter plists + markers.
         (prim / 'usr/lib/TweakInject').mkdir(parents=True, exist_ok=True)
@@ -402,7 +432,7 @@ def main():
         if (irisin_app / '.jbroot').is_symlink():
             (irisin_app / '.jbroot').unlink()
         signed_count = 0
-        to_sign = sorted(rpath_rewritten | {
+        to_sign = sorted(rpath_rewritten | irisin_framework_machos | {
             'usr/lib/libellekit.dylib',
             'usr/lib/ellekit/libinjector.dylib',
             'usr/lib/ellekit/MobileSafety.dylib',
