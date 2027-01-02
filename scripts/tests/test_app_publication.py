@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Host checks for the LaunchServices rebuild policy in MarbleAppPublication.c."""
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import build_device as build
+
+REPO = Path(__file__).resolve().parents[2]
+SOURCE = (REPO / 'package/MarbleAppPublication.c').read_text()
+DEVICE = (REPO / 'scripts/build_device.py').read_text()
+
+
+class LaunchServicesPolicy(unittest.TestCase):
+    def test_reuse_marker_requires_an_existing_database(self):
+        """A fresh Data volume must not latch the reuse marker."""
+        marker_write = SOURCE.index("vnode_open(ls_marker, O_CREAT")
+        guard = SOURCE.rindex("if (looked || removed)", 0, marker_write)
+        self.assertLess(guard, marker_write)
+        self.assertIn("if (looked || removed) {", SOURCE[guard:guard + 30])
+
+    def test_first_boot_semaphore_is_created_on_both_paths(self):
+        """lsd skips its container cleanup only when the semaphore exists."""
+        calls = [m.start() for m in re.finditer(r'createFirstBootSem\(process, scratch\)', SOURCE)]
+        self.assertEqual(len(calls), 2, 'semaphore must be created on the reuse and rebuild paths')
+        self.assertIn('"com.apple.lsd.firstboot"', SOURCE)
+
+    def test_diagnostics_reach_the_kernel_log(self):
+        """Kernel printf is a no-op; the policy diagnostics must use IOLog."""
+        self.assertNotRegex(SOURCE, r'(?<![A-Za-z_])printf\("MarbleApps')
+        self.assertIn('IOLog("MarbleApps: LaunchServices reused', SOURCE)
+        self.assertIn('IOLog("MarbleApps: LaunchServices databases=', SOURCE)
+
+    def test_marker_version_matches_the_kernel_rewrite(self):
+        source_marker = re.search(r'"/private/var/db/\.marble-ls-bindfs-(v\d+)"', SOURCE).group(1)
+        self.assertIn(f"/private/var/db/.marble-ls-bindfs-{source_marker}".encode(), DEVICE.encode())
+        rewrite = re.search(r"old\.replace\(b'(v\d+)',\s*b'(v\d+)'\)", DEVICE)
+        self.assertIsNotNone(rewrite, 'marker rewrite missing from build_device.py')
+        self.assertEqual(rewrite.group(1), source_marker)
+        self.assertEqual(len(rewrite.group(1)), len(rewrite.group(2)),
+                         'the in-place kernel rewrite needs equal-length markers')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -14,7 +14,34 @@
 
 volatile int marble_ls_store_status = -1;
 volatile int marble_ls_store_error;
+volatile int marble_ls_sem_error;
+extern void IOLog(const char *, ...);
 void native_marble_ls_store_rebuild(proc_t, user_addr_t);
+
+/* lsd checks this semaphore at startup; when it is absent it runs
+ * _LSServerCleanEphemeralMobileContainersForFirstBoot() and deletes the
+ * containers our early daemons just created. */
+static int createFirstBootSem(proc_t process, user_addr_t scratch)
+{
+    static const char firstboot_sem[] = "com.apple.lsd.firstboot";
+    int sem_err = copyout(firstboot_sem, scratch + 0xc00, sizeof(firstboot_sem));
+    if (!sem_err) {
+        struct sem_open_args sreq = {
+            .name = scratch + 0xc00,
+            .oflag = O_CREAT,
+            .mode = 0666,
+            .value = 0,
+        };
+        user_addr_t sem_fd = 0;
+        sem_err = sem_open(process, &sreq, &sem_fd);
+        if (!sem_err) {
+            struct sem_close_args creq = {.sem = sem_fd};
+            int32_t cres = 0;
+            (void)sem_close(process, &creq, &cres);
+        }
+    }
+    return sem_err;
+}
 
 static int names(const char *path, const char *prefix, char (*result)[64], unsigned capacity, unsigned *count)
 {
@@ -87,25 +114,10 @@ void native_marble_ls_store_rebuild(proc_t process, user_addr_t scratch)
         vnode_t mvp = NULLVP;
         if (vnode_lookup(ls_marker, VNODE_LOOKUP_NOFOLLOW, &mvp, vfs_context_current()) == 0) {
             vnode_put(mvp);
-            static const char firstboot_sem[] = "com.apple.lsd.firstboot";
-            int sem_err = copyout(firstboot_sem, scratch + 0xc00, sizeof(firstboot_sem));
-            if (!sem_err) {
-                struct sem_open_args sreq = {
-                    .name = scratch + 0xc00,
-                    .oflag = O_CREAT,
-                    .mode = 0666,
-                    .value = 0,
-                };
-                user_addr_t sem_fd = 0;
-                sem_err = sem_open(process, &sreq, &sem_fd);
-                if (!sem_err) {
-                    struct sem_close_args creq = {.sem = sem_fd};
-                    int32_t cres = 0;
-                    (void)sem_close(process, &creq, &cres);
-                }
-            }
+            const int sem_err = createFirstBootSem(process, scratch);
+            marble_ls_sem_error = sem_err;
             marble_ls_store_status = 0;
-            printf("MarbleApps: LaunchServices reused (marker present, firstboot sem=%d)\n", sem_err);
+            IOLog("MarbleApps: LaunchServices reused (marker present, firstboot sem=%d)\n", sem_err);
             return;
         }
     }
@@ -159,14 +171,24 @@ void native_marble_ls_store_rebuild(proc_t process, user_addr_t scratch)
         }
     }
     if (!marble_ls_store_error) {
-        vnode_t mvp = NULLVP;
-        if (vnode_open(ls_marker, O_CREAT | FWRITE | O_TRUNC, 0600, 0, &mvp, vfs_context_current()) == 0 && mvp) {
-            (void)vnode_close(mvp, FWRITE, vfs_context_current());
+        /* Always create the semaphore on the rebuild path too, so lsd never
+         * wipes the containers created during this boot. */
+        marble_ls_sem_error = createFirstBootSem(process, scratch);
+        /* Only latch the reuse marker once a LaunchServices database actually
+         * existed. A fresh Data volume has none (looked == 0, removed == 0);
+         * marking it there made every later boot reuse the placeholder state
+         * that lsd generated on the first boot. */
+        if (looked || removed) {
+            vnode_t mvp = NULLVP;
+            if (vnode_open(ls_marker, O_CREAT | FWRITE | O_TRUNC, 0600, 0, &mvp, vfs_context_current()) == 0 && mvp) {
+                (void)vnode_close(mvp, FWRITE, vfs_context_current());
+            }
         }
     }
 done:
     marble_ls_store_status = (int)(removed * 1000 + looked);
-    printf("MarbleApps: LaunchServices databases=%u containers=%u error=%d\n", removed, looked, marble_ls_store_error);
+    IOLog("MarbleApps: LaunchServices databases=%u containers=%u error=%d sem=%d\n",
+          removed, looked, marble_ls_store_error, marble_ls_sem_error);
     if (containers) kfree_data(containers, 128 * 64);
     if (files) kfree_data(files, 8 * 64);
     if (path) kfree_data(path, 256);
