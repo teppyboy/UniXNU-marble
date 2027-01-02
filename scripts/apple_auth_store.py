@@ -781,11 +781,216 @@ def _patch_compat_passd_store(src: Path, work_src: Path) -> Path:
     return work_src
 
 
+def _patch_compat_mescal_fallback(work_src: Path) -> Path:
+    """Fall back from stubbed unixnu-sapd (:8099/sign) to unixnu-anisetted (:6969/mescal-sign)."""
+    text = work_src.read_text(encoding='utf-8')
+    old_fn = '''static NSData *
+rw_sapd_sign(NSData *data)
+{
+\tif (t_in_sapd_sign > 0 || data == nil || ![data isKindOfClass:[NSData class]] ||
+\t    data.length == 0 || data.length > 4 * 1024 * 1024) {
+\t\treturn nil;
+\t}
+\tif (rw_is_main_thread()) {
+\t\treturn nil;
+\t}
+\tif (rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb) || !rw_sapd_probe_ready()) {
+\t\treturn nil;
+\t}
+\tt_in_sapd_sign++;
+\tlong status = 0;
+\tint conn_err = 0;
+\tNSData *body = rw_loopback_http_request(8099u, "/sign", @"POST",
+\t    @{ @"Content-Type": @"application/octet-stream" }, data,
+\t    250, 8000, 65536u, &status, &conn_err);
+\tt_in_sapd_sign--;
+\tif (status > 0) {
+\t\trw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
+\t\t__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
+\t} else {
+\t\tint64_t base_ms = 3000LL, max_ms = 30000LL;
+\t\trw_sapd_backoff_bounds_ms(conn_err, &base_ms, &max_ms);
+\t\trw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, base_ms, max_ms);
+\t\tif (conn_err != 0) {
+\t\t\trw_cb_fail(&g_sapd_port_mu, &g_sapd_port_cb, base_ms, max_ms);
+\t\t\t__atomic_store_n(&g_sapd_alive_until_ms, 0LL, __ATOMIC_RELEASE);
+\t\t}
+\t}
+\treturn (status == 200 && body.length > 0) ? body : nil;
+}'''
+    new_fn = '''static pthread_mutex_t g_mescal_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static rw_backoff_state_t g_mescal_cb = { 0u, 0LL };
+
+static NSData *
+rw_sapd_sign(NSData *data)
+{
+\tif (t_in_sapd_sign > 0 || data == nil || ![data isKindOfClass:[NSData class]] ||
+\t    data.length == 0 || data.length > 4 * 1024 * 1024) {
+\t\treturn nil;
+\t}
+\tif (rw_is_main_thread()) {
+\t\treturn nil;
+\t}
+\tif (!rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb) && rw_sapd_probe_ready()) {
+\t\tt_in_sapd_sign++;
+\t\tlong status = 0;
+\t\tint conn_err = 0;
+\t\tNSData *body = rw_loopback_http_request(8099u, "/sign", @"POST",
+\t\t    @{ @"Content-Type": @"application/octet-stream" }, data,
+\t\t    250, 8000, 65536u, &status, &conn_err);
+\t\tt_in_sapd_sign--;
+\t\tif (status > 0) {
+\t\t\trw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
+\t\t\t__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
+\t\t} else {
+\t\t\tint64_t base_ms = 3000LL, max_ms = 30000LL;
+\t\t\trw_sapd_backoff_bounds_ms(conn_err, &base_ms, &max_ms);
+\t\t\trw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, base_ms, max_ms);
+\t\t\tif (conn_err != 0) {
+\t\t\t\trw_cb_fail(&g_sapd_port_mu, &g_sapd_port_cb, base_ms, max_ms);
+\t\t\t\t__atomic_store_n(&g_sapd_alive_until_ms, 0LL, __ATOMIC_RELEASE);
+\t\t\t}
+\t\t}
+\t\tif (status == 200 && body.length > 0) {
+\t\t\treturn body;
+\t\t}
+\t}
+\tif (rw_cb_is_open(&g_mescal_cb_mu, &g_mescal_cb)) {
+\t\treturn nil;
+\t}
+\tt_in_sapd_sign++;
+\tlong mstatus = 0;
+\tint merr = 0;
+\tNSData *mbody = rw_loopback_http_request(6969u, "/mescal-sign", @"POST",
+\t    @{ @"Content-Type": @"application/octet-stream" }, data,
+\t    250, 8000, 65536u, &mstatus, &merr);
+\tt_in_sapd_sign--;
+\tif (mstatus == 200 && mbody.length > 0) {
+\t\trw_cb_ok(&g_mescal_cb_mu, &g_mescal_cb);
+\t\treturn mbody;
+\t}
+\tint64_t base_ms = 3000LL, max_ms = 30000LL;
+\trw_sapd_backoff_bounds_ms(merr, &base_ms, &max_ms);
+\trw_cb_fail(&g_mescal_cb_mu, &g_mescal_cb, base_ms, max_ms);
+\treturn nil;
+}'''
+    if old_fn not in text:
+        raise SystemExit('AppleAuthStoreCompat.mm rw_sapd_sign anchor missing')
+    work_src.write_text(text.replace(old_fn, new_fn, 1), encoding='utf-8')
+    return work_src
+
+
+def _patch_compat_music_http3(work_src: Path) -> Path:
+    """Disable HTTP/3 on Apple Music/iTunes/App Store hosts alongside amp-api/mzstatic."""
+    text = work_src.read_text(encoding='utf-8')
+    old = 'if (host != nil && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"])) {'
+    new = (
+        'if (host != nil && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"] || '
+        '[host containsString:@"music.apple.com"] || [host containsString:@"itunes.apple.com"] || '
+        '[host containsString:@"apps.apple.com"])) {'
+    )
+    if old not in text:
+        raise SystemExit('AppleAuthStoreCompat.mm HTTP/3 host filter anchor missing')
+    work_src.write_text(text.replace(old, new, 1), encoding='utf-8')
+    return work_src
+
+
+def _patch_compat_music_store_role(src_header: Path, out_header: Path) -> Path:
+    """Move Music and musicd from fp_guard_only to store_proc (keeps fp_guard active)."""
+    text = src_header.read_text(encoding='utf-8')
+    old_fp = '\t\t"Music",\n'
+    old_md = '\t\t"musicd",\n'
+    old_store = '\t\t"itunesstored",\n'
+    if old_fp not in text or old_md not in text or old_store not in text:
+        raise SystemExit('compat_policy.h Music/musicd store-role anchors missing')
+    text = text.replace(old_fp, '', 1).replace(old_md, '', 1)
+    text = text.replace(old_store, old_store + '\t\t"Music",\n\t\t"musicd",\n', 1)
+    out_header.write_text(text, encoding='utf-8')
+    return out_header
+
+
+def _patch_compat_store_session_http3(work_src: Path) -> Path:
+    """Disable HTTP/3/QUIC on NSURLSessionConfiguration created by store procs (AppStore/Music)."""
+    text = work_src.read_text(encoding='utf-8')
+    anchor_fn = '\tstatic bool done_req = false;\n'
+    anchor_hook = (
+        '\tif (!done_req) {\n'
+        '\t\tif (rw_hook_method("NSMutableURLRequest", "initWithURL:cachePolicy:timeoutInterval:", false,\n'
+        '\t\t        (IMP)hook_mreq_initURL, (IMP *)&orig_mreq_initURL)) {\n'
+        '\t\t\trw_hook_method("NSMutableURLRequest", "setURL:", false,\n'
+        '\t\t\t    (IMP)hook_mreq_setURL, (IMP *)&orig_mreq_setURL);\n'
+        '\t\t\tdone_req = true;\n'
+        '\t\t\t__atomic_store_n(&g_store_req_done, 1, __ATOMIC_RELEASE);\n'
+        '\t\t}\n'
+        '\t}\n'
+    )
+    anchor_helper = 'static void (*orig_mreq_setURL)(id, SEL, NSURL *);\n'
+    if anchor_fn not in text or anchor_hook not in text or anchor_helper not in text:
+        raise SystemExit('AppleAuthStoreCompat.mm store NSURLSessionConfiguration anchor missing')
+    helper_code = '''static id (*orig_store_cfg_default)(id, SEL);
+static id (*orig_store_cfg_ephemeral)(id, SEL);
+
+static void
+rw_store_disable_cfg_http3(id cfg)
+{
+\tif (!g_is_store_proc || cfg == nil) {
+\t\treturn;
+\t}
+\tSEL setAllowsH3 = sel_registerName("set_allowsHTTP3:");
+\tif ([cfg respondsToSelector:setAllowsH3]) {
+\t\t((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, setAllowsH3, NO);
+\t}
+}
+
+static id
+hook_store_cfg_default(id self, SEL _cmd)
+{
+\tid (*orig_fn)(id, SEL) = __atomic_load_n(&orig_store_cfg_default, __ATOMIC_ACQUIRE);
+\tid cfg = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+\trw_store_disable_cfg_http3(cfg);
+\treturn cfg;
+}
+
+static id
+hook_store_cfg_ephemeral(id self, SEL _cmd)
+{
+\tid (*orig_fn)(id, SEL) = __atomic_load_n(&orig_store_cfg_ephemeral, __ATOMIC_ACQUIRE);
+\tid cfg = orig_fn != NULL ? orig_fn(self, _cmd) : nil;
+\trw_store_disable_cfg_http3(cfg);
+\treturn cfg;
+}
+
+'''
+    hook_code = '''\tstatic bool done_cfg_h3 = false;
+\tif (!done_cfg_h3 && objc_getClass("NSURLSessionConfiguration") != Nil) {
+\t\tint h3_cnt = 0;
+\t\th3_cnt += rw_hook_method("NSURLSessionConfiguration", "defaultSessionConfiguration", true,
+\t\t    (IMP)hook_store_cfg_default, (IMP *)&orig_store_cfg_default) ? 1 : 0;
+\t\th3_cnt += rw_hook_method("NSURLSessionConfiguration", "ephemeralSessionConfiguration", true,
+\t\t    (IMP)hook_store_cfg_ephemeral, (IMP *)&orig_store_cfg_ephemeral) ? 1 : 0;
+\t\tif (h3_cnt > 0) {
+\t\t\tdone_cfg_h3 = true;
+\t\t}
+\t}
+'''
+    text = text.replace(anchor_helper, helper_code + anchor_helper, 1)
+    text = text.replace(anchor_hook, anchor_hook + hook_code, 1)
+    work_src.write_text(text, encoding='utf-8')
+    return work_src
+
+
 def build_compat(src_root: Path, sdk: str, target: str, out: Path) -> Path:
+    _patch_compat_music_store_role(
+        src_root / 'compat/compat_policy.h',
+        out / 'compat_policy.h',
+    )
     src = _patch_compat_passd_store(
         src_root / 'compat/AppleAuthStoreCompat.mm',
         out / 'AppleAuthStoreCompat.patched.mm',
     )
+    src = _patch_compat_mescal_fallback(src)
+    src = _patch_compat_music_http3(src)
+    src = _patch_compat_store_session_http3(src)
     dylib = out / 'libunixnu_apple_auth_store.dylib'
     run([
         'xcrun', 'clang++',
@@ -797,6 +1002,7 @@ def build_compat(src_root: Path, sdk: str, target: str, out: Path) -> Path:
         '-fobjc-arc',
         '-Wl,-not_for_dyld_shared_cache',
         '-install_name', '/usr/lib/libunixnu_apple_auth_store.dylib',
+        f'-I{out}',
         f'-I{src_root / "compat"}',
         f'-I{src_root / "anisetted"}',
         str(src),

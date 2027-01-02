@@ -492,6 +492,106 @@ static FairPlayAutoEnroll g_fpenroll;
             self.assertIn('set_error_locked("setup_exception")', text)
             self.assertNotIn('memrchr', text)
 
+    def test_compat_mescal_fallback_patch(self):
+        fixture = '''static NSData *
+rw_sapd_sign(NSData *data)
+{
+\tif (t_in_sapd_sign > 0 || data == nil || ![data isKindOfClass:[NSData class]] ||
+\t    data.length == 0 || data.length > 4 * 1024 * 1024) {
+\t\treturn nil;
+\t}
+\tif (rw_is_main_thread()) {
+\t\treturn nil;
+\t}
+\tif (rw_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb) || !rw_sapd_probe_ready()) {
+\t\treturn nil;
+\t}
+\tt_in_sapd_sign++;
+\tlong status = 0;
+\tint conn_err = 0;
+\tNSData *body = rw_loopback_http_request(8099u, "/sign", @"POST",
+\t    @{ @"Content-Type": @"application/octet-stream" }, data,
+\t    250, 8000, 65536u, &status, &conn_err);
+\tt_in_sapd_sign--;
+\tif (status > 0) {
+\t\trw_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
+\t\t__atomic_store_n(&g_sapd_alive_until_ms, rw_monotonic_ms() + 5000LL, __ATOMIC_RELEASE);
+\t} else {
+\t\tint64_t base_ms = 3000LL, max_ms = 30000LL;
+\t\trw_sapd_backoff_bounds_ms(conn_err, &base_ms, &max_ms);
+\t\trw_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, base_ms, max_ms);
+\t\tif (conn_err != 0) {
+\t\t\trw_cb_fail(&g_sapd_port_mu, &g_sapd_port_cb, base_ms, max_ms);
+\t\t\t__atomic_store_n(&g_sapd_alive_until_ms, 0LL, __ATOMIC_RELEASE);
+\t\t}
+\t}
+\treturn (status == 200 && body.length > 0) ? body : nil;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'compat.mm'
+            p.write_text(fixture, encoding='utf-8')
+            store._patch_compat_mescal_fallback(p)
+            text = p.read_text(encoding='utf-8')
+            self.assertIn('rw_loopback_http_request(6969u, "/mescal-sign"', text)
+            self.assertIn('g_mescal_cb_mu', text)
+            self.assertIn('if (status == 200 && body.length > 0)', text)
+
+    def test_compat_music_http3_patch(self):
+        fixture = (
+            '\tif (host != nil && ([host containsString:@"amp-api"] || '
+            '[host containsString:@"mzstatic.com"])) {\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'compat.mm'
+            p.write_text(fixture, encoding='utf-8')
+            store._patch_compat_music_http3(p)
+            text = p.read_text(encoding='utf-8')
+            self.assertIn('music.apple.com', text)
+            self.assertIn('itunes.apple.com', text)
+            self.assertIn('apps.apple.com', text)
+
+    def test_compat_music_store_role_and_session_http3_patch(self):
+        policy = (
+            'rw_proc_is_fp_guard_only(const char *proc) {\n'
+            '\t\t"absd",\n\t\t"Music",\n\t\t"musicd",\n\t\t"atc",\n}\n'
+            'rw_proc_is_store_proc(const char *proc) {\n'
+            '\t\t"itunesstored",\n}\n'
+        )
+        compat = (
+            'static void (*orig_mreq_setURL)(id, SEL, NSURL *);\n'
+            'static void install_store_hooks(void) {\n'
+            '\tstatic bool done_req = false;\n'
+            '\tif (!done_req) {\n'
+            '\t\tif (rw_hook_method("NSMutableURLRequest", "initWithURL:cachePolicy:timeoutInterval:", false,\n'
+            '\t\t        (IMP)hook_mreq_initURL, (IMP *)&orig_mreq_initURL)) {\n'
+            '\t\t\trw_hook_method("NSMutableURLRequest", "setURL:", false,\n'
+            '\t\t\t    (IMP)hook_mreq_setURL, (IMP *)&orig_mreq_setURL);\n'
+            '\t\t\tdone_req = true;\n'
+            '\t\t\t__atomic_store_n(&g_store_req_done, 1, __ATOMIC_RELEASE);\n'
+            '\t\t}\n'
+            '\t}\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / 'compat_policy.h'
+            hp.write_text(policy, encoding='utf-8')
+            hp_out = Path(td) / 'out_policy.h'
+            store._patch_compat_music_store_role(hp, hp_out)
+            pt = hp_out.read_text(encoding='utf-8')
+            fp_block, store_block = pt.split('rw_proc_is_store_proc')
+            self.assertNotIn('"Music"', fp_block)
+            self.assertNotIn('"musicd"', fp_block)
+            self.assertIn('"Music"', store_block)
+            self.assertIn('"musicd"', store_block)
+            cp = Path(td) / 'compat.mm'
+            cp.write_text(compat, encoding='utf-8')
+            store._patch_compat_store_session_http3(cp)
+            ct = cp.read_text(encoding='utf-8')
+            self.assertIn('hook_store_cfg_default', ct)
+            self.assertIn('hook_store_cfg_ephemeral', ct)
+            self.assertIn('set_allowsHTTP3:', ct)
+
     def test_nacd_patch_port_and_identity(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
