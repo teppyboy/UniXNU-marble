@@ -109,6 +109,17 @@ def main():
             ('symlink', f'{jb}/var/lib/dpkg', '/var/jb/Library/dpkg'),
             ('symlink', f'{jb}/dev', '/dev'),
             ('symlink', f'{jb}/rootfs', '/'),
+            ('symlink', f'{jb}/System/Library/CoreServices/SystemVersion.plist',
+             '/System/Library/CoreServices/SystemVersion.plist'),
+            ('symlink', f'{jb}/bin/df', '/bin/df'),
+            ('symlink', f'{jb}/etc/hosts', '/etc/hosts'),
+            ('symlink', f'{jb}/etc/hosts.equiv', '/etc/hosts.equiv'),
+            ('symlink', f'{jb}/private/preboot', '/private/preboot'),
+            ('symlink', f'{jb}/sbin/mount', '/sbin/mount'),
+            ('symlink', f'{jb}/usr/share/zoneinfo', '/usr/share/zoneinfo'),
+            ('symlink', f'{jb}/usr/share/misc/trace.codes', '/usr/share/misc/trace.codes'),
+            ('symlink', f'{jb}/var/db/timezone', '/var/db/timezone'),
+            ('symlink', f'{jb}/var/run/utmpx', '/var/run/utmpx'),
         ]
         res = subprocess.run([str(exe), '--root', str(rh), '--no-chown', '--allow-symlinks'],
                              input=make_tar(rh_entries), capture_output=True)
@@ -120,7 +131,9 @@ def main():
         for label, entries in [
             ('rel-escape', [('dir', 'd'), ('symlink', 'd/s', '../../../escape')]),
             ('rel-escape-deep', [('dir', 'd/e'), ('symlink', 'd/e/s', '../../../x')]),
+            ('rel-double-slash', [('dir', 'usr/lib'), ('symlink', 'usr/lib/l', '..//local/lib/l')]),
             ('abs-etc', [('symlink', 's', '/etc/passwd')]),
+            ('abs-system-other', [('symlink', 's', '/System/Library/CoreServices/Other.plist')]),
             ('abs-dotdot', [('symlink', 's', '/private/var/../etc/passwd')]),
             ('abs-dot', [('symlink', 's', '/var/jb/./x')]),
             ('abs-double-slash', [('symlink', 's', '//var/jb/x')]),

@@ -290,7 +290,14 @@ static bool safe_absolute_symlink_target(const char *target) {
             (seg == 2 && start[0] == '.' && start[1] == '.')) return false;
         if (*p == '/') p++;
     }
-    static const char *const exact[] = { "/dev", "/private/var", "/var/jb" };
+    static const char *const exact[] = {
+        "/dev", "/private/var", "/var/jb",
+        /* Stock read-only OS targets linked by the RootHide bootstrap. */
+        "/System/Library/CoreServices/SystemVersion.plist",
+        "/bin/df", "/etc/hosts", "/etc/hosts.equiv", "/private/preboot",
+        "/sbin/mount", "/usr/share/zoneinfo", "/usr/share/misc/trace.codes",
+        "/var/db/timezone", "/var/run/utmpx",
+    };
     for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
         if (strcmp(target, exact[i]) == 0) return true;
     }
