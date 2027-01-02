@@ -248,7 +248,7 @@ class BoardConfig(unittest.TestCase):
             self.assertIn(expected, args)
         disabled = next(arg for arg in args if arg.startswith('sheng-disable-jobs='))
         jobs = disabled.split('=', 1)[1].split(',')
-        self.assertNotIn('com.apple.fairplayd.H2', jobs)
+        self.assertIn('com.apple.fairplayd.H2', jobs)
 
     def test_metal_mounts_appleauth_overlay(self):
         text = (ROOT / 'package/MarbleMetal.c').read_text()

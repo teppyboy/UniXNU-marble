@@ -100,7 +100,7 @@
   "sheng-aks-sls=3",
   "marble-display-scale=3",
   "marble-ui-identity=1601",
-  "sheng-disable-jobs=com.apple.lskdd",
+  "sheng-disable-jobs=com.apple.lskdd,com.apple.fairplayd.H2",
   "ios-auth-compat=1",
   "ios-store-compat=1",
   "unixnu-fp-pager=1",
