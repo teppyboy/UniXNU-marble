@@ -55,11 +55,13 @@ def entitlements(path):
     return plistlib.loads(value.encode()) if value.strip() else {}
 
 
-def sign(path, identifier=None, entitlement_file=None):
+def sign(path, identifier=None, entitlement_file=None, pagesize=4096):
+    if pagesize not in (4096, 16384):
+        raise ValueError(f'Unsupported pagesize: {pagesize}')
     options = ['--identifier', identifier] if identifier else ['--preserve-metadata=identifier,entitlements,flags']
     if entitlement_file:
         options += ['--entitlements', str(entitlement_file)]
-    run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256', *options, path)
+    run('codesign', '--force', '--sign', '-', '--pagesize', str(pagesize), '--digest-algorithm', 'sha256', *options, path)
     run('codesign', '--verify', '--strict', path)
 
 
@@ -69,6 +71,9 @@ def build(os_root, output, profile=None):
     os_target = spec.get('target', 'ios27')
     os_build = spec.get('build', '24A446')
     deployment = spec.get('deployment_target', 'arm64e-apple-ios27.0')
+    pagesize = int(spec.get('pagesize', 4096))
+    if pagesize not in (4096, 16384):
+        raise ValueError(f'Unsupported pagesize: {pagesize}')
     output.mkdir(parents=True, exist_ok=True)
     (output / 'report.json').unlink(missing_ok=True)
     # Preflight every input before creating executable outputs.
@@ -86,10 +91,10 @@ def build(os_root, output, profile=None):
             '-Wl,-reexport_framework,Foundation', '-Wl,-compatibility_version,3000',
             '-Wl,-current_version,5027.0.69',
             '-o', work / 'lib/UniXNUAppSync.dylib')
-        sign(work / 'lib/UniXNUAppSync.dylib', 'org.unixnu.appsync')
+        sign(work / 'lib/UniXNUAppSync.dylib', 'org.unixnu.appsync', pagesize=pagesize)
         # installd may not start processes: the signer is a library it loads.
         signing = signer.build(work / 'lib' / signer.LIBRARY, target=deployment)
-        sign(work / 'lib' / signer.LIBRARY, 'org.unixnu.ldid')
+        sign(work / 'lib' / signer.LIBRARY, 'org.unixnu.ldid', pagesize=pagesize)
         shutil.copytree(Path(signing['cache']) / 'licenses', work / 'libexec/appsync-licenses')
         run('xcrun', 'clang', *flags, ROOT / 'appinst.m', '-o', work / 'libexec/unixnu-appinst')
         entitlement_file = work / 'appinst-entitlements.plist'
@@ -97,7 +102,7 @@ def build(os_root, output, profile=None):
             'application-identifier': 'org.unixnu.appinst', 'platform-application': True,
             'com.apple.private.mobileinstall.allowedSPI': ['Install', 'InstallForLaunchServices'],
             'com.apple.security.exception.mach-lookup.global-name': ['com.apple.mobile.installd']}))
-        sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file)
+        sign(work / 'libexec/unixnu-appinst', 'org.unixnu.appinst', entitlement_file, pagesize=pagesize)
         # Sign complete bundles so Info.plist and resource envelopes remain
         # consistent when the copies appear at their original system paths.
         for source, dest in ((HELPER, 'helper'), (SPRINGBOARD, SPRINGBOARD_COPY)):
@@ -110,7 +115,7 @@ def build(os_root, output, profile=None):
             identity = details(original)['identifier']
             target.write_bytes(patched[dest])
             target.chmod(0o755)
-            sign(target)
+            sign(target, pagesize=pagesize)
             if entitlements(target) != before or details(target)['identifier'] != identity:
                 raise ValueError('OS entitlements or identifier changed: ' + source)
             originals[source] = dict(sha256=pin, entitlements_preserved=True)

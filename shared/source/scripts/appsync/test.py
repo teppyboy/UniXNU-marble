@@ -58,6 +58,23 @@ class MachOTests(unittest.TestCase):
         for data in (fixture()[:20], fixture()[:40]):
             with self.assertRaises(ValueError):
                 add_dylib(data, build.DYLIB, digest(data))
+
+    def test_sign_pagesize_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            sample = Path(td) / 'bin'
+            sample.write_bytes(b'x')
+            with self.assertRaisesRegex(ValueError, 'pagesize'):
+                build.sign(sample, 'org.test', pagesize=8192)
+            calls = []
+            def fake_run(*args, capture=False):
+                calls.append([str(a) for a in args])
+            orig = build.run
+            build.run = fake_run
+            try:
+                build.sign(sample, 'org.test', pagesize=16384)
+            finally:
+                build.run = orig
+            self.assertIn('16384', calls[0])
         with self.assertRaisesRegex(ValueError, 'does not fit'):
             add_dylib(fixture(), '/' + 'x' * 256, digest(fixture()))
 

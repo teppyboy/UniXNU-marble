@@ -1,0 +1,20 @@
+{
+  "target": "ios27-24c101",
+  "build": "24C101",
+  "deployment_target": "arm64e-apple-ios27.2",
+  "pagesize": 16384,
+  "pins": {
+    "usr/libexec/installd": [
+      "libexec/installd",
+      "def758438b221861c9c77a37799dfe8bc00a073ead1c869cd638d4e44429c1f0"
+    ],
+    "System/Library/PrivateFrameworks/MobileInstallation.framework/XPCServices/com.apple.MobileInstallationHelperService.xpc/com.apple.MobileInstallationHelperService": [
+      "helper/com.apple.MobileInstallationHelperService",
+      "54eda69b86dc398681092a6788970489b3230c6e4cea597b85a2d5d2a04bc9d0"
+    ],
+    "System/Library/CoreServices/SpringBoard.app/SpringBoard": [
+      "coreservices/SpringBoard.app/SpringBoard",
+      "0069656bf7117688b7ba2341e70bc0715da6f7bcb64c3794f0ed92c7c2428951"
+    ]
+  }
+}
