@@ -19,6 +19,10 @@ struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bss
 static struct ui_request ui;
 static struct { bool pending, enabled; unsigned revision; } radio;
 static struct { struct nw_power_save_status state; unsigned revision; u64 retry_at; } power_save;
+static char country_alpha2[3];
+static bool country_pending, country_applied;
+static u64 country_retry_at;
+static unsigned country_attempts;
 /* Keep the submitted channel list until the matching hardware completion.
  * CoreWiFi can request the next band while the first is still off-channel. */
 static struct ui_request next_scan;
@@ -265,6 +269,7 @@ int nw_mainline_init(void) {
   memzero_explicit(&ui, sizeof(ui)); bss_count = rx_drops = 0; scan_ack_pending = false;
   memset(&radio, 0, sizeof(radio)); radio.enabled = true; disconnect_waiting = false; cancel_scan();
   memset(&power_save, 0, sizeof(power_save)); power_save.state.requested = 2; power_save.state.pending = true;
+  memset(country_alpha2, 0, sizeof(country_alpha2)); country_pending = country_applied = false; country_retry_at = 0; country_attempts = 0;
   join_waiting = false; join_deadline = 0;
   INIT_WORK(&transmit_work, transmit_run);
   /* Keep the UI snapshot outside the kernel collection's fixed data gap. */
@@ -375,6 +380,22 @@ void nw_wifi_power(int enabled) {
   }
   join_waiting = false;
   clear_connection(enabled ? NW_STA_IDLE : NW_STA_OFF); epoch++; lx_shared_spin_unlock(&boundary_lock);
+}
+int nw_wifi_set_country(const char *alpha2) {
+  if (!alpha2) return -EINVAL;
+  char a = alpha2[0], b = alpha2[1];
+  if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+  if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+  if (!((a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z') || (a == '0' && b == '0'))) return -EINVAL;
+  char cc[3] = { a, b, 0 };
+  lx_shared_spin_lock(&boundary_lock);
+  if (stopping) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
+  const bool changed = memcmp(country_alpha2, cc, 2) != 0;
+  if (changed || !country_applied) {
+    memcpy(country_alpha2, cc, sizeof(cc));
+    country_pending = true; country_attempts = 0; country_retry_at = 0;
+  }
+  lx_shared_spin_unlock(&boundary_lock); return 0;
 }
 int nw_wifi_power_save(unsigned mode) {
   if (mode > 2) return -EINVAL;
@@ -507,6 +528,22 @@ void nw_mainline_run(void) {
     nw_mainline_poll();
     return;
   }
+  bool country_ready; char country[3];
+  lx_shared_spin_lock(&boundary_lock);
+  country_ready = country_pending && radio.enabled && !radio.pending && lx_now_ms() >= country_retry_at;
+  memcpy(country, country_alpha2, sizeof(country));
+  lx_shared_spin_unlock(&boundary_lock);
+  if (country_ready) {
+    const int result = nw_cfg80211_set_country(country);
+    lx_shared_spin_lock(&boundary_lock);
+    if (!result) { country_pending = false; country_applied = true; country_attempts = 0; }
+    else if (result == -ENETDOWN) country_retry_at = lx_now_ms() + 500;
+    else if ((result == -EBUSY || result == -EAGAIN) && ++country_attempts < 3)
+      country_retry_at = lx_now_ms() + 250 * country_attempts;
+    else { country_pending = false; country_attempts = 0; }
+    lx_shared_spin_unlock(&boundary_lock);
+    if (result) lx_log(3, "wifi: country %c%c request failed: %d", country[0], country[1], result);
+  }
   struct nw_power_save_status ps; unsigned ps_revision;
   lx_shared_spin_lock(&boundary_lock);
   ps = power_save.state; ps_revision = power_save.revision;
@@ -589,6 +626,10 @@ unsigned nw_mainline_wait_ms(unsigned maximum) {
   u64 deadline = now + maximum;
   lx_shared_spin_lock(&boundary_lock);
   if (radio.pending || scan_ack_pending || queued_scan_ready()) deadline = now;
+  if (country_pending && radio.enabled && !radio.pending) {
+    if (!country_retry_at) deadline = now;
+    else if (country_retry_at < deadline) deadline = country_retry_at;
+  }
   if (scan_deadline && scan_deadline < deadline) deadline = scan_deadline;
   if (ui.operation == NW_CONTROL_SCAN_REQUEST) {
     if (!scan_sent && scan_retry_at < deadline) deadline = scan_retry_at;

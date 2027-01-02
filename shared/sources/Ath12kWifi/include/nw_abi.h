@@ -85,7 +85,10 @@ struct nw_wifi_link_info {
   uint32_t firmware_ps, mac_ps, mhi_device_state, mhi_pm_state, updates;
 };
 void nw_wifi_link_info_get(struct nw_wifi_link_info *out);
-uint32_t nw_wifi_card_capabilities(void);
+/* Apple80211 card capability bitmap: bit n in byte n / 8. Fills up to capacity bytes. */
+void nw_wifi_card_capabilities(uint8_t *out, size_t capacity);
+/* Request a regulatory country (two ASCII letters or "00" for world) on the wireless worker. */
+int nw_wifi_set_country(const char *alpha2);
 /* Regulatory channel snapshot: flags 1 disabled, 2 no initiating radiation, 4 radar. */
 struct nw_channel_info { uint32_t frequency, flags; int32_t max_power; };
 int nw_wifi_channel_count(void);

@@ -3,6 +3,7 @@
 #include "lx_pci.h"
 #include <net/cfg80211.h>
 #include "cfg80211/core.h"
+#include "cfg80211/reg.h"
 #include "cfg80211/rdev-ops.h"
 #include "cfg80211/nl80211.h"
 #include "cfg80211/trace.h"
@@ -437,6 +438,13 @@ int nw_cfg80211_set_power(int enabled) {
   int result = enabled ? dev_open(primary, NULL) : 0;
   if (enabled) radio_enabled = result == 0;
   rtnl_unlock(); return result;
+}
+int nw_cfg80211_set_country(const char *alpha2) {
+  if (!alpha2 || !alpha2[0] || !alpha2[1]) return -EINVAL;
+  if (!primary || !radio_enabled || !netif_running(primary)) return -ENETDOWN;
+  int result = regulatory_hint_user(alpha2, NL80211_USER_REG_HINT_USER);
+  if (!result) lx_log(4, "wifi: regulatory country %c%c requested", alpha2[0], alpha2[1]);
+  return result;
 }
 int nw_cfg80211_set_power_save(unsigned mode) {
   if (mode > 2) return -EINVAL;

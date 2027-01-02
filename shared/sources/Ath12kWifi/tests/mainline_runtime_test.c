@@ -239,6 +239,17 @@ static void reconnect_during_disconnect(void) {
   nw_mainline_run();
 }
 
+static void country_request(void) {
+  assert(nw_wifi_set_country("vn") == 0);
+  assert(!memcmp(country_alpha2, "VN", 2) && country_pending && !country_applied);
+  assert(nw_wifi_set_country("V1") == -EINVAL);
+  assert(nw_wifi_set_country(NULL) == -EINVAL);
+  nw_mainline_run();
+  assert(!country_pending && country_applied);
+  for (unsigned i = 0; i < 4; i++) { lx_pump(); ticks++; }
+  /* A repeated request is a no-op once the country was applied. */
+  assert(nw_wifi_set_country("VN") == 0 && !country_pending && country_applied);
+}
 static void notification_boundary(struct net_device *dev) {
   uint64_t session; assert(!nw_wifi_control_attach(&session));
   u8 bytes[64]; struct nw_control_builder info;
@@ -291,7 +302,7 @@ int main(void) {
   assert(starts == 1 && interfaces == 1);
   assert(!nw_cfg80211_set_power(0)); assert(!netif_running(dev) && !interfaces && stops == 1);
   assert(!nw_cfg80211_set_power(1)); assert(netif_running(dev) && interfaces == 1 && starts == 2);
-  data_boundary(dev); power_and_scan_ordering(dev); reconnect_during_disconnect(); join_channel_hint(); join_completion_and_signal(); notification_boundary(dev);
+  data_boundary(dev); power_and_scan_ordering(dev); reconnect_during_disconnect(); join_channel_hint(); join_completion_and_signal(); country_request(); notification_boundary(dev);
   nw_mainline_shutdown(); ieee80211_unregister_hw(expected_hw); ieee80211_free_hw(expected_hw);
   lx_exit_ieee80211_exit(); lx_exit_cfg80211_exit();
   for (unsigned i = 0; i < 10; i++) { lx_pump(); ticks++; }

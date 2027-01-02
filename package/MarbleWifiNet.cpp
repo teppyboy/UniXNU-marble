@@ -147,6 +147,8 @@ lck_mtx_t *gLock;
 bool gPower = true;
 bool gLinkSuppressed;   // hide the old station snapshot while an explicit disconnect drains
 bool gKeyed;   // the last join used a passphrase
+char gCountry[3];   // configured country code from the daemon (uppercase two letters + NUL)
+marble_wifi::WifiSecurity gJoinSecurity{marble_wifi::kAuthNone, marble_wifi::kCipherNone};
 uint32_t gRxFrames, gRxErrors; int gRxLastError;
 uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a buffer, frames that took a chain, the longest frame
 mbuf_t gRxHead, gRxTail;
@@ -598,9 +600,11 @@ int copy_association(const apple80211req &rq, assoc_parameters &out) {
   memset(&wire, 0, sizeof wire);
   return error;
 }
-// The regulatory country as the access points announce it (802.11d: the Country element, id 7, of the strongest network that has one), else "XX".
+// The configured country, else the regulatory country as the access points announce it (802.11d: the Country element, id 7, of the strongest network that has one), else "XX".
 void country(char cc[3]) {
-  cc[0] = 'X'; cc[1] = 'X'; cc[2] = 0; int best = -200; nw_bss_info b;
+  cc[0] = 'X'; cc[1] = 'X'; cc[2] = 0;
+  if (gCountry[0] >= 'A' && gCountry[0] <= 'Z' && gCountry[1] >= 'A' && gCountry[1] <= 'Z') { memcpy(cc, gCountry, 3); return; }
+  int best = -200; nw_bss_info b;
   for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
     if (nw_wifi_bss_get(i, &b) || b.signal_dbm <= best) continue;
     for (unsigned o = 0; o + 2 <= b.ie_len && o + 2 + b.ie[o + 1] <= b.ie_len; o += 2 + b.ie[o + 1])
@@ -610,6 +614,18 @@ void country(char cc[3]) {
 }
 int map_state(unsigned s) { switch (s) { case NW_STA_SCANNING: return 1; case NW_STA_AUTH: return 2; case NW_STA_ASSOC: case NW_STA_KEYS: return 3; case NW_STA_UP: return 4; default: return 0; } }
 
+// Security of the current association from its beacon elements; a keyed fallback is WPA2-PSK/CCMP.
+marble_wifi::WifiSecurity current_security(const nw_wifi_status &st) {
+  nw_bss_info b{};
+  for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+    if (nw_wifi_bss_get(i, &b) || memcmp(b.bssid, st.bssid, 6) || !b.ie_len) continue;
+    marble_wifi::WifiSecurity sec = marble_wifi::parseSecurity(b.ie, b.ie_len);
+    if (sec.auth) return sec;
+  }
+  if (gKeyed && gJoinSecurity.auth) return gJoinSecurity;
+  return { gKeyed ? marble_wifi::kAuthWpa2Psk : marble_wifi::kAuthNone,
+           gKeyed ? marble_wifi::kCipherAesCcm : marble_wifi::kCipherNone };
+}
 int get_channels_info(apple80211req &rq) {
   if (rq.req_len != sizeof(channels_info)) return EINVAL;
   auto *info = static_cast<channels_info *>(IOMallocData(sizeof(channels_info)));
@@ -730,15 +746,30 @@ int apple80211(bool set, apple80211req &rq) {
       struct Clear { assoc_parameters &p; ~Clear() { memset(&p, 0, sizeof p); } } clear{a};
       int error = copy_association(rq, a); if (error) return error;
       if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
-      // The station accepts open networks, WPA passphrases and a 32-byte PMK.
-      // Do not silently interpret an unknown cipher as a password or an open network.
-      if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
-                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) {
+      // The station accepts open networks, WPA/WPA3 passphrases and a 32-byte PMK. Wifid may label a
+      // passphrase with a pairwise cipher instead of APPLE80211_CIPHER_PWD (10); key length decides.
+      const bool hasPmk = a.key_length == 32 && a.key_cipher == 6;
+      const bool hasPassphrase = !hasPmk && a.key_length >= 8 && a.key_length <= 63;
+      if (a.key_length && !hasPmk && !hasPassphrase) {
         log(4, "wifi-net: rejected join cipher=%u key_length=%u", a.key_cipher, a.key_length);
         return EINVAL;
       }
+      if (hasPassphrase && a.key_cipher != 10)
+        log(6, "wifi-net: join cipher=%u with %u-byte key treated as passphrase", a.key_cipher, a.key_length);
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
+      {
+        nw_bss_info b{}; int best = -200; marble_wifi::WifiSecurity sec{marble_wifi::kAuthNone, marble_wifi::kCipherNone};
+        for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i) {
+          if (nw_wifi_bss_get(i, &b) || b.ssid_len != a.ssid_length || memcmp(b.ssid, a.ssid, a.ssid_length) ||
+              (hasBssid && memcmp(b.bssid, a.bssid, 6))) continue;
+          const int score = static_cast<int>(b.signal_dbm) + (b.freq_mhz >= 4900 ? 20 : 0);
+          if (score <= best) continue;
+          best = score; sec = marble_wifi::parseSecurity(b.ie, b.ie_len);
+        }
+        if (!sec.auth && hasKey) { sec.auth = marble_wifi::kAuthWpa2Psk; sec.cipher = marble_wifi::kCipherAesCcm; }
+        gJoinSecurity = sec;
+      }
       if (!gPower) return ENETDOWN;
       // Consult the physical snapshot too: a just-requested disconnect may not
       // have drained yet, even though getters already report the link as down.
@@ -799,7 +830,17 @@ int apple80211(bool set, apple80211req &rq) {
       gPowerProfile = in[0] != 0;
       return 0;
     }
-    case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
+    case kCountryCode: {
+      if (rq.req_len < 2 || rq.req_len > 4) return EINVAL;
+      char in[4] = {}; if (copy_in(rq, in, sizeof in)) return EFAULT;
+      char cc[3]; if (!marble_wifi::normalizeCountry(in, rq.req_len, cc)) return EINVAL;
+      const int error = nw_wifi_set_country(cc);
+      if (error) return error == -EINVAL ? EINVAL : ENETDOWN;
+      memcpy(gCountry, cc, 3);
+      log(6, "wifi-net: country set to %c%c", cc[0], cc[1]);
+      return 0;
+    }
+    case kLocale: case kAuthType: case kCipherKey: return 0;
     default: return EOPNOTSUPP;
     }
   }
@@ -821,16 +862,28 @@ int apple80211(bool set, apple80211req &rq) {
   }
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
-  case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? kWpa2Personal : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
+  case kAuthType: {
+    const marble_wifi::WifiSecurity sec = current_security(st);
+    const uint32_t upper = gKeyed && gPower && st.state >= NW_STA_AUTH ? sec.auth : 0u;
+    w[0] = 1; w[1] = 1; w[2] = upper; w[3] = 0;
+    return copy_out(rq, w, 16);   // {version, lower: open system, upper auth type, extension}
+  }
+  case kCipherKey: {
+    const marble_wifi::WifiSecurity sec = current_security(st);
+    w[0] = 1;   // apple80211_key: version, key_len, key_cipher_type
+    if (gKeyed && gPower && st.state >= NW_STA_AUTH) w[2] = sec.cipher;
+    return copy_out(rq, out.raw, 96);
+  }
   case kPowerSave: {
     nw_power_save_status ps{};
     nw_wifi_power_save_get(&ps);
     return answer_value(rq, ps.applied);
   }
-  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz
+  case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, PMF, WPA2, WPA3-SAE, WME, short GI, HE
     if (!rq.req_len || rq.req_len > sizeof out.raw) return EINVAL;
-    const uint32_t caps = nw_wifi_card_capabilities();
-    memcpy(out.raw, &caps, sizeof caps);
+    uint8_t caps[32] = {};
+    nw_wifi_card_capabilities(caps, sizeof caps);
+    memcpy(out.raw, caps, sizeof caps);
     return answer_bytes(rq, out.raw, rq.req_len);
   }
   case kPhyMode: {
@@ -1024,6 +1077,9 @@ void publish_registry(const char *ifname) {
   if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) { wlan->setProperty("IOInterfaceType", n); n->release(); }
   if (OSNumber *n = OSNumber::withNumber(0ULL, 32)) { wlan->setProperty("IOInterfaceUnit", n); n->release(); }
   wlan->setProperty("IOBuiltin", true); wlan->setProperty("IOPrimaryInterface", true); wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
+  // wifid, wifip2pd and configd open the interface service; their stock sandbox profiles deny iokit-open-service
+  // for IO80211Interface. Grant only those daemons this service through the generic per-service property.
+  wlan->setProperty("NativeSandboxGrantProcess", "wifid,wifip2pd,configd");
   if (!publish(wlan, controller, "MarbleWLAN")) log(3, "wifi-net: the interface service did not start"); else wlan->release();
   controller->release();
 }

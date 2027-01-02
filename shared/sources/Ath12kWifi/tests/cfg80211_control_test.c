@@ -13,7 +13,8 @@ static u8 last_reply[8192], last_event[8192]; static size_t reply_length, event_
 static u8 ap[ETH_ALEN] = {2,6,7,8,9,10}, mac[ETH_ALEN] = {2,1,2,3,4,5};
 static struct cfg80211_internal_bss bss[2];
 static unsigned bss_refs;
-static unsigned registrations, unregistrations, management_frames;
+static unsigned registrations, unregistrations, management_frames, country_hints;
+static char hinted_country[3];
 static struct cfg80211_registered_device *rdev;
 static struct wireless_dev wdev;
 static void *allocate(size_t size) { void *p = malloc(size); if (p) allocations++; return p; }
@@ -35,6 +36,13 @@ static const struct net_device_ops net_ops = { .ndo_open = open_dev, .ndo_stop =
 static int fake_auth(struct wiphy *wiphy, struct net_device *dev, struct cfg80211_auth_request *request) {
   (void)wiphy; (void)dev; (void)request; assert(!"MLME boundary called through wrong API"); return -EINVAL;
 }
+int regulatory_hint_user(const char *alpha2, enum nl80211_user_reg_hint_type type) {
+  assert(alpha2 && type == NL80211_USER_REG_HINT_USER);
+  hinted_country[0] = alpha2[0]; hinted_country[1] = alpha2[1]; hinted_country[2] = 0; country_hints++;
+  return 0;
+}
+void cfg80211_bss_expire(struct cfg80211_registered_device *device) { (void)device; }
+void cfg80211_bss_flush(struct wiphy *wiphy) { (void)wiphy; }
 int cfg80211_mlme_register_mgmt(struct wireless_dev *device, u32 portid, u16 type,
     const u8 *match, int match_length, bool multicast, struct netlink_ext_ack *extack) {
   (void)extack; locked(); assert(device == &wdev && portid == 1 && type == (IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ACTION));
@@ -137,6 +145,7 @@ int main(void) {
     INIT_LIST_HEAD(&bss[i].list); list_add_tail(&bss[i].list, &rdev->bss_list);
     memcpy(bss[i].pub.bssid, ap, ETH_ALEN); bss[i].pub.bssid[5] += i;
     bss[i].pub.channel = &channel; bss[i].pub.signal = -4200;
+    bss[i].pub.use_for = NL80211_BSS_USE_FOR_NORMAL; bss[i].ts = jiffies;
     struct cfg80211_bss_ies *ies = calloc(1, sizeof(*ies) + 5); assert(ies);
     ies->len = 5; memcpy(ies->data, "\0\3abc", 5); bss[i].pub.ies = ies;
   }
@@ -174,6 +183,8 @@ int main(void) {
   nw_control_put_u32(&request, NW_CONTROL_ATTR_KEY_FLAGS, NW_CONTROL_KEY_PAIRWISE); nw_control_put_u32(&request, NW_CONTROL_ATTR_CIPHER, WLAN_CIPHER_SUITE_CCMP);
   nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN); nw_control_put(&request, NW_CONTROL_ATTR_KEY, key, 15);
   assert(exchange() == NW_CONTROL_INVALID && keys == 1);
+  assert(nw_cfg80211_set_country("VN") == 0 && country_hints == 1 && !memcmp(hinted_country, "VN\0", 3));
+  assert(nw_cfg80211_set_country(NULL) == -EINVAL && country_hints == 1);
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_OK && ports == 1);
   begin(NW_CONTROL_TX_EAPOL); nw_control_put(&request, NW_CONTROL_ATTR_BSSID, ap, ETH_ALEN);
   nw_control_put(&request, NW_CONTROL_ATTR_EAPOL, "\2\3\0\0", 4); nw_control_put_u32(&request, NW_CONTROL_ATTR_ETHERTYPE, ETH_P_PAE);
@@ -187,17 +198,17 @@ int main(void) {
   assert(exchange() == NW_CONTROL_OK); assert(rdev->scan_req);
   struct sk_buff *done = nl80211_build_scan_msg(rdev, &wdev, false); assert(done); nl80211_send_scan_msg(rdev, done);
   kfree(rdev->scan_req); rdev->scan_req = NULL; dev_put(dev);
-  u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 2 && stops == 1);
+  u64 previous = generation; assert(!nw_cfg80211_begin_attempt() && generation > previous && opens == 1 && stops == 0 && netif_running(dev));
   begin(NW_CONTROL_SET_PORT); nw_control_reply_state(&request, previous, 0);
   nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 1); assert(exchange() == NW_CONTROL_STALE && ports == 1);
-  assert(!nw_cfg80211_set_power(0) && stops == 2 && !netif_running(dev));
-  begin(NW_CONTROL_INFO); assert(exchange() == NW_CONTROL_OK && opens == 2 && registrations == 1);
+  assert(!nw_cfg80211_set_power(0) && stops == 1 && !netif_running(dev));
+  begin(NW_CONTROL_INFO); assert(exchange() == NW_CONTROL_OK && opens == 1 && registrations == 1);
   begin(NW_CONTROL_AUTHENTICATE); bss_attributes(); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTH_TYPE, 0);
-  assert(exchange() == NW_CONTROL_NOT_READY && opens == 2 && auths == 1);
+  assert(exchange() == NW_CONTROL_NOT_READY && opens == 1 && auths == 1);
   begin(NW_CONTROL_SET_PORT); nw_control_put_u32(&request, NW_CONTROL_ATTR_AUTHORIZED, 0);
   assert(exchange() == NW_CONTROL_OK && !netif_running(dev));
-  assert(!nw_cfg80211_set_power(1) && opens == 3 && netif_running(dev));
-  nw_wifi_control_detach(socket_owner); nw_wifi_control_poll(); lx_pump(); assert(!owner && stops == 3 && unregistrations == 1);
+  assert(!nw_cfg80211_set_power(1) && opens == 2 && netif_running(dev));
+  nw_wifi_control_detach(socket_owner); nw_wifi_control_poll(); lx_pump(); assert(!owner && stops == 2 && unregistrations == 1);
   nl80211_exit(); unregister_netdevice(dev); free_netdev(dev); lx_pump();
   for (unsigned i = 0; i < 2; i++) free((void *)bss[i].pub.ies);
   free(rdev); assert(allocations == frees && observed);

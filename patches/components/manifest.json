@@ -68,8 +68,8 @@
     "base": "52fcbe46279857111af7d2a6470a47ffcab7a97d",
     "source": "shared/sources/Ath12kWifi",
     "files": 264,
-    "index_sha256": "146fbb9536dcfdf0083edf59b95eb7d1793e77b72f8964213972fb57e57b9db5",
-    "sha256": "e321366093c014a28adb498c7c66e64923ae993dfd0a1c116f4a86888311b0fb"
+    "index_sha256": "2d566f07fb8fb72dbf06070d199e42230eace364541b23ac3466160c7e12d97e",
+    "sha256": "5da77dfc07da072bbf0842968318b85eb1e4fdc1d025ceba92d2095b58a9862d"
   },
   "DarwinBoot": {
     "url": "https://github.com/UniXNU/DarwinBoot.git",

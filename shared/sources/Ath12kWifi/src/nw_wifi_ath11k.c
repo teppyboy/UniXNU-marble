@@ -24,7 +24,7 @@ struct nw_wifi_stats nw_wifi_stats;
 static struct ieee80211_hw *g_hw;
 static bool cfg_started, mac_started, pci_started, mhi_started, qrtr_started;
 static uint32_t link_info[10];
-static uint32_t card_caps;
+static uint8_t card_caps[32];
 static int g_wmi_stuck;
 static int has_substr(const char *s, const char *sub) {
   for (; *s; s++) {
@@ -75,7 +75,11 @@ static void wmi_timeout_tap(int level, const char *line) {
          mhi ? READ_ONCE(mhi->pm_state) : 0xffffffffu);
   for (int i = 1; i <= 3; i++) dump_ce_ring(ab, i);
 }
-uint32_t nw_wifi_card_capabilities(void) { return __atomic_load_n(&card_caps,__ATOMIC_ACQUIRE); }
+void nw_wifi_card_capabilities(uint8_t *out, size_t capacity) {
+  if (!out) return;
+  for (size_t i = 0; i < capacity; i++)
+    out[i] = i < sizeof(card_caps) ? __atomic_load_n(&card_caps[i], __ATOMIC_ACQUIRE) : 0;
+}
 void nw_wifi_link_info_get(struct nw_wifi_link_info *out) {
   if (!out) return;
   uint32_t *words=(uint32_t *)out;
@@ -83,12 +87,19 @@ void nw_wifi_link_info_get(struct nw_wifi_link_info *out) {
 }
 void nw_wifi_hw_ready(struct ieee80211_hw *hw) {
   unsigned modes=1;
-  unsigned caps=(1u<<9)|(1u<<10);
+  uint8_t caps[32]={0};
   g_hw=hw;
-  if (hw->queues>=4) caps|=1u<<17;
-  if (ieee80211_hw_check(hw,SUPPORTS_PS)) caps|=1u<<6;
-  for (unsigned i=0;i<hw->wiphy->n_cipher_suites;i++)
-    if (hw->wiphy->cipher_suites[i]==WLAN_CIPHER_SUITE_CCMP) caps|=(1u<<2)|(1u<<3)|(1u<<14);
+  #define SET_CAP(bit) (caps[(bit)/8]|=(uint8_t)(1u<<((bit)%8)))
+  SET_CAP(9); SET_CAP(10);
+  if (hw->queues>=4) SET_CAP(17);
+  if (ieee80211_hw_check(hw,SUPPORTS_PS)) SET_CAP(6);
+  bool ccmp=false, pmf=false;
+  for (unsigned i=0;i<hw->wiphy->n_cipher_suites;i++) {
+    const u32 cipher=hw->wiphy->cipher_suites[i];
+    if (cipher==WLAN_CIPHER_SUITE_CCMP) ccmp=true;
+    if (cipher==WLAN_CIPHER_SUITE_AES_CMAC) pmf=true;
+  }
+  bool he_supported=false;
   for (unsigned band=0;band<NUM_NL80211_BANDS;band++) {
     const struct ieee80211_supported_band *b=hw->wiphy->bands[band];
     if (!b) continue;
@@ -96,13 +107,18 @@ void nw_wifi_hw_ready(struct ieee80211_hw *hw) {
     if (band==NL80211_BAND_5GHZ) modes|=2;
     if (b->ht_cap.ht_supported) modes|=16;
     if (b->vht_cap.vht_supported) modes|=128;
-    if (ieee80211_get_he_iftype_cap(b,NL80211_IFTYPE_STATION)) modes|=256;
-    if (b->ht_cap.cap&IEEE80211_HT_CAP_SGI_20) caps|=1u<<19;
-    if (b->ht_cap.cap&IEEE80211_HT_CAP_SGI_40) caps|=1u<<18;
+    if (ieee80211_get_he_iftype_cap(b,NL80211_IFTYPE_STATION)) { modes|=256; he_supported=true; }
+    if (b->ht_cap.cap&IEEE80211_HT_CAP_SGI_20) SET_CAP(19);
+    if (b->ht_cap.cap&IEEE80211_HT_CAP_SGI_40) SET_CAP(18);
   }
+  if (ccmp) { SET_CAP(2); SET_CAP(3); SET_CAP(14); }
+  /* byte 2 bit 0: PMF; byte 5 bit 3: WPA3-SAE; byte 17 bit 7: HE (WCL reads these on 24C101). */
+  if (ccmp && pmf) { SET_CAP(16); SET_CAP(43); }
+  if (he_supported) SET_CAP(143);
+  #undef SET_CAP
   __atomic_store_n(&link_info[0],1,__ATOMIC_RELEASE);
   __atomic_store_n(&link_info[1],modes,__ATOMIC_RELEASE);
-  __atomic_store_n(&card_caps,caps,__ATOMIC_RELEASE);
+  for (size_t i=0;i<sizeof(card_caps);i++) __atomic_store_n(&card_caps[i],caps[i],__ATOMIC_RELEASE);
 }
 static void link_ps(void *data,u8 *mac,struct ieee80211_vif *vif) {
   (void)mac;
