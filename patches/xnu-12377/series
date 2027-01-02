@@ -38,3 +38,5 @@ marble-adreno-sandbox.patch
 marble-jetsam-floor.patch
 # fix(xnu): emulate APFS data-protection class attributes on unencrypted Data volumes
 marble-owner-dataprotect.patch
+# fix(xnu): implement bindfs_vget for LaunchServices file-ID resolution on bind mounts
+marble-bindfs-vget.patch
