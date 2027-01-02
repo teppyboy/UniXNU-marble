@@ -57,16 +57,30 @@ static uint32_t localAddress() {
     freeifaddrs(items);return found;
 }
 static bool matchingInterface(const MarbleCellConfig &c) {
-    return c.active==1 && c.address && c.dns1 && c.gateway && c.mask && c.index &&
+    return c.active==1 && c.address && c.index &&
         c.mtu>=1280 && c.mtu<=1500 && if_nametoindex("pdp_ip0")==c.index && localAddress()==c.address;
 }
 static NSDictionary *serviceValues(const MarbleCellConfig &c) {
-    NSArray *dns=c.dns2?@[ip(c.dns1),ip(c.dns2)]:@[ip(c.dns1)];
-    return @{serviceKey((__bridge NSString *)kSCEntNetService):
-               @{(__bridge NSString *)kSCPropNetServicePrimaryRank:(__bridge NSString *)kSCValNetServicePrimaryRankLast},
-             serviceKey(@"IPv4"):@{@"InterfaceName":iface,@"Addresses":@[ip(c.address)],
-                   @"SubnetMasks":@[ip(c.mask)],@"DestAddresses":@[ip(c.gateway)],@"Router":ip(c.gateway)},
-             serviceKey(@"DNS"):@{@"InterfaceName":iface,@"ServerAddresses":dns}};
+    NSMutableDictionary *ipv4=[NSMutableDictionary dictionaryWithDictionary:@{
+        @"InterfaceName":iface,
+        @"Addresses":@[ip(c.address)]
+    }];
+    if (c.mask) ipv4[@"SubnetMasks"]=@[ip(c.mask)];
+    if (c.gateway) {
+        NSString *gw=ip(c.gateway);
+        ipv4[@"DestAddresses"]=@[gw];
+        ipv4[@"Router"]=gw;
+    }
+    NSMutableDictionary *values=[NSMutableDictionary dictionaryWithDictionary:@{
+        serviceKey((__bridge NSString *)kSCEntNetService):
+            @{(__bridge NSString *)kSCPropNetServicePrimaryRank:(__bridge NSString *)kSCValNetServicePrimaryRankLast},
+        serviceKey(@"IPv4"):ipv4
+    }];
+    NSMutableArray *dns=[NSMutableArray array];
+    if (c.dns1) [dns addObject:ip(c.dns1)];
+    if (c.dns2 && c.dns2!=c.dns1) [dns addObject:ip(c.dns2)];
+    if (dns.count) values[serviceKey(@"DNS")]=@{@"InterfaceName":iface,@"ServerAddresses":dns};
+    return values;
 }
 static int readConfig(MarbleCellConfig &c) {
     size_t n=sizeof c;c={};
@@ -93,9 +107,14 @@ static void observe(Store s,NSDictionary *values,MarbleCellReport &r) {
     id global=copyValue(s,@"State:/Network/Global/IPv4");
     r.primary=primaryInterface(global);
     r.service_primary=r.primary && [global[@"PrimaryService"] isEqual:serviceID];
-    id dns=copyValue(s,@"State:/Network/Global/DNS");
-    r.dns_match=[dns isKindOfClass:NSDictionary.class] &&
-        [dns[@"ServerAddresses"] isEqual:values[serviceKey(@"DNS")][@"ServerAddresses"]];
+    NSDictionary *dnsEntry=values[serviceKey(@"DNS")];
+    if (dnsEntry) {
+        id dns=copyValue(s,@"State:/Network/Global/DNS");
+        r.dns_match=[dns isKindOfClass:NSDictionary.class] &&
+            [dns[@"ServerAddresses"] isEqual:dnsEntry[@"ServerAddresses"]];
+    } else {
+        r.dns_match=0;
+    }
 }
 // Read the public interface from a separate, unprivileged process. Only
 // publish aggregate service counts and the standardized RAT, never keys.
@@ -424,6 +443,16 @@ static int cellParallel() {
         auto counters=static_cast<uint64_t *>(state.mutableBytes);
         memset(counters,0xff,state.length);
         nw_connection_t conns[streams]={};
+        char requests[streams][512];
+        size_t requestLens[streams]={};
+        for (unsigned i=0;i<streams;++i) {
+            const auto &src=cellSources[i];
+            int n=snprintf(requests[i],sizeof requests[i],"GET %s HTTP/1.1\r\nHost: %s\r\n"
+                "Range: bytes=0-%u\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+                src.path,src.host,limit-1);
+            if (n<=0 || size_t(n)>=sizeof requests[i]) return 2;
+            requestLens[i]=size_t(n);
+        }
         double start=NSProcessInfo.processInfo.systemUptime;
         for (unsigned i=0;i<streams;++i) {
             const auto &src=cellSources[i];
@@ -433,12 +462,7 @@ static int cellParallel() {
             auto conn=nw_connection_create(nw_endpoint_create_host(src.host,"443"),params);
             conns[i]=conn;
             nw_connection_set_queue(conn,queue);
-            char request[512];
-            int n=snprintf(request,sizeof request,"GET %s HTTP/1.1\r\nHost: %s\r\n"
-                "Range: bytes=0-%u\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-                src.path,src.host,limit-1);
-            if (n<=0 || size_t(n)>=sizeof request) return 2;
-            auto payload=dispatch_data_create(request,size_t(n),queue,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            auto payload=dispatch_data_create(requests[i],requestLens[i],queue,DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             dispatch_group_enter(pending);
             nw_connection_start(conn);
             nw_connection_send(conn,payload,NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,true,^(nw_error_t err){
@@ -470,7 +494,9 @@ static int cellParallel() {
         }
         if (idx==64) --idx;
         for (auto conn:conns) nw_connection_cancel(conn);
-        dispatch_group_wait(pending,DISPATCH_TIME_FOREVER);
+        if (dispatch_group_wait(pending,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC))) {
+            fprintf(stderr,"cellular parallel cancel wait timed out\n");
+        }
         unsigned ok=0;
         for (unsigned i=0;i<streams;++i) {
             if (counters[i]!=UINT64_MAX && counters[i]) ++ok;
