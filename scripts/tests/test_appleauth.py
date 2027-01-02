@@ -163,14 +163,42 @@ class BuildDeviceIntegration(unittest.TestCase):
                     data = (plistlib.dumps({'Label': name.removesuffix('.plist')})
                             if name.endswith('.plist') else b'\xcf\xfa\xed\xfe')
                     path.write_bytes(data)
-                    entry = {'path': str(path), 'sha256': hashlib.sha256(data).hexdigest()}
+                    entry = {'path': name, 'sha256': hashlib.sha256(data).hexdigest()}
                     if identifier:
                         entry.update(cdhash=cdhash, identifier=identifier)
                     components[name] = entry
                 (folder / 'manifest.json').write_text(json.dumps({'components': components}))
             files, added = {}, set()
-            with patch.object(build, 'APPLE_AUTH_STAGING', staging):
+            expected_hashes = {
+                'libunixnu_apple_auth_store.dylib': '1' * 40,
+                'libunixnu-ldid.dylib': '5' * 40,
+                'unixnu-anisetted': '2' * 40,
+                'unixnu-nacd': '3' * 40,
+                'unixnu-sapd': '4' * 40,
+            }
+            with patch.object(build, 'APPLE_AUTH_STAGING', staging), \
+                 patch.object(build, '_apple_auth_cdhash', side_effect=lambda p: expected_hashes[p.name]):
                 build.stage_apple_auth(files, added)
+            # Negative checks: absolute path, escaping relative path, and CDHash mismatch must fail.
+            bad_abs = staging / 'compat/manifest.json'
+            abs_doc = json.loads(bad_abs.read_text())
+            abs_doc['components']['libunixnu-ldid.dylib']['path'] = str(staging / 'compat/libunixnu-ldid.dylib')
+            bad_abs.write_text(json.dumps(abs_doc))
+            with patch.object(build, 'APPLE_AUTH_STAGING', staging), \
+                 self.assertRaisesRegex(ValueError, 'must be relative'):
+                build.stage_apple_auth({}, set())
+            abs_doc['components']['libunixnu-ldid.dylib']['path'] = '../daemons/unixnu-nacd'
+            bad_abs.write_text(json.dumps(abs_doc))
+            with patch.object(build, 'APPLE_AUTH_STAGING', staging), \
+                 self.assertRaisesRegex(ValueError, 'escapes staging folder'):
+                build.stage_apple_auth({}, set())
+            abs_doc['components']['libunixnu-ldid.dylib']['path'] = 'libunixnu-ldid.dylib'
+            abs_doc['components']['libunixnu-ldid.dylib']['cdhash'] = 'f' * 40
+            bad_abs.write_text(json.dumps(abs_doc))
+            with patch.object(build, 'APPLE_AUTH_STAGING', staging), \
+                 patch.object(build, '_apple_auth_cdhash', side_effect=lambda p: expected_hashes[p.name]), \
+                 self.assertRaisesRegex(ValueError, 'CDHash mismatch'):
+                build.stage_apple_auth({}, set())
         self.assertEqual(set(files), set(self.APPLEAUTH_KEYS))
         self.assertEqual(added, {bytes.fromhex(value * 40) for value in '12345'})
         for key in ('appleauth-lib/libunixnu_apple_auth_store.dylib',

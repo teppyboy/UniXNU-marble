@@ -519,12 +519,27 @@ def trust_records(info, added):
     return {value + bytes([2, 0, 0, 0]) for value in hashes | added}
 
 
+def _apple_auth_cdhash(path):
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', str(path)],
+                            check=True, capture_output=True, text=True).stderr
+    page = re.search(r'^Page size=(\d+)$', detail, re.M)
+    if not page or int(page.group(1)) != PAGE_SIZE:
+        raise ValueError(f'AppleAuthStore component page size mismatch: {path} (expected {PAGE_SIZE})')
+    match = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)
+    if not match:
+        raise ValueError(f'AppleAuthStore component lacks embedded CDHash: {path}')
+    return match.group(1)
+
+
 def _apple_auth_artifact(folder, name, entry):
     if not isinstance(entry, dict) or 'path' not in entry or 'sha256' not in entry:
         raise ValueError(f'AppleAuthStore manifest entry incomplete: {name}')
-    path = Path(entry['path'])
-    if not path.is_absolute():
-        path = folder / path
+    raw = Path(entry['path'])
+    if raw.is_absolute():
+        raise ValueError(f'AppleAuthStore manifest path must be relative: {name} ({raw})')
+    path = (folder / raw).resolve()
+    if not path.is_relative_to(folder.resolve()):
+        raise ValueError(f'AppleAuthStore manifest path escapes staging folder: {name} ({raw})')
     if not path.is_file():
         raise FileNotFoundError(f'AppleAuthStore artifact missing: {name} ({path})')
     if digest(path) != entry['sha256']:
@@ -568,15 +583,16 @@ def stage_apple_auth(files, added):
         for name, entry in sorted(components.items()):
             if name not in mapping:
                 raise ValueError(f'Unexpected AppleAuthStore component {name}: {manifest_path}')
-            path = Path(entry['path'])
-            if not path.is_absolute():
-                path = staging / group / path
+            path = _apple_auth_artifact(staging / group, name, entry)
             key = mapping[name]
             if key in APPLE_AUTH_MACHO:
                 cdhash = entry.get('cdhash')
                 if not isinstance(cdhash, str) or len(cdhash) != 40:
                     raise ValueError(f'AppleAuthStore component lacks a CDHash: {name}')
-                added.add(bytes.fromhex(cdhash))
+                actual_cdhash = _apple_auth_cdhash(path)
+                if actual_cdhash != cdhash:
+                    raise ValueError(f'AppleAuthStore CDHash mismatch for {name}: manifest {cdhash} != binary {actual_cdhash}')
+                added.add(bytes.fromhex(actual_cdhash))
             files[key] = (0o644 if key.endswith('.plist') else 0o755, path.read_bytes())
 
 
