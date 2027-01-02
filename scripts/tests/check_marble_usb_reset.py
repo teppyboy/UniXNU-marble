@@ -14,6 +14,8 @@ assert source.index('clearSavedUsbStreams();') > source.index('if(!waitBits(cb+k
 assert 'restoreUsbStreamEntry(slot, slotSmr, slotS2cr);' in source
 assert 'restoreUsbStreams();' in source
 assert 'undoUsbSmmuIdentity();' in source
+assert 'for (unsigned j = 0; j < gSavedCount; ++j)' in source
+assert 'if (gSavedStreams[j].index == i) { saved = true; break; }' in source
 
 helpers_start = source.index('// 24B119 AppleUSBXDCI parameter block')
 helpers_end = source.index('void vbusOverride(bool on)', helpers_start)

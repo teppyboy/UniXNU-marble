@@ -164,7 +164,13 @@ bool smmuIdentity() {
             continue;
         }
         const uint32_t s2cr = gSmmu.va[(0xc00 + 4 * i) / 4];
-        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {IOLog("qcom-dwc3: stream already mapped %x %x\n", smr, s2cr); return false;}
+        if (((smr ^ kSid) & 0xffff & ~((smr >> 16) & 0x7fff)) == 0) {
+            bool saved = false;
+            for (unsigned j = 0; j < gSavedCount; ++j)
+                if (gSavedStreams[j].index == i) { saved = true; break; }
+            if (!saved) { IOLog("qcom-dwc3: stream already mapped %x %x\n", smr, s2cr); return false; }
+            continue;
+        }
         if (((s2cr >> 16) & 3) == 0) used[(s2cr & 127) / 64] |= 1ull << ((s2cr & 127) % 64);
     }
     if (slot == 0xffffffffu) return false;
