@@ -420,6 +420,13 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
     uint32_t pct = 100u;
     const int dom_valid = marble_thermal_valid_mc(domain_mc);
     const int phot_valid = marble_thermal_valid_mc(p_hot_mc);
+    /* d1 (A710) and d2 (X2) share the tsens0 die bank: heat from either
+     * cluster raises the other's sensors, so both cap on the hotter of the
+     * two. Capping only the hot cluster let the cool one keep heating it. */
+    int32_t shared_mc = MARBLE_THERM_NONE;
+    if (dom_valid) shared_mc = domain_mc;
+    if (phot_valid && (shared_mc == MARBLE_THERM_NONE || p_hot_mc > shared_mc)) shared_mc = p_hot_mc;
+    const int shared_valid = marble_thermal_valid_mc(shared_mc);
 
     if (domain == 0u) {
         if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
@@ -444,14 +451,14 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
     if (domain == 1u) {
         if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
             pct = MARBLE_THERM_D1_EMERG_PCT;
-        } else if (dom_valid && domain_mc >= 106000) {
-            pct = 50u - (uint32_t)(((uint64_t)(domain_mc - 106000) * 20ull) / 4000ull);
-        } else if (dom_valid && domain_mc >= 95000) {
-            pct = 55u - (uint32_t)(((uint64_t)(domain_mc - 95000) * 5ull) / 11000ull);
-        } else if (dom_valid && domain_mc >= 90000) {
-            pct = 65u - (uint32_t)(((uint64_t)(domain_mc - 90000) * 10ull) / 5000ull);
-        } else if (dom_valid && domain_mc >= 85000) {
-            pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 85000) * 35ull) / 5000ull);
+        } else if (shared_valid && shared_mc >= 106000) {
+            pct = 50u - (uint32_t)(((uint64_t)(shared_mc - 106000) * 20ull) / 4000ull);
+        } else if (shared_valid && shared_mc >= 95000) {
+            pct = 55u - (uint32_t)(((uint64_t)(shared_mc - 95000) * 5ull) / 11000ull);
+        } else if (shared_valid && shared_mc >= 90000) {
+            pct = 65u - (uint32_t)(((uint64_t)(shared_mc - 90000) * 10ull) / 5000ull);
+        } else if (shared_valid && shared_mc >= 85000) {
+            pct = 100u - (uint32_t)(((uint64_t)(shared_mc - 85000) * 35ull) / 5000ull);
         }
         if (mem_thermal_active && pct > 85u) pct = 85u;
         if (sensor_fault && pct > MARBLE_THERM_D1_FAULT_PCT) pct = MARBLE_THERM_D1_FAULT_PCT;
@@ -459,14 +466,14 @@ static inline uint32_t marble_thermal_domain_cap_pct_ex(
     }
     if (emerg_latch || (dom_valid && domain_mc >= MARBLE_THERM_EMERG_MC)) {
         pct = MARBLE_THERM_D2_EMERG_PCT;
-    } else if (dom_valid && domain_mc >= 105000) {
-        pct = 40u - (uint32_t)(((uint64_t)(domain_mc - 105000) * 15ull) / 5000ull);
-    } else if (dom_valid && domain_mc >= 92000) {
-        pct = 50u - (uint32_t)(((uint64_t)(domain_mc - 92000) * 10ull) / 13000ull);
-    } else if (dom_valid && domain_mc >= 89000) {
-        pct = 58u - (uint32_t)(((uint64_t)(domain_mc - 89000) * 8ull) / 3000ull);
-    } else if (dom_valid && domain_mc >= 82000) {
-        pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 82000) * 42ull) / 7000ull);
+    } else if (shared_valid && shared_mc >= 105000) {
+        pct = 40u - (uint32_t)(((uint64_t)(shared_mc - 105000) * 15ull) / 5000ull);
+    } else if (shared_valid && shared_mc >= 92000) {
+        pct = 50u - (uint32_t)(((uint64_t)(shared_mc - 92000) * 10ull) / 13000ull);
+    } else if (shared_valid && shared_mc >= 89000) {
+        pct = 58u - (uint32_t)(((uint64_t)(shared_mc - 89000) * 8ull) / 3000ull);
+    } else if (shared_valid && shared_mc >= 82000) {
+        pct = 100u - (uint32_t)(((uint64_t)(shared_mc - 82000) * 42ull) / 7000ull);
     }
     if (mem_thermal_active && pct > 85u) pct = 85u;
     if (sensor_fault && pct > MARBLE_THERM_D2_FAULT_PCT) pct = MARBLE_THERM_D2_FAULT_PCT;
@@ -501,10 +508,12 @@ static inline uint32_t marble_thermal_domain_cap_khz_ex(
         if (domain == 1u && cap > MARBLE_PANEL_OFF_D1_MAX_KHZ) cap = MARBLE_PANEL_OFF_D1_MAX_KHZ;
         if (domain == 2u && cap > MARBLE_PANEL_OFF_D2_MAX_KHZ) cap = MARBLE_PANEL_OFF_D2_MAX_KHZ;
     }
-    /* Thermal safety always overrides a user-configured marble-e-min floor during
-     * emergency throttling or TSENS sensor faults. */
+    /* Thermal safety always overrides a user-configured marble-e-min floor:
+     * during emergency throttling, TSENS faults, and once the little cluster
+     * passes its first thermal knee, the cap is the binding limit. */
     const int therm_override = emerg_latch || sensor_fault ||
-        (marble_thermal_valid_mc(domain_mc) && domain_mc >= MARBLE_THERM_EMERG_MC);
+        (marble_thermal_valid_mc(domain_mc) && domain_mc >= 90000) ||
+        (marble_thermal_valid_mc(p_hot_mc) && p_hot_mc >= 95000);
     if (!therm_override && domain == 0u && e_floor_khz && non_turbo_max_khz >= 1500000u && cap < e_floor_khz) {
         cap = e_floor_khz;
     }
@@ -542,6 +551,9 @@ static inline unsigned marble_effective_max_index(
     }
     uint32_t eff_cap = khz[top];
     if (cap_khz > 0u && cap_khz < eff_cap) eff_cap = cap_khz;
+    /* A floor above the cap yields to the cap instead of voting an OPP the
+     * thermal ceiling forbids. */
+    if (khz[min_idx] > eff_cap) min_idx = 0u;
     unsigned best = min_idx;
     for (unsigned i = min_idx; i <= top; ++i) {
         if (khz[i] <= eff_cap) best = i;
