@@ -64,6 +64,7 @@ constexpr uint32_t cwb0ActiveBit = 1u << 0;
 constexpr uint32_t wb2FlushBit = 1u << 2;
 constexpr uint32_t cwb0FlushBit = 1u << 0;
 constexpr uint32_t ctlWbFlushBit = 1u << 16;  // WB_IDX
+constexpr uint32_t ctlFlushMaskCtl = 1u << 17; // CTL_FLUSH_MASK_CTL
 constexpr uint32_t ctlCwbFlushBit = 1u << 28; // CWB_IDX
 constexpr uint32_t wbDoneBit = 1u << 4;       // MDP_SSPP_TOP0_INTR WB_DONE
 constexpr uint32_t wbMuxCwb0 = 0x0du;         // dpu_hw_wb_bind_pingpong_blk

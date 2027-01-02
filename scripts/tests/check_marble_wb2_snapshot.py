@@ -114,7 +114,7 @@ for token in (
     'wr(ctlCwbActive, savedCwbActive | cwb0ActiveBit)',
     'wr(ctlCwbFlush, cwb0FlushBit)',
     'wr(ctlWbFlush, wb2FlushBit)',
-    'wr(ctlFlush, ctlWbFlushBit | ctlCwbFlushBit)',
+    'wr(ctlFlush, ctlWbFlushBit | ctlCwbFlushBit | ctlFlushMaskCtl)',
     'wr(mdpTopIntrClear, wbDoneBit)',
     'dpuClean(gWbBase, bytes)',
     'memcpy(out, gWbBase, bytes)',

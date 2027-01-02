@@ -36,6 +36,7 @@ volatile uint32_t marble_scanout_scaler[5];
 volatile uint32_t marble_ubwc_diag[8];
 volatile uint32_t marble_scanout_snapshot_state[4];
 volatile uint32_t marble_wb_snapshot_state[8];
+volatile uint32_t marble_wb_diag[10];
 }
 namespace {
 // Sheng display translation, with marble stream IDs from marble_live.dts.
@@ -784,12 +785,12 @@ extern "C" bool native_marble_dpu_writeback_snapshot(void *out, uint64_t capacit
   auto triggerFlush = [&]() {
     wr(ctlCwbFlush, cwb0FlushBit);
     wr(ctlWbFlush, wb2FlushBit);
-    wr(ctlFlush, ctlWbFlushBit | ctlCwbFlushBit);
+    wr(ctlFlush, ctlWbFlushBit | ctlCwbFlushBit | ctlFlushMaskCtl);
     __asm__ volatile("dsb sy" ::: "memory");
   };
   auto waitFlush = [&](uint32_t timeoutMs, uint32_t *elapsed) -> bool {
     for (uint32_t ms = 0; ms < timeoutMs; ++ms) {
-      if (!(rd(ctlFlush) & (ctlWbFlushBit | ctlCwbFlushBit))) {
+      if (!(rd(ctlFlush) & (ctlWbFlushBit | ctlCwbFlushBit | ctlFlushMaskCtl))) {
         if (elapsed) *elapsed = ms;
         return true;
       }
@@ -842,6 +843,8 @@ extern "C" bool native_marble_dpu_writeback_snapshot(void *out, uint64_t capacit
   wr(ctlWbActive, savedWbActive | wb2ActiveBit);
   wr(ctlCwbActive, savedCwbActive | cwb0ActiveBit);
   wr(mdpTopIntrClear, wbDoneBit);
+  reinterpret_cast<uint32_t *>(gWbBase)[0] = 0xdeadbeefu;
+  reinterpret_cast<uint32_t *>(gWbBase)[1] = 0x12345678u;
   dpuClean(gWbBase, bytes);
   __asm__ volatile("dsb sy" ::: "memory");
 
@@ -856,10 +859,23 @@ extern "C" bool native_marble_dpu_writeback_snapshot(void *out, uint64_t capacit
   __atomic_store_n(&marble_wb_snapshot_state[6], flushMs, __ATOMIC_RELAXED);
   bool done = false;
   uint32_t doneMs = 0;
+  uint32_t lastIntr = 0;
   for (; doneMs < doneTimeoutMs; ++doneMs) {
-    if (rd(mdpTopIntrStatus) & wbDoneBit) { done = true; break; }
+    lastIntr = rd(mdpTopIntrStatus);
+    if (lastIntr & wbDoneBit) { done = true; break; }
     IOSleep(1);
   }
+  dpuClean(gWbBase, 64);
+  __atomic_store_n(&marble_wb_diag[0], lastIntr, __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[1], rd(ctlWbActive), __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[2], rd(ctlCwbActive), __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[3], rd(wbDstAddrSwStatus), __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[4], rd(cwbMux), __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[5], rd(wbMux), __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[6], rd(wbDst0Addr), __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[7], rd(mdpTopClkCtrl), __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_diag[8], rd(ctl + 0x0f4), __ATOMIC_RELAXED); // CTL_INTF_ACTIVE
+  __atomic_store_n(&marble_wb_diag[9], reinterpret_cast<const uint32_t *>(gWbBase)[0], __ATOMIC_RELAXED);
   wr(mdpTopIntrClear, wbDoneBit);
   __atomic_store_n(&marble_wb_snapshot_state[7], doneMs, __ATOMIC_RELAXED);
   if (!done) {
