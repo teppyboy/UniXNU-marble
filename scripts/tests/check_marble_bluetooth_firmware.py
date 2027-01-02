@@ -109,10 +109,51 @@ int main(int argc, char **argv) {
         subprocess.run([str(exe), str(patch), str(nvm)], check=True)
 
 
+def check_wcn_alias():
+    src_text = (DEVICE / 'package/MarbleBluetoothFirmware.c').read_text()
+    start = src_text.index('struct marble_bt_firmware_manifest_entry {')
+    end = src_text.index('int marble_bt_firmware_read(')
+    snippet = src_text[start:end]
+    harness = f'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+{snippet}
+int main(void) {{
+    const char *disk = NULL;
+    assert(firmware_name("qca/wcnhpbtfw21.tlv"));
+    assert(firmware_manifest_resolve("wcnhpbtfw21.tlv", &disk) != NULL);
+    assert(strcmp(disk, "hpbtfw21.tlv") == 0);
+    assert(firmware_name("qca/wcnhpnv21g.bin"));
+    assert(firmware_manifest_resolve("wcnhpnv21g.bin", &disk) != NULL);
+    assert(strcmp(disk, "hpnv21g.bin") == 0);
+    assert(firmware_manifest_resolve("hpbtfw21.tlv", &disk) != NULL);
+    assert(strcmp(disk, "hpbtfw21.tlv") == 0);
+    assert(firmware_manifest_resolve("hpnv21g.bin", &disk) != NULL);
+    assert(strcmp(disk, "hpnv21g.bin") == 0);
+    assert(firmware_manifest_resolve("wcnhpbtfw99.tlv", &disk) == NULL);
+    assert(!firmware_name("other/hpbtfw21.tlv"));
+    puts("Bluetooth wcn* alias resolution: OK");
+    return 0;
+}}
+'''
+    with tempfile.TemporaryDirectory(prefix='bt-alias-') as tmp:
+        c = Path(tmp) / 'alias.c'
+        exe = Path(tmp) / 'alias'
+        c.write_text(harness)
+        subprocess.run(['cc', '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
+                        '-I' + str(DEVICE / 'package'), str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+
 def main():
     manifest, root = check_manifest()
     check_rejections(root)
     check_kernel_validator(root)
+    check_wcn_alias()
     print(f'PASS: {len(manifest["files"])} Bluetooth firmware files match manifest, kernel table, hashes, and TLV parser')
 
 

@@ -31,12 +31,35 @@ static bool firmware_name(const char *name) {
         (name[i]>='0' && name[i]<='9') || name[i]=='.' || name[i]=='_'))return false;
     return true;
 }
+static const struct marble_bt_firmware_manifest_entry *firmware_manifest_resolve(
+    const char *base, const char **disk_name)
+{
+    const struct marble_bt_firmware_manifest_entry *entry = firmware_manifest_lookup(base);
+    if (entry) {
+        if (disk_name) *disk_name = base;
+        return entry;
+    }
+    /* Upstream btqca probes wcn-prefixed filenames before falling back to
+     * stock Android names (hpbtfw / hpnv); alias here so the addon needs no
+     * duplicate blobs and logs no spurious -2 misses. */
+    if (!strncmp(base, "wcnhpbtfw", 9) || !strncmp(base, "wcnhpnv", 7)) {
+        entry = firmware_manifest_lookup(base + 3);
+        if (entry) {
+            if (disk_name) *disk_name = base + 3;
+            return entry;
+        }
+    }
+    return NULL;
+}
 int marble_bt_firmware_read(const char *name,uint8_t **data,size_t *size) {
     if(!data || !size)return EINVAL;
     *data=NULL;*size=0;
     if(!firmware_name(name))return ENOENT;
     if (__atomic_load_n(&marble_addon_install_result, __ATOMIC_ACQUIRE) != 1) return EAGAIN;
-    char path[160];snprintf(path,sizeof(path),"%s/%s",MARBLE_BT_FIRMWARE_ROOT,name+4);
+    const char *disk_name=NULL;
+    const struct marble_bt_firmware_manifest_entry *entry=firmware_manifest_resolve(name+4,&disk_name);
+    if(!entry)return ENOENT;
+    char path[160];snprintf(path,sizeof(path),"%s/%s",MARBLE_BT_FIRMWARE_ROOT,disk_name);
     vfs_context_t ctx=vfs_context_kernel();vnode_t vp=NULL;
     int error=vnode_open(path,FREAD|O_NOFOLLOW,0,0,&vp,ctx);uint8_t *buffer=NULL;size_t length=0;
     if(!error) {
@@ -56,18 +79,15 @@ int marble_bt_firmware_read(const char *name,uint8_t **data,size_t *size) {
     }
     if(vp)vnode_close(vp,FREAD,ctx);
     if(!error) {
-        const char *base=name+4;
-        const struct marble_bt_firmware_manifest_entry *entry=firmware_manifest_lookup(base);
-        if(!entry) error=ENOENT;
-        else if(length!=entry->size) error=EINVAL;
+        if(length!=entry->size) error=EINVAL;
         else {
             uint8_t digest[32];SHA256_CTX sha;
             SHA256_Init(&sha);SHA256_Update(&sha,buffer,length);SHA256_Final(digest,&sha);
             if(memcmp(digest,entry->sha256,sizeof(digest))) {
-                printf("[bluetooth fw] %s sha256 mismatch\n",base);
+                printf("[bluetooth fw] %s sha256 mismatch\n",disk_name);
                 error=EINVAL;
             } else if(!marble_bt_tlv_valid(buffer,length)) {
-                printf("[bluetooth fw] %s TLV validation failed\n",base);
+                printf("[bluetooth fw] %s TLV validation failed\n",disk_name);
                 error=EINVAL;
             }
         }
