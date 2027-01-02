@@ -362,6 +362,10 @@ void cached_scan_done(thread_call_param_t, thread_call_param_t) {
                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && gPower)
     post_event(kEvScanDone, nullptr, 0);
 }
+void update_baud(const nw_wifi_status &st) {
+  if (gIf && st.state == NW_STA_UP && st.tx_rate_100kbps)
+    ifnet_set_baudrate(gIf, static_cast<uint64_t>(st.tx_rate_100kbps) * 100000ULL);
+}
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
@@ -377,6 +381,7 @@ void on_connect_done(int result) {
   post_link(result == NW_RES_OK);
   if (pending) post_association_result();
   if (result == NW_RES_OK) {
+    update_baud(snapshot);
     if (gKeyed) post_event(kEvRsnHandshakeDone, nullptr, 0);
     post_event(kEvSsidChanged, nullptr, 0); post_bssid_changed(snapshot.bssid);
     nw_wifi_status st = snapshot;
@@ -396,8 +401,9 @@ void on_link_lost(int reason) {
   post_link_down(true, reason);
 }
 void on_link_update(const nw_wifi_status *status) {
-  if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
-  post_rssi_changed(link_signal(*status));
+  if (!gPower || gLinkSuppressed || status->state != NW_STA_UP) return;
+  update_baud(*status);
+  if (status->signal_dbm < 0) post_rssi_changed(link_signal(*status));
 }
 // What the address configuration exchanges, as it crosses the interface: DHCP messages (type, transaction, offered address) and ARP, the first
 // ones of each direction, and per-kind counts for the traffic line.
@@ -727,7 +733,10 @@ int apple80211(bool set, apple80211req &rq) {
       // The station accepts open networks, WPA passphrases and a 32-byte PMK.
       // Do not silently interpret an unknown cipher as a password or an open network.
       if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
-                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;
+                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) {
+        log(4, "wifi-net: rejected join cipher=%u key_length=%u", a.key_cipher, a.key_length);
+        return EINVAL;
+      }
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;
