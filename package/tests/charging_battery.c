@@ -174,10 +174,12 @@ static void thermal_policy_test(void) {
     assert(marble_thermal_domain_cap_pct_ex(0, 104000, MARBLE_THERM_NONE, 0, 0, 0) == 50);
     assert(marble_thermal_domain_cap_pct_ex(0, 110000, MARBLE_THERM_NONE, 0, 0, 0) == 25);
     assert(marble_thermal_domain_cap_pct_ex(1, 85000, MARBLE_THERM_NONE, 0, 0, 0) == 100);
-    assert(marble_thermal_domain_cap_pct_ex(1, 95000, MARBLE_THERM_NONE, 0, 0, 0) == 58);
+    assert(marble_thermal_domain_cap_pct_ex(1, 90000, MARBLE_THERM_NONE, 0, 0, 0) == 65);
+    assert(marble_thermal_domain_cap_pct_ex(1, 95000, MARBLE_THERM_NONE, 0, 0, 0) == 55);
     assert(marble_thermal_domain_cap_pct_ex(1, 106000, MARBLE_THERM_NONE, 0, 0, 0) == 50);
     assert(marble_thermal_domain_cap_pct_ex(2, 82000, MARBLE_THERM_NONE, 0, 0, 0) == 100);
-    assert(marble_thermal_domain_cap_pct_ex(2, 92000, MARBLE_THERM_NONE, 0, 0, 0) == 65);
+    assert(marble_thermal_domain_cap_pct_ex(2, 89000, MARBLE_THERM_NONE, 0, 0, 0) == 58);
+    assert(marble_thermal_domain_cap_pct_ex(2, 92000, MARBLE_THERM_NONE, 0, 0, 0) == 50);
     assert(marble_thermal_domain_cap_pct_ex(2, 105000, MARBLE_THERM_NONE, 0, 0, 0) == 40);
     assert(marble_thermal_domain_cap_pct_ex(2, 110000, MARBLE_THERM_NONE, 0, 0, 0) == 15);
     assert(marble_thermal_domain_cap_pct_ex(1, 86000, MARBLE_THERM_NONE, 1, 0, 0) == 85);

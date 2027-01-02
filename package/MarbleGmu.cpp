@@ -532,7 +532,7 @@ struct GpuDcvs {
         kept[keep]=need;keep=(keep+1)%16;
         uint64_t peak=0;for(auto v:kept)if(v>peak)peak=v;
         runNs=busyNs*100>=ns*95?runNs+ns:0;
-        const auto base=sheng_gpu_dcvs_make_config(1,1,80,sustDemand,95,5);
+        const auto base=sheng_gpu_dcvs_make_config(1,1,80,sustDemand,90,5);
         const uint32_t powerMode=lpmOn ? SHENG_GPU_PM_LOW_POWER : SHENG_GPU_PM_AUTO;
         const uint32_t gpuThermalLevel=(batC100>=4900)?2u:(batC100>=4600?1u:0u);
         auto cfg=sheng_gpu_dcvs_effective_config(&base,powerMode,!panel,gpuThermalLevel);
