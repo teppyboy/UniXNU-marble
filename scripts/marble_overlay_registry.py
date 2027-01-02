@@ -95,10 +95,25 @@ def validate_features(features: Sequence[OverlayFeature], files: Mapping[str, tu
                     if prev is not None and prev != data:
                         raise ValueError(f'Conflicting union path on {m.target}: {rel}')
                     union_paths[slot] = data
+    by_id = {f.id: f for f in features}
     for f in features:
         for req in f.requires:
             if req not in seen_ids:
                 raise ValueError(f'Feature {f.id} requires unknown feature {req}')
+            if req == f.id:
+                raise ValueError(f'Feature {f.id} requires itself')
+    state: dict[str, int] = {}
+    def visit(fid: str):
+        state[fid] = 1
+        for req in by_id[fid].requires:
+            if state.get(req) == 1:
+                raise ValueError(f'Requires cycle involving {fid} and {req}')
+            if state.get(req, 0) == 0:
+                visit(req)
+        state[fid] = 2
+    for f in features:
+        if state.get(f.id, 0) == 0:
+            visit(f.id)
 
 
 def encode_registry(features: Sequence[OverlayFeature], files: Mapping[str, tuple[int, bytes]] | None = None) -> bytes:
@@ -170,6 +185,7 @@ def check_addon_budget(features: Sequence[OverlayFeature],
                        files: Mapping[str, tuple[int, bytes]],
                        limit_bytes: int = ADDON_LIMIT_BYTES,
                        reserve_bytes: int = DEFAULT_RESERVE_BYTES) -> dict[str, int]:
+    """Validate actual compressed feature footprints, not the sum of budgets."""
     sizes = feature_compressed_sizes(features, files)
     for f in features:
         if f.budget_bytes and sizes[f.id] > f.budget_bytes:
@@ -185,26 +201,26 @@ def default_marble_features() -> tuple[OverlayFeature, ...]:
     return (
         OverlayFeature(
             id='gpu', priority=10, arg_name='sheng-gpu-addon', arg_value=1,
-            budget_bytes=64 << 20,
+            budget_bytes=20 << 20,
             mounts=(OverlayMount('addons', '/System/Library/Extensions', union=True,
                                  probes=('/System/Library/Extensions/NativeAdrenoMetal.bundle/NativeAdrenoMetal',)),),
         ),
         OverlayFeature(
             id='wallpaper', priority=20, arg_name='sheng-gpu-addon', arg_value=1,
-            replace_owner=True, budget_bytes=16 << 20,
+            replace_owner=True, budget_bytes=80 << 20,
             mounts=(OverlayMount('wp-local', '/Library/Wallpaper', union=False,
                                  probes=('/Library/Wallpaper/DefaultWallpapers~iphone.plist',)),),
             requires=('gpu',),
         ),
         OverlayFeature(
             id='posters', priority=30, arg_name='sheng-gpu-addon', arg_value=1,
-            budget_bytes=12 << 20,
+            budget_bytes=8 << 20,
             mounts=(OverlayMount('posters-local', '/System/Library/ExtensionKit/Extensions', union=True),),
             requires=('gpu',),
         ),
         OverlayFeature(
             id='bluetooth', priority=40, arg_name='bluetooth', arg_value=1,
-            budget_bytes=8 << 20,
+            budget_bytes=6 << 20,
             mounts=(
                 OverlayMount('bluetooth-lib', '/usr/lib', union=True, probes=('/usr/lib/QcaBTType0.dylib',)),
                 OverlayMount('bluetooth-bin', '/usr/sbin', union=True, probes=('/usr/sbin/QcaBluetooth.runtime',)),
@@ -230,7 +246,7 @@ def default_marble_features() -> tuple[OverlayFeature, ...]:
         ),
         OverlayFeature(
             id='appleauth', priority=60, arg_name='ios-auth-compat', arg_value=1,
-            default_on=True, budget_bytes=6 << 20,
+            default_on=True, budget_bytes=2 << 20,
             mounts=(
                 OverlayMount('appleauth-lib', '/usr/lib', union=True,
                              probes=('/usr/lib/libunixnu_apple_auth_store.dylib', '/usr/lib/libunixnu-ldid.dylib')),
@@ -256,7 +272,7 @@ def default_marble_features() -> tuple[OverlayFeature, ...]:
         ),
         OverlayFeature(
             id='haptics', priority=100, arg_name='marble-haptics', arg_value=2,
-            replace_owner=True, budget_bytes=2 << 20,
+            replace_owner=True, budget_bytes=1 << 20,
             mounts=(
                 OverlayMount('wired-hal', '/System/Library/Audio/Plug-Ins/HAL', union=False,
                              probes=('/System/Library/Audio/Plug-Ins/HAL/MarbleHaptics.driver/Info.plist',)),
