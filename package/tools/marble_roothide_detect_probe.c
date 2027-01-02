@@ -13,6 +13,11 @@
  * Off-device testing:
  *   --root DIR   prefix all filesystem probes with DIR (simulates /).
  *   MARBLE_PROBE_JBROOT_NAME overrides the candidate .jbroot-* name.
+ * Device harness: launch the probe from a real MarbleProbe.app bundle main
+ * executable under /private/var/containers/Bundle/Application/<UUID>/ so the
+ * kernel clears CS_PLATFORM_BINARY at exec; csops.self stays strict on iOS.
+ * --as-mobile drops to mobile(501) when run as root (or accepts an already
+ * mobile uid) and fails cleanly otherwise.
  */
 #define _DARWIN_C_SOURCE
 #include <TargetConditionals.h>
@@ -176,8 +181,16 @@ int main(int argc, char **argv)
         }
     }
     if (as_mobile) {
-        if (setgid(501) != 0 || setuid(501) != 0) {
-            fprintf(stderr, "drop to mobile(501) failed: %s\n", strerror(errno));
+        uid_t uid = getuid();
+        uid_t euid = geteuid();
+        if (uid == 0 || euid == 0) {
+            if (setgid(501) != 0 || setuid(501) != 0) {
+                fprintf(stderr, "drop to mobile(501) failed: %s\n", strerror(errno));
+                return 2;
+            }
+        } else if (uid != 501 || euid != 501) {
+            fprintf(stderr, "drop to mobile(501) requires root or uid 501 (uid=%d euid=%d)\n",
+                    (int)uid, (int)euid);
             return 2;
         }
     }

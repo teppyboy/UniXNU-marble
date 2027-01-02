@@ -131,6 +131,56 @@ def main():
                        }))
         assert log2.exists() and 'prog=child' in log2.read_text()
 
+        # Default log/marker derivation from __MARBLE_JBROOT.
+        jbdir = tmp / 'jbroot-fixture'
+        log_dir = jbdir / 'var/mobile/Library/RootHide'
+        log_dir.mkdir(parents=True)
+        (jbdir / '.marble-roothide').write_text('ok')
+        derived_log = log_dir / 'probe.log'
+        r = subprocess.run([str(child)], capture_output=True, text=True,
+                           env=clean_env({
+                               'DYLD_INSERT_LIBRARIES': str(dylib),
+                               '__MARBLE_JBROOT': str(jbdir),
+                           }))
+        assert r.returncode == 0 and 'child-ok' in r.stdout, r.stdout + r.stderr
+        assert derived_log.exists(), 'derived jbroot probe log missing'
+        data = derived_log.read_text()
+        assert 'prog=child' in data and 'marker=1' in data, data
+
+        # __MARBLE_JBROOT without .marble-roothide marker suppresses logging.
+        unarmed = tmp / 'jbroot-unarmed'
+        (unarmed / 'var/mobile/Library/RootHide').mkdir(parents=True)
+        r = subprocess.run([str(child)], capture_output=True, text=True,
+                           env=clean_env({
+                               'DYLD_INSERT_LIBRARIES': str(dylib),
+                               '__MARBLE_JBROOT': str(unarmed),
+                           }))
+        assert r.returncode == 0 and 'child-ok' in r.stdout, r.stdout + r.stderr
+        assert not (unarmed / 'var/mobile/Library/RootHide/probe.log').exists(), \
+            'probe logged without jbroot marker'
+
+        # Explicit MARBLE_PROBE_DISABLED=1 still suppresses an explicit log path.
+        disabled_log = tmp / 'disabled.log'
+        r = subprocess.run([str(child)], capture_output=True, text=True,
+                           env=clean_env({
+                               'DYLD_INSERT_LIBRARIES': str(dylib),
+                               'MARBLE_PROBE_LOG': str(disabled_log),
+                               'MARBLE_PROBE_DISABLED': '1',
+                           }))
+        assert r.returncode == 0 and 'child-ok' in r.stdout, r.stdout + r.stderr
+        assert not disabled_log.exists(), 'probe logged despite MARBLE_PROBE_DISABLED=1'
+
+        # --as-mobile parsing: succeeds when running as root or already uid 501.
+        if os.getuid() in (0, 501):
+            r = subprocess.run([str(detect), '--expect', 'hidden', '--root', str(hidden_root),
+                                '--as-mobile'], capture_output=True, text=True, env=clean_env())
+            assert r.returncode == 0, r.stdout + r.stderr
+            assert 'PROBE_SUMMARY' in r.stdout and 'mode=hidden' in r.stdout, r.stdout
+        r = subprocess.run([str(detect), '--as-mobile', '--expect', 'bogus'],
+                           capture_output=True, text=True, env=clean_env())
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert 'bad --expect' in r.stderr, r.stderr
+
     print('PASS: RootHide detect probe matrix and injected tweak probe')
     print('NOTE: tweak probe child uses non-ASan dylib for DYLD_INSERT_LIBRARIES')
 
