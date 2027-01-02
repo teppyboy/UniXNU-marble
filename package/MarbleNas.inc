@@ -123,8 +123,10 @@ static void nasPoll() {
         else nas.phase=1;
         nas.waiting=0;nas.next=now+5000;return;
     }
-    if (gTxCount || (int32_t)(now-nas.next)<0 || nas.txn==UINT16_MAX) return;
+    if (gTxCount || (int32_t)(now-nas.next)<0) return;
+    if (nas.txn==UINT16_MAX) nas.txn=0x7800;
     uint8_t req[32]={}; unsigned n=7; ++nas.txn;
+    if (!nas.txn) nas.txn=1;
     auto *pref=native_xigua_pref;
     const auto *d=native_radio_status[0];
     const bool online=d[1] && !d[2] && d[3]==0 && native_radio_online[1] && !native_radio_online[2];
