@@ -463,6 +463,19 @@ static void testReceiver() {
         pin(kReceiverPin,0x201,0);
     }
 }
+static void logVoiceProbe()
+{
+    unsigned stage=0;
+    if (!PE_parse_boot_argn("marble-ipa-stage",&stage,sizeof stage) ||
+        stage<38 || stage>kLastIpaStage) return;
+    IOLog("MarbleAudio: probe stage=%u graph=%d forte=%d/%d/%d dual=%d/%d prepare=%d/%d lpass=%u ports=%u swr=%u mic_clocks=%u mic_frames=%u mic_link=%u\n",
+        stage,
+        native_xigua_graph[0], native_xigua_forte[0], native_xigua_forte[3], native_xigua_forte[14],
+        native_xigua_dual[0], native_xigua_dual[7],
+        native_xigua_prepare[0], native_xigua_prepare[7],
+        native_xigua_lpass[22], native_xigua_ports[20], native_xigua_swr[0],
+        native_xigua_mic_clocks[0][0], native_xigua_mic_frames[0][0], native_xigua_mic_link[0][0]);
+}
 static void logProbeCounters()
 {
     unsigned stage=0;
@@ -890,7 +903,7 @@ void worker(void *, wait_result_t) {
     GprSpfProbe probe; gpr_spf_init(&probe, 3, 60);
     bool graphsAttempted = false;
     IOLockLock(lock);
-    uint64_t deadline = 0, retryAt = 0;
+    uint64_t deadline = 0, retryAt = 0, publishRetryAt = 0;
     while (!stopping) {
         while (count) {
             Message message = inbox[head]; head = (head + 1) % 16; --count;
@@ -952,7 +965,6 @@ void worker(void *, wait_result_t) {
 #if MARBLE_VOICE_INPUTS
             if (probe.state==SpfReady) {
                 vgProbe();testReceiver();
-                logProbeCounters();
 #if MARBLE_VOICE_ALTERNATES
                 if (!native_xigua_graph[5] && !native_xigua_forte[7]) vgCheckTdm();
 #endif
@@ -973,11 +985,15 @@ void worker(void *, wait_result_t) {
                 bzero(speakerRing, kRingFrames * 8);
 #if MARBLE_VOICE_INPUTS
                 input::publish();
+                if (probe.state==SpfReady) logProbeCounters();
 #else
                 marble_speaker_publish();
 #endif
                 marble_audio_stats[58] = marble_speaker_ioa2[0]==6;
             }
+#if MARBLE_VOICE_INPUTS
+            else if (probe.state==SpfReady) logVoiceProbe();
+#endif
             IOLockLock(lock);
         }
 #if MARBLE_VOICE_INPUTS && MARBLE_VOICE_ALTERNATES
@@ -1016,8 +1032,21 @@ void worker(void *, wait_result_t) {
             gpr_spf_init(&probe, 3, 60);
             retryAt = 0;
             deadline = 0;
+            publishRetryAt = 0;
         }
         if (graphsReady && up) {
+#if MARBLE_VOICE_INPUTS
+            if (input::publishPending()) {
+                const uint64_t nowTick = mach_absolute_time();
+                if (!publishRetryAt || nowTick >= publishRetryAt) {
+                    IOLockUnlock(lock);
+                    input::publish();
+                    IOLockLock(lock);
+                    marble_audio_stats[58] = marble_speaker_ioa2[0]==6;
+                    clock_interval_to_deadline(1000, kMillisecondScale, &publishRetryAt);
+                }
+            } else publishRetryAt = 0;
+#endif
             if (wanted) {
                 warmStopDeadline = 0;
                 if (playing) {
@@ -1077,6 +1106,8 @@ void worker(void *, wait_result_t) {
             continue;
 #if MARBLE_VOICE_INPUTS
         if (vgPending() || input::pending()) continue;
+        const bool publishPending = graphsReady && up && !stopping && input::publishPending();
+        if (publishPending && (!publishRetryAt || mach_absolute_time() >= publishRetryAt)) continue;
 #endif
         if (probe.state == SpfWaiting) {
             int result = IOLockSleepDeadline(lock, &count, deadline, THREAD_UNINT);
@@ -1086,6 +1117,9 @@ void worker(void *, wait_result_t) {
             }
         } else if (up && probe.state == SpfIdle && retryAt) IOLockSleepDeadline(lock, &count, retryAt, THREAD_UNINT);
         else if (playing && !wanted && warmStopDeadline) IOLockSleepDeadline(lock, &count, warmStopDeadline, THREAD_UNINT);
+#if MARBLE_VOICE_INPUTS
+        else if (publishPending && publishRetryAt) IOLockSleepDeadline(lock, &count, publishRetryAt, THREAD_UNINT);
+#endif
         else IOLockSleep(lock, &count, THREAD_UNINT);
     }
     IOLockUnlock(lock);
@@ -1163,6 +1197,7 @@ extern "C" void marble_voice_occupied(bool occupied) {
     if (occupied && input::client && !input::revoked) {
         input::revoked=true;input::cancelLocked(3);
     }
+    IOLockWakeup(lock,&count,false);
     IOLockUnlock(lock);
 }
 extern "C" void marble_voice_demand(uint64_t value) {

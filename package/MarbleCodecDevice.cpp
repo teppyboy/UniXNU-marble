@@ -347,24 +347,25 @@ static bool ensureAudioDeviceReady(IOService **outProvider) {
         return provider!=nullptr;
     }
     if (ioa2State) return false;
+    const auto fail=[&]() { ioa2State=0; return false; };
     ioa2State=1;
-    if (!initTimebase()) return false;
+    if (!initTimebase()) return fail();
     const auto loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOAudio2Family");
     diag[1]=unsigned(loaded);
-    if (loaded!=kOSReturnSuccess) return false;
+    if (loaded!=kOSReturnSuccess) return fail();
     ioa2State=2;
     const OSSymbol *name=OSSymbol::withCString("IOAudio2Device");
     parentClass=name?OSMetaClass::getMetaClassWithName(name):nullptr;
     OSSafeReleaseNULL(name);
-    if (!parentClass || parentClass->getClassSize()!=sizeof(IOAudio2Device)) return false;
+    if (!parentClass || parentClass->getClassSize()!=sizeof(IOAudio2Device)) return fail();
     ioa2State=3;
     void *load=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!load) return false;
+    if (!load) return fail();
     marble_ioa2_init();
-    if (OSMetaClass::postModLoad(load)!=kOSReturnSuccess) return false;
+    if (OSMetaClass::postModLoad(load)!=kOSReturnSuccess) return fail();
     ioa2State=4;
     auto *provider=IOService::getPlatform();
-    if (!provider) return false;
+    if (!provider) return fail();
     if (!hapticReadyPublished && publishHapticReady(provider))
         hapticReadyPublished=true;
     if (outProvider) *outProvider=provider;
@@ -372,32 +373,34 @@ static bool ensureAudioDeviceReady(IOService **outProvider) {
 }
 
 extern "C" bool marble_mic_publish() {
-    if (diag[0]) return diag[0]==6;
+    if (diag[0]==6) return true;
+    diag[0]=0;
     IOService *provider=nullptr;
-    if (!ensureAudioDeviceReady(&provider)) {diag[0]=ioa2State?ioa2State:1;return false;}
+    if (!ensureAudioDeviceReady(&provider)) return false;
     diag[0]=4;
     auto *device=OSTypeAlloc(MarbleCodecDevice);
     if (!provider || !device || !device->init() || !device->attach(provider)) {
-        OSSafeReleaseNULL(device);return false;
+        OSSafeReleaseNULL(device);diag[0]=0;return false;
     }
     diag[0]=5;
-    if (!device->start(provider)) {device->detach(provider);device->release();return false;}
+    if (!device->start(provider)) {device->detach(provider);device->release();diag[0]=0;return false;}
     device->release();diag[0]=6;
     return true;
 }
 
 extern "C" bool marble_speaker_publish() {
-    if (marble_speaker_ioa2[0]) return marble_speaker_ioa2[0]==6;
+    if (marble_speaker_ioa2[0]==6) return true;
+    marble_speaker_ioa2[0]=0;
     IOService *provider=nullptr;
-    if (!ensureAudioDeviceReady(&provider)) {marble_speaker_ioa2[0]=ioa2State?ioa2State:1;return false;}
+    if (!ensureAudioDeviceReady(&provider)) return false;
     marble_speaker_ioa2[0]=4;
     auto *speaker=OSTypeAlloc(MarbleCodecDevice);
     if (!provider || !speaker || !speaker->init() || !speaker->attach(provider)) {
-        OSSafeReleaseNULL(speaker);return false;
+        OSSafeReleaseNULL(speaker);marble_speaker_ioa2[0]=0;return false;
     }
     speaker->asSpeaker();
     marble_speaker_ioa2[0]=5;
-    if (!speaker->start(provider)) {speaker->detach(provider);speaker->release();return false;}
+    if (!speaker->start(provider)) {speaker->detach(provider);speaker->release();marble_speaker_ioa2[0]=0;return false;}
     speaker->release();marble_speaker_ioa2[0]=6;
     return true;
 }

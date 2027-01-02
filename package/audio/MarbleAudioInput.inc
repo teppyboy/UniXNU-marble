@@ -69,6 +69,11 @@ static bool canPublishMic() {
     const marble_audio_gate::MicGate gate{stage,up!=0,stopping!=0,vgDemand!=0||occupied};
     return marble_audio_gate::canPublishMic(gate);
 }
+static bool publishPending() {
+    if (!graphsReady || !up || stopping) return false;
+    return (canPublishSpeaker() && marble_speaker_ioa2[0]!=6) ||
+        (canPublishMic() && !diag[0]);
+}
 static void publish() {
     if (canPublishSpeaker()) marble_speaker_publish();
     if (!canPublishMic()) return;
