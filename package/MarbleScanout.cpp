@@ -291,6 +291,7 @@ bool configure() {
     IOLog("MarbleScanout: ubwc dec=%x static=%x ctrl=%x pred=%x vig0(op=%x static=%x fetch=%x) mode=%u\n",
           marble_ubwc_diag[0], marble_ubwc_diag[1], marble_ubwc_diag[2], marble_ubwc_diag[3],
           marble_ubwc_diag[4], marble_ubwc_diag[5], marble_ubwc_diag[6], marble_ubwc_diag[7]);
+    IOLog("MarbleScanout: hw mdss=%x mdp=%x\n", scanoutMdp[0], scanoutMdp[0x1000 / 4]);
     ready=true;failed=false;marble_scanout_state[0]=2;
     IOLog("MarbleScanout: kernel MMIO buffers=%u pipes=%x span=%llu\n",MarbleScanoutSlots,mailbox->pipe_mask,layout.slotBytes);
     return true;
