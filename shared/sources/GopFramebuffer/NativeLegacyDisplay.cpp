@@ -101,6 +101,7 @@ extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) __a
 extern "C" void native_adreno_arm_display_watch(uint32_t,uint32_t,uint32_t,bool) __attribute__((weak_import));
 extern "C" void native_adreno_disarm_display_watch(void) __attribute__((weak_import));
 extern "C" int native_marble_dpu_ubwc_mode(void) __attribute__((weak_import));
+extern "C" bool native_marble_dpu_writeback_snapshot(void *,uint64_t,uint32_t,uint32_t,uint32_t) __attribute__((weak_import));
 extern "C" bool native_marble_snapshot_ubwc(uint64_t,const IOMemoryDescriptor *,MarbleUbwc::Layout *);
 extern "C" bool native_marble_retain_ubwc_companion(uint64_t,IOMemoryDescriptor **,uint32_t *,uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
 // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
@@ -874,6 +875,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             return;
         }
         uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());
+        auto captureUbwc=[&]() -> bool {
+            if(!&native_marble_dpu_writeback_snapshot) return false;
+            return native_marble_dpu_writeback_snapshot(out,bootMapping->getLength(),width,height,
+                                                        uint32_t(video.v_rowBytes));
+        };
         if(shown.scene.active) {
             uint32_t planeMask = 0, ubwcMask = 0, badFmt = 0;
             for(unsigned i=0;i<MarbleDisplay::layers;++i) {
@@ -887,7 +893,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
             marble_display_snapshot_diag[1] = 1u | (planeMask << 4) | (ubwcMask << 8);
             marble_display_snapshot_diag[6] = (shown.scene.plane[0].geom.sw << 16) | (shown.scene.plane[0].geom.sh & 0xffffu);
-            if(ubwcMask) { marble_display_snapshot_diag[0] = 3u; return; }
+            if(ubwcMask) {
+                if(!captureUbwc()) marble_display_snapshot_diag[0] = 7u;
+                return;
+            }
             if(badFmt) { marble_display_snapshot_diag[0] = 4u; return; }
             if(!planeMask) { marble_display_snapshot_diag[0] = 5u; return; }
             // Clear to opaque scene background (RGB stored in low 24 bits).
@@ -963,6 +972,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                 ++composited;
             }
             marble_display_snapshot_diag[7] = composited;
+            return;
+        }
+        if(directSlots[shown.slot].ubwcActive) {
+            if(!captureUbwc()) marble_display_snapshot_diag[0] = 7u;
             return;
         }
         IOMemoryDescriptor *source=directSlots[shown.slot].memory;

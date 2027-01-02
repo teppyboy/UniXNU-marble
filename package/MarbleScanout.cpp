@@ -35,6 +35,7 @@ volatile uint32_t native_ufs_dpu_check[8];
 volatile uint32_t marble_scanout_scaler[5];
 volatile uint32_t marble_ubwc_diag[8];
 volatile uint32_t marble_scanout_snapshot_state[4];
+volatile uint32_t marble_wb_snapshot_state[8];
 }
 namespace {
 // Sheng display translation, with marble stream IDs from marble_live.dts.
@@ -42,8 +43,13 @@ IOMemoryMap *dpuSmmuMap;
 static uint32_t read32(uintptr_t base,unsigned offset) {return *reinterpret_cast<volatile uint32_t *>(base+offset);}
 static void write32(uintptr_t base,unsigned offset,uint32_t value) {*reinterpret_cast<volatile uint32_t *>(base+offset)=value;}
 // The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuMapSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
-// Slot kDpuHudSlot is reserved for the optional DMA0 performance overlay (boot-arg marble-hud=1).
-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = MarbleDisplay::slots, kDpuHudSlot = kDpuSlots, kDpuMapSlots = kDpuSlots + 1, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+// Slot kDpuHudSlot is reserved for the optional DMA0 performance overlay (boot-arg marble-hud=1);
+// slot kDpuWbSlot is the linear target for WB_2/CWB_0 screenshot readback.
+constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = MarbleDisplay::slots,
+                   kDpuHudSlot = MarbleDisplay::hudSlot, kDpuWbSlot = MarbleDisplay::wbSlot,
+                   kDpuMapSlots = MarbleDisplay::mapSlots, kDpuSlotBytes = 32U << 20,
+                   kDpuSlotTables = kDpuSlotBytes >> 21;
+static_assert(MarbleDisplay::mapSlotTables == kDpuSlotTables, "DPU slot table geometry");
 static_assert(128 + kDpuMapSlots * kDpuSlotTables <= 512, "DPU L1 table overflow");
 static uint64_t *gDpuTables;
 static uintptr_t gDpuCb;
@@ -637,6 +643,240 @@ extern "C" volatile uint32_t *native_marble_hud_mdp(void) {
 
 extern "C" uint32_t native_marble_hud_dpu_fsr(void) {
   return gDpuLiveCb ? read32(gDpuLiveCb, 0x58) : 0;
+}
+
+extern "C" uint32_t native_marble_wb_dpu_map(const uint64_t *pages, unsigned count) {
+  if (!gDpuTables || !pages || !count || count > kDpuSlotBytes / 4096) return 0;
+  for (unsigned i = 0; i < count; ++i) if (!pages[i] || (pages[i] & 4095u)) return 0;
+  IOLockLock(gDpuLock);
+  uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t>(kDpuWbSlot) * kDpuSlotTables * 512;
+  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);
+  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i)
+    l3[i] = i < count ? (pages[i] | attrs | 3) : 0;
+  dpuClean(l3, kDpuSlotTables * 4096);
+  const bool synced = dpuTlbFlush(gDpuCb);
+  IOLockUnlock(gDpuLock);
+  return synced ? kDpuWindow + kDpuWbSlot * kDpuSlotBytes : 0;
+}
+
+namespace {
+IOBufferMemoryDescriptor *gWbMem;
+uint8_t *gWbBase;
+uint32_t gWbBytes, gWbIova;
+
+bool mapWbPages(IOBufferMemoryDescriptor *mem, uint32_t bytes, uint64_t **outPages, unsigned *outCount) {
+  const unsigned pageCount = bytes / 4096u;
+  auto *pages = static_cast<uint64_t *>(IOMallocData(size_t(pageCount) * sizeof(uint64_t)));
+  if (!pages) return false;
+  unsigned count = 0;
+  bool ok = true;
+  for (IOByteCount offset = 0; offset < bytes && ok; ) {
+    IOByteCount length = 0;
+    const addr64_t pa = mem->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+    const IOByteCount remaining = bytes - offset;
+    if (length > remaining) length = remaining;
+    if (!pa || (pa & 4095u) || !length || (length < remaining && (length & 4095u))) { ok = false; break; }
+    for (IOByteCount at = 0; at < length; at += 4096) {
+      if (count >= pageCount) { ok = false; break; }
+      pages[count++] = pa + at;
+    }
+    offset += length;
+  }
+  if (!ok || count != pageCount) {
+    IOFreeData(pages, size_t(pageCount) * sizeof(uint64_t));
+    return false;
+  }
+  *outPages = pages;
+  *outCount = pageCount;
+  return true;
+}
+
+bool ensureWbBuffer(uint32_t bytes) {
+  bytes = (bytes + 4095u) & ~4095u;
+  if (!bytes || bytes > kDpuSlotBytes) return false;
+  if (gWbMem && gWbBytes >= bytes) return true;
+  auto *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+      static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryMapperNone), bytes, 4096);
+  if (!mem) return false;
+  auto *base = static_cast<uint8_t *>(mem->getBytesNoCopy());
+  if (!base) { mem->release(); return false; }
+  uint64_t *pages = nullptr;
+  unsigned count = 0;
+  if (!mapWbPages(mem, bytes, &pages, &count)) { mem->release(); return false; }
+  const uint32_t iova = native_marble_wb_dpu_map(pages, count);
+  IOFreeData(pages, size_t(bytes / 4096u) * sizeof(uint64_t));
+  if (!iova) { mem->release(); return false; }
+  // The new mapping is live before releasing the old allocation so a failed
+  // resize leaves the previous target intact.
+  if (gWbMem) gWbMem->release();
+  gWbMem = mem;
+  gWbBase = base;
+  gWbBytes = bytes;
+  gWbIova = iova;
+  return true;
+}
+} // namespace
+
+// DPU 8.x WB_2 + CWB_0 linear screenshot readback. CWB taps the live LM0
+// output through PINGPONG_CWB_0 (WB_MUX 0xd) while the panel keeps scanning
+// out. The writeback target is the dedicated DPU SMMU slot; errors and
+// timeouts restore the saved WB/CWB registers and return false without hanging.
+extern "C" bool native_marble_dpu_writeback_snapshot(void *out, uint64_t capacity,
+    uint32_t width, uint32_t height, uint32_t rowBytes) {
+  using namespace MarbleDisplay::Wb2;
+  auto fail = [&](uint32_t code) -> bool {
+    __atomic_store_n(&marble_wb_snapshot_state[2], code, __ATOMIC_RELAXED);
+    return false;
+  };
+  __atomic_add_fetch(&marble_wb_snapshot_state[0], 1u, __ATOMIC_RELAXED);
+  if (!out || !ready || !scanoutMdp || !mailbox || !scanoutLock ||
+      (native_ufs_dpu_state & 0xffff0000U) != 0x80000000U || !gDpuTables ||
+      mailbox->pipe_mask != 1 || native_gop_scanout_is_parked() || savedTiming)
+    return fail(1);
+  if (!geometryValid(width, height, rowBytes, capacity, kDpuSlotBytes) ||
+      width != mailbox->width || height != mailbox->height)
+    return fail(2);
+  IOLockLock(scanoutLock);
+  if (!ready || !scanoutMdp || !mailbox || native_gop_scanout_is_parked() || savedTiming) {
+    IOLockUnlock(scanoutLock);
+    return fail(1);
+  }
+  const uint64_t bytes64 = uint64_t(rowBytes) * height;
+  const uint32_t bytes = uint32_t(bytes64);
+  if (!ensureWbBuffer(bytes)) {
+    IOLockUnlock(scanoutLock);
+    return fail(3);
+  }
+  __atomic_store_n(&marble_wb_snapshot_state[3], width, __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_snapshot_state[4], height, __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_snapshot_state[5], rowBytes, __ATOMIC_RELAXED);
+
+  const uintptr_t base = reinterpret_cast<uintptr_t>(scanoutMdp);
+  auto rd = [&](uint32_t off) { return read32(base, off); };
+  auto wr = [&](uint32_t off, uint32_t value) { write32(base, off, value); };
+  const uint32_t savedCwbMux = rd(cwbMux);
+  const uint32_t savedCwbMode = rd(cwbMode);
+  const uint32_t savedWbMux = rd(wbMux);
+  const uint32_t savedWbActive = rd(ctlWbActive);
+  const uint32_t savedCwbActive = rd(ctlCwbActive);
+  const uint32_t savedClk = rd(mdpTopClkCtrl);
+  struct SavedReg { uint32_t off, value; };
+  SavedReg cfg[] = {
+    {wbDstFormat, rd(wbDstFormat)},
+    {wbDstOpMode, rd(wbDstOpMode)},
+    {wbDstPackPattern, rd(wbDstPackPattern)},
+    {wbDst0Addr, rd(wbDst0Addr)},
+    {wbDst1Addr, rd(wbDst1Addr)},
+    {wbDst2Addr, rd(wbDst2Addr)},
+    {wbDst3Addr, rd(wbDst3Addr)},
+    {wbDstYstride0, rd(wbDstYstride0)},
+    {wbDstYstride1, rd(wbDstYstride1)},
+    {wbDstWriteConfig, rd(wbDstWriteConfig)},
+    {wbOutSize, rd(wbOutSize)},
+    {wbAlphaXValue, rd(wbAlphaXValue)},
+    {wbUbwcStaticCtrl, rd(wbUbwcStaticCtrl)},
+    {wbCropCtrl, rd(wbCropCtrl)},
+    {wbCropOffset, rd(wbCropOffset)},
+    {wbDstAddrSwStatus, rd(wbDstAddrSwStatus)},
+    {wbOutImageSize, rd(wbOutImageSize)},
+    {wbOutXy, rd(wbOutXy)},
+  };
+  auto triggerFlush = [&]() {
+    wr(ctlCwbFlush, cwb0FlushBit);
+    wr(ctlWbFlush, wb2FlushBit);
+    wr(ctlFlush, ctlWbFlushBit | ctlCwbFlushBit);
+    __asm__ volatile("dsb sy" ::: "memory");
+  };
+  auto waitFlush = [&](uint32_t timeoutMs, uint32_t *elapsed) -> bool {
+    for (uint32_t ms = 0; ms < timeoutMs; ++ms) {
+      if (!(rd(ctlFlush) & (ctlWbFlushBit | ctlCwbFlushBit))) {
+        if (elapsed) *elapsed = ms;
+        return true;
+      }
+      IOSleep(1);
+    }
+    if (elapsed) *elapsed = timeoutMs;
+    return false;
+  };
+  auto restore = [&]() -> bool {
+    wr(ctlWbActive, savedWbActive);
+    wr(ctlCwbActive, savedCwbActive);
+    wr(cwbMux, muxDisabled);
+    wr(cwbMode, 0);
+    wr(wbMux, (savedWbMux & ~0xfu) | muxDisabled);
+    __asm__ volatile("dsb sy" ::: "memory");
+    triggerFlush();
+    const bool off = waitFlush(flushTimeoutMs, nullptr);
+    for (const auto &r : cfg) wr(r.off, r.value);
+    wr(cwbMux, savedCwbMux);
+    wr(cwbMode, savedCwbMode);
+    wr(wbMux, savedWbMux);
+    wr(mdpTopClkCtrl, savedClk);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return off;
+  };
+
+  wr(mdpTopClkCtrl, savedClk | wb2ClockForceBit);
+  (void)rd(mdpTopClkCtrl);
+  wr(cwbMux, 0);                 // PINGPONG_0 - PINGPONG_0
+  wr(cwbMode, cwbInputLmOut);
+  wr(wbMux, (savedWbMux & ~0xfu) | wbMuxCwb0);
+  wr(wbDstFormat, formatLinearArgb8888);
+  wr(wbDstOpMode, 0);
+  wr(wbDstPackPattern, packPatternArgb8888);
+  wr(wbDst0Addr, gWbIova);
+  wr(wbDst1Addr, 0);
+  wr(wbDst2Addr, 0);
+  wr(wbDst3Addr, 0);
+  wr(wbDstYstride0, rowBytes & 0xffffu);
+  wr(wbDstYstride1, 0);
+  wr(wbDstWriteConfig, 0);
+  wr(wbOutSize, (height << 16) | width);
+  wr(wbAlphaXValue, alphaX);
+  wr(wbUbwcStaticCtrl, 0);
+  wr(wbCropCtrl, 0);
+  wr(wbCropOffset, 0);
+  wr(wbDstAddrSwStatus, 0);
+  wr(wbOutImageSize, (height << 16) | width);
+  wr(wbOutXy, 0);
+  wr(ctlWbActive, savedWbActive | wb2ActiveBit);
+  wr(ctlCwbActive, savedCwbActive | cwb0ActiveBit);
+  wr(mdpTopIntrClear, wbDoneBit);
+  dpuClean(gWbBase, bytes);
+  __asm__ volatile("dsb sy" ::: "memory");
+
+  triggerFlush();
+  uint32_t flushMs = 0;
+  if (!waitFlush(flushTimeoutMs, &flushMs)) {
+    __atomic_store_n(&marble_wb_snapshot_state[6], flushMs, __ATOMIC_RELAXED);
+    restore();
+    IOLockUnlock(scanoutLock);
+    return fail(4);
+  }
+  __atomic_store_n(&marble_wb_snapshot_state[6], flushMs, __ATOMIC_RELAXED);
+  bool done = false;
+  uint32_t doneMs = 0;
+  for (; doneMs < doneTimeoutMs; ++doneMs) {
+    if (rd(mdpTopIntrStatus) & wbDoneBit) { done = true; break; }
+    IOSleep(1);
+  }
+  wr(mdpTopIntrClear, wbDoneBit);
+  __atomic_store_n(&marble_wb_snapshot_state[7], doneMs, __ATOMIC_RELAXED);
+  if (!done) {
+    restore();
+    IOLockUnlock(scanoutLock);
+    return fail(5);
+  }
+  if (!restore()) {
+    IOLockUnlock(scanoutLock);
+    return fail(6);
+  }
+  dpuClean(gWbBase, bytes);
+  memcpy(out, gWbBase, bytes);
+  __atomic_add_fetch(&marble_wb_snapshot_state[1], 1u, __ATOMIC_RELAXED);
+  __atomic_store_n(&marble_wb_snapshot_state[2], 0u, __ATOMIC_RELAXED);
+  IOLockUnlock(scanoutLock);
+  return true;
 }
 
 // Board binding for Sheng's native scanout; firmware supplies the active pipes.

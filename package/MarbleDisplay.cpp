@@ -58,6 +58,7 @@ extern volatile uint32_t marble_vrr_publish[4];
 extern volatile uint32_t marble_panel_mode_state[12];
 extern volatile uint64_t marble_scanout_state[17];
 extern volatile uint32_t marble_scanout_snapshot_state[4];
+extern volatile uint32_t marble_display_snapshot_diag[8];
 void marble_vrr_report(char *, unsigned) __attribute__((weak_import));
 }
 static unsigned displayRefreshHz;
@@ -204,10 +205,23 @@ void native_marble_display_snapshot(void)
     const bool ring = native_gop_scanout_snapshot(marble_display_pixels, marble_display_bytes);
     __atomic_store_n(&marble_display_snapshot_state[1], marble_display_snapshot_path(ring), __ATOMIC_RELAXED);
     __atomic_store_n(&marble_display_snapshot_state[3], __atomic_load_n(&marble_scanout_snapshot_state[0], __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    bool valid = true;
     if (!ring) {
         native_legacy_direct_snapshot();
-        const volatile uint32_t *source = reinterpret_cast<const volatile uint32_t *>(marble_display_mapping);
-        for (uint64_t i = 0; i < marble_display_bytes / 4; ++i) marble_display_pixels[i] = source[i];
+        // Diag 0 is a completed direct/UBWC writeback frame and 1 is the boot
+        // console fallback. Other codes mean the frame was not captured and the
+        // boot mapping must not be republished as current pixels.
+        const uint32_t diag = __atomic_load_n(&marble_display_snapshot_diag[0], __ATOMIC_RELAXED);
+        if (diag == 0u || diag == 1u) {
+            const volatile uint32_t *source = reinterpret_cast<const volatile uint32_t *>(marble_display_mapping);
+            for (uint64_t i = 0; i < marble_display_bytes / 4; ++i) marble_display_pixels[i] = source[i];
+        } else {
+            valid = false;
+        }
+    }
+    if (!valid) {
+        __atomic_store_n(&marble_display_snapshot_state[2], 0u, __ATOMIC_RELAXED);
+        return;
     }
     // RootStage invalidates its cache lines before reading this buffer. Write
     // the rendered pixels back to the point of coherency before acknowledging.
