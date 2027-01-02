@@ -1,0 +1,85 @@
+Authorize AppStore metadata lookup/getattr/getattrlist on JetPackCache asset
+entries under InternalDaemon container caches (observed on 24C101 App Store).
+Read-only metadata only; symlink and traversal components are rejected.
+
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1043,6 +1043,53 @@
+ 		if (!strcmp(canonical, allowed[i])) return TRUE;
+ 	}
+ 	return FALSE;
++}
++
++static boolean_t
++native_jetpack_cache_metadata_path(vfs_context_t ctx, vnode_t vp, struct componentname *cnp)
++{
++	proc_t p = vfs_context_proc(ctx);
++	uid_t uid = kauth_cred_getuid(vfs_context_ucred(ctx));
++	if (!p || !vp || (uid != 0 && uid != 501) || vnode_vtype(vp) == VLNK) return FALSE;
++	if (strcmp(p->p_name, "AppStore") != 0) return FALSE;
++	char path[MAXPATHLEN];
++	int length = sizeof(path);
++	if (vn_getpath(vp, path, &length)) return FALSE;
++	if (cnp) {
++		if (!cnp->cn_namelen || cnp->cn_namelen >= MAXPATHLEN ||
++		    memchr(cnp->cn_nameptr, '/', cnp->cn_namelen) ||
++		    (cnp->cn_namelen == 1 && cnp->cn_nameptr[0] == '.') ||
++		    (cnp->cn_namelen == 2 && !memcmp(cnp->cn_nameptr, "..", 2))) return FALSE;
++		size_t used = strlen(path);
++		if (used + 1 + cnp->cn_namelen >= sizeof(path)) return FALSE;
++		path[used++] = '/';
++		memcpy(path + used, cnp->cn_nameptr, cnp->cn_namelen);
++		path[used + cnp->cn_namelen] = 0;
++	}
++	const char *canonical = !strncmp(path, "/private/var/", 13) ? path + 8 : path;
++	static const char prefix[] = "/var/mobile/Containers/Data/InternalDaemon/";
++	const size_t prefix_len = sizeof(prefix) - 1;
++	if (strncmp(canonical, prefix, prefix_len) != 0) return FALSE;
++	const char *id = canonical + prefix_len;
++	if (strlen(id) < 36) return FALSE;
++	for (size_t i = 0; i < 36; i++) {
++		char ch = id[i];
++		if (i == 8 || i == 13 || i == 18 || i == 23) {
++			if (ch != '-') return FALSE;
++		} else if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
++			return FALSE;
++		}
++	}
++	static const char suffix[] = "/Library/Caches/JetPackCache";
++	const size_t suffix_len = sizeof(suffix) - 1;
++	const char *rest = id + 36;
++	if (strncmp(rest, suffix, suffix_len) != 0) return FALSE;
++	const char *tail = rest + suffix_len;
++	if (*tail != '\0' && *tail != '/') return FALSE;
++	if (strstr(tail, "/../") != NULL || strstr(tail, "//") != NULL) return FALSE;
++	size_t tlen = strlen(tail);
++	if (tlen >= 3 && strcmp(tail + tlen - 3, "/..") == 0) return FALSE;
++	return TRUE;
+ }
+ 
+ int
+@@ -1303,6 +1350,7 @@
+ 	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
++	if (native_jetpack_cache_metadata_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -1331,6 +1379,7 @@
+ 	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, vp, NULL)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, vp, NULL)) return 0;
++	if (native_jetpack_cache_metadata_path(ctx, vp, NULL)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;
+@@ -1782,6 +1831,7 @@
+ 	if (rh_error) return rh_error;
+ 	if (native_metal_cache_path(ctx, dvp, cnp)) return 0;
+ 	if (native_apsd_identity_read_path(ctx, dvp, cnp)) return 0;
++	if (native_jetpack_cache_metadata_path(ctx, dvp, cnp)) return 0;
+ 
+ 	kauth_cred_t cred;
+ 	int error;

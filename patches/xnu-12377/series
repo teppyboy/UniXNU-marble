@@ -66,3 +66,5 @@ marble-daemon-sandbox-grants.patch
 marble-text-fixup-policy.patch
 # feat(xnu): hide RootHide jbroot state and boot policy flags from uninjected processes
 marble-roothide-hide.patch
+# fix(xnu): allow AppStore metadata checks on JetPackCache assets
+marble-jetpack-cache-sandbox.patch
