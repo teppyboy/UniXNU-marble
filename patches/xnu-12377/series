@@ -36,3 +36,5 @@ fairplay-pager.patch
 marble-adreno-sandbox.patch
 # fix(xnu): apply configurable Jetsam memory-limit floor (default 256 MiB)
 marble-jetsam-floor.patch
+# fix(xnu): emulate APFS data-protection class attributes on unencrypted Data volumes
+marble-owner-dataprotect.patch

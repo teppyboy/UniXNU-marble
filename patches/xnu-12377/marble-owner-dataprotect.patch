@@ -1,0 +1,126 @@
+Emulate APFS content-protection class attributes via com.unixnu.dataprotect-class
+xattr on writable non-MNT_CPROTECT volumes when owner-dataprotect=1:
+- VNOP_CREATE strips va_dataprotect_class before calling APFS (avoiding
+  "apfs_is_valid_class: rejecting class open because we're not content protected")
+  and stores the requested class in the xattr.
+- VNOP_GETATTR reports the stored class (defaulting to class D = 4), allowing
+  PosterBoard to validate its NSFileProtectionNone poster data store.
+- VNOP_SETATTR persists the requested class into the xattr.
+
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -106,4 +106,5 @@
+ #include <sys/lockf.h>
+ #include <sys/xattr.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kdebug.h>
+ #include <vfs/vfs_disk_conditioner.h>
+@@ -3712,8 +3713,71 @@
+ #endif /* 0*/
++/*
++ * Data protection on a volume without content protection (an unencrypted APFS
++ * owner Data volume, MNT_CPROTECT clear). APFS answers class 0 ("none") and
++ * rejects class-bearing creates there; PosterBoard checks class D on its poster
++ * data store and drops the wallpaper when it reads back 0. With
++ * owner-dataprotect=1, persist the requested class in an extended attribute and
++ * default to class D (4). Nothing is encrypted either way.
++ */
++#define NATIVE_DATAPROTECT_XATTR "com.unixnu.dataprotect-class"
++#define NATIVE_DATAPROTECT_CLASS_D 4
++
++static int
++native_dataprotect_emulated(vnode_t vp)
++{
++	static int enabled = -1;
++	if (enabled < 0) {
++		uint32_t value = 0;
++		enabled = PE_parse_boot_argn("owner-dataprotect", &value, sizeof(value)) && value == 1;
++	}
++	mount_t mp = vnode_mount(vp);
++	return enabled && mp != NULL && !(vfs_flags(mp) & MNT_CPROTECT) && !vfs_isrdonly(mp) &&
++	       (vnode_isreg(vp) || vnode_isdir(vp));
++}
++
++static void
++native_dataprotect_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t class = 0;
++	size_t size = sizeof(class);
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
++	if (vn_getxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, &size, XATTR_NOSECURITY, ctx) != 0 || class == 0 || class > 7) {
++		class = NATIVE_DATAPROTECT_CLASS_D;
++	}
++	uio_free(uio);
++	vap->va_dataprotect_class = class;
++	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++}
++
++static void
++native_dataprotect_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
++{
++	uint32_t class = vap->va_dataprotect_class;
++	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	if (uio == NULL) {
++		return;
++	}
++	uio_addiov(uio, CAST_USER_ADDR_T(&class), sizeof(class));
++	if (vn_setxattr(vp, NATIVE_DATAPROTECT_XATTR, uio, XATTR_NOSECURITY, ctx) == 0) {
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
++	uio_free(uio);
++}
++
+ errno_t
+ VNOP_CREATE(vnode_t dvp, vnode_t * vpp, struct componentname * cnp, struct vnode_attr * vap, vfs_context_t ctx)
+ {
+ 	int _err;
+ 	struct vnop_create_args a;
++	uint32_t native_dp_class = 0;
++	if (vap != NULL && VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(dvp)) {
++		native_dp_class = vap->va_dataprotect_class;
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++	}
+ 
+ 	a.a_desc = &vnop_create_desc;
+@@ -3726,6 +3786,16 @@
+ 	_err = (*dvp->v_op[vnop_create_desc.vdesc_offset])(&a);
+ 	if (_err == 0 && *vpp) {
+ 		DTRACE_FSINFO(create, vnode_t, *vpp);
+ 	}
++	if (native_dp_class != 0) {
++		if (_err == 0 && *vpp != NULL) {
++			struct vnode_attr dpva;
++			VATTR_INIT(&dpva);
++			VATTR_SET(&dpva, va_dataprotect_class, native_dp_class);
++			native_dataprotect_setattr(*vpp, &dpva, ctx);
++		}
++		VATTR_SET_ACTIVE(vap, va_dataprotect_class);
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++	}
+ 
+ #if CONFIG_APPLEDOUBLE
+@@ -3929,4 +3999,7 @@
+ 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(getattr, vnode_t, vp);
++	if (_err == 0 && VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(vp)) {
++		native_dataprotect_getattr(vp, vap, ctx);
++	}
+ 
+ 	return _err;
+@@ -3959,4 +4032,10 @@
+ 	a.a_context = ctx;
+ 
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) && native_dataprotect_emulated(vp)) {
++		native_dataprotect_setattr(vp, vap, ctx);
++		if (vap->va_active == 0) {
++			return 0;
++		}
++	}
+ 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(setattr, vnode_t, vp);
