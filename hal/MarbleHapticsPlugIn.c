@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// AudioServerPlugIn ABI from Apple's CoreAudio headers. The Actuator UID is
-// consumed by 22H384 VirtualAudio; PCM reaches the board through a versioned
-// character-device protocol. Speaker and microphone routes belong to their
-// respective board drivers. Diagnostic companion endpoints exercise the N841
-// VirtualAudio initialization dependency while board audio is brought up.
+// AudioServerPlugIn ABI from Apple's CoreAudio headers. The physical Actuator
+// device keeps UID "Actuator" so VirtualAudio's Device_Actuator_Aspen wraps it
+// into its own VirtualAudioDevice_Actuator VAD and 'pact' port; claiming the VAD
+// UID here collides with VirtualAudio and leaves 'dacp' empty. PCM reaches the
+// board through a versioned character-device protocol. Speaker and microphone
+// routes belong to their respective board drivers.
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach_time.h>
@@ -22,6 +23,7 @@
 #include "MarbleHapticsAbi.h"
 #include "audio/MarbleSpeakerAbi.h"
 
+enum { kDevicePropertyDataSource = 'ssrc', kDevicePropertyDataSources = 'ssc#', kDevicePropertyMute = 'mute', kDevicePropertyVolumeDecibels = 'vold' };
 enum { kPlugin = kAudioObjectPlugInObject, kActuator = 2, kStream = 3, kSpeaker = 4, kSpeakerOut = 5, kSpeakerIn = 6, kHawking = 7, kHawkingIn = 8, kSpeakerVolume = 9, kCodec = 10, kCodecIn = 11, kMicSource = 12, kSpeakerMute = 13, kPeriod = 16384 };
 // Codec belongs to the native IOAudio2 input driver on the 24B119 port.
 #if MARBLE_CELLULAR
@@ -40,16 +42,12 @@ static int speakerEndpoint = -1;
 static Boolean actuatorQuiet = true;
 static _Atomic float speakerVolume = 1.0f;
 static _Atomic UInt32 speakerMuted = 0;
+static _Atomic float actuatorVolumeDb = 0.0f;
+static _Atomic UInt32 actuatorMuted = 0;
 static float speakerScalarToDb(float s) { s = fminf(1.0f, fmaxf(0.0f, s)); return -48.0f + 48.0f * s; }
 static float speakerDbToScalar(float db) { db = fminf(0.0f, fmaxf(-48.0f, db)); return (db + 48.0f) / 48.0f; }
 static float speakerGainForScalar(float s) { s = fminf(1.0f, fmaxf(0.0f, s)); return (atomic_load(&speakerMuted) || s <= 0.0f) ? 0.0f : powf(10.0f, speakerScalarToDb(s) / 20.0f); }
 static _Atomic Boolean streamInactive[14];
-#ifdef MARBLE_VIRTUAL_ACTUATOR
-static _Atomic AudioObjectID hostActuatorID;
-static _Atomic uint32_t hostActuatorNotifications;
-static dispatch_queue_t actuatorResolveQueue;
-static unsigned actuatorResolveTries;
-#endif
 // Live diagnostics: initialized, open errno, StartIO calls, writes, frames,
 // last write errno, nonzero samples, StopIO calls. Read through firmware memory.
 // Speaker: [15] StartIO, [16] StopIO, [17] users, [18] last StartIO errno,
@@ -83,23 +81,21 @@ static CFStringRef deviceUID(unsigned device) {
 #ifdef MARBLE_SPEAKER_THUNDERBOLT
     if (device == kSpeaker) return CFSTR("MarbleSpeakerDevice");
 #endif
-#ifdef MARBLE_VIRTUAL_ACTUATOR
-    if (device == kActuator) return CFSTR("VirtualAudioDevice_Actuator");
-#endif
     return device == kActuator ? CFSTR("Actuator") : device == kSpeaker ? CFSTR("Speaker") : device == kCodec ? CFSTR("Codec") : CFSTR("Hawking");
 }
 static unsigned outputFor(unsigned device) { return device == kActuator ? kStream : device == kSpeaker ? kSpeakerOut : 0; }
 static unsigned inputFor(unsigned device) { return device == kSpeaker ? kSpeakerIn : device == kHawking ? kHawkingIn : device == kCodec ? kCodecIn : 0; }
-static unsigned channelsFor(unsigned object) { return deviceFor(object) == kSpeaker ? 2 : 1; }
+static unsigned channelsFor(unsigned object) {
+    const unsigned device = deviceFor(object);
+    return device == kSpeaker || device == kActuator ? 2 : 1;
+}
 static AudioStreamBasicDescription formatFor(unsigned object) {
-    unsigned channels = channelsFor(object);
-    Boolean actuator = deviceFor(object) == kActuator;
-    unsigned bytes = actuator ? 4 : 2;
+    const unsigned channels = channelsFor(object);
     return (AudioStreamBasicDescription){ .mSampleRate = MARBLE_HAPTICS_RATE,
         .mFormatID = kAudioFormatLinearPCM,
-        .mFormatFlags = (actuator ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger) | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
-        .mBytesPerPacket = bytes * channels, .mFramesPerPacket = 1, .mBytesPerFrame = bytes * channels,
-        .mChannelsPerFrame = channels, .mBitsPerChannel = bytes * 8 };
+        .mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked,
+        .mBytesPerPacket = 2 * channels, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * channels,
+        .mChannelsPerFrame = channels, .mBitsPerChannel = 16 };
 }
 static int openEndpoint(void) {
     if (endpoint < 0) endpoint = open(MARBLE_HAPTICS_DEVICE, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
@@ -132,38 +128,6 @@ static ULONG Release(void *self) {
     while (value > 1 && !atomic_compare_exchange_weak(&references, &value, value - 1)) {}
     return value > 1 ? value - 1 : value;
 }
-#ifdef MARBLE_VIRTUAL_ACTUATOR
-static void resolveHostActuatorTick(void *context) {
-    (void)context;
-    if (atomic_load(&hostActuatorID)) return;
-    OSStatus (*getProp)(AudioObjectID, const AudioObjectPropertyAddress *, UInt32, const void *, UInt32 *, void *) =
-        dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
-    if (getProp) {
-        CFStringRef uid = CFSTR("VirtualAudioDevice_Actuator");
-        AudioObjectID resolved = 0;
-        UInt32 size = sizeof(resolved);
-        AudioObjectPropertyAddress a = {'uidd', kAudioObjectPropertyScopeGlobal, 0};
-        if (!getProp(1, &a, sizeof(uid), &uid, &size, &resolved) && resolved) {
-            // On 24C101 there is no VirtualAudio.driver, so UID lookup resolves
-            // back to our own kActuator. Expose that port anyway: 'dacp' must
-            // stay non-empty for AVHapticServer to attach the 'pact' port.
-            // Notify the host at most once, only when the resolved port changes;
-            // repeated or re-entrant resolves see hostActuatorID already set and
-            // return before reaching the notification.
-            const AudioObjectID previous = atomic_exchange(&hostActuatorID, resolved);
-            if (previous != resolved && host && host->PropertiesChanged &&
-                atomic_exchange(&hostActuatorNotifications, 1) == 0) {
-                const AudioObjectPropertyAddress changed = {'dacp', kAudioObjectPropertyScopeGlobal, 0};
-                host->PropertiesChanged(host, kActuator, 1, &changed);
-            }
-            return;
-        }
-    }
-    if (++actuatorResolveTries < 100 && actuatorResolveQueue)
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
-            actuatorResolveQueue, NULL, resolveHostActuatorTick);
-}
-#endif
 static OSStatus Initialize(AudioServerPlugInDriverRef self, AudioServerPlugInHostRef newHost) {
     (void)self;
 #ifdef MARBLE_HAPTIC_SERVER_DIAGNOSTICS
@@ -186,14 +150,6 @@ static OSStatus Initialize(AudioServerPlugInDriverRef self, AudioServerPlugInHos
     int result = openEndpoint();
     atomic_fetch_add(&diagnostics[0], 1);
     pthread_mutex_unlock(&lock);
-#ifdef MARBLE_VIRTUAL_ACTUATOR
-    if (!actuatorResolveQueue) {
-        actuatorResolveQueue = dispatch_queue_create("org.unixnu.marble.actuator.resolve", DISPATCH_QUEUE_SERIAL);
-        if (actuatorResolveQueue)
-            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC),
-                actuatorResolveQueue, NULL, resolveHostActuatorTick);
-    }
-#endif
 #if defined(MARBLE_HAPTIC_SERVER_DIAGNOSTICS) || defined(MARBLE_AUDIO_ROUTE_SNAPSHOTS)
     audioRouteWatch();
 #endif
@@ -239,17 +195,6 @@ static Value property(AudioObjectID object, const AudioObjectPropertyAddress *a,
 #define WORD(x) do { v.found = true; v.size = sizeof(UInt32); v.data.words[0] = (x); } while (0)
 #define TEXT(x) do { v.found = true; v.string = true; v.size = sizeof(CFStringRef); v.data.text = CFSTR(x); } while (0)
 #define EMPTY() do { v.found = true; v.size = 0; } while (0)
-#ifdef MARBLE_VIRTUAL_ACTUATOR
-    if (object == kActuator && a->mSelector == kAudioObjectPropertyCustomPropertyInfoList) {
-        v.found = true;
-        v.size = sizeof(v.data.custom);
-        v.data.custom[0] = (AudioServerPlugInCustomPropertyInfo){'dacp', kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone};
-        v.data.custom[1] = (AudioServerPlugInCustomPropertyInfo){'ptyp', kAudioServerPlugInCustomPropertyDataTypeNone, kAudioServerPlugInCustomPropertyDataTypeNone};
-        return v;
-    }
-    if (object == kActuator && a->mSelector == 'dacp') { v.found = true; v.size = sizeof(CFArrayRef); return v; }
-    if (object == kActuator && a->mSelector == 'ptyp') { WORD('pact'); return v; }
-#endif
     if (a->mSelector == kAudioObjectPropertyCustomPropertyInfoList ||
         (a->mSelector == 'taps' && device && !isDevice)) { EMPTY(); return v; }
     if (object == kMicSource) {
@@ -307,7 +252,10 @@ static Value property(AudioObjectID object, const AudioObjectPropertyAddress *a,
             WORD(object == kPlugin ? kAudioPlugInClassID : isDevice ? kAudioDeviceClassID : kAudioStreamClassID); return v;
         case kAudioObjectPropertyOwner: WORD(object == kPlugin ? kAudioObjectUnknown : isDevice ? kPlugin : device); return v;
         case kAudioObjectPropertyManufacturer: TEXT("Marble"); return v;
-        case kAudioObjectPropertyName: v.found = v.string = true; v.size = sizeof(CFStringRef); v.data.text = device == kSpeaker ? CFSTR("Speaker") : deviceUID(device); return v;
+        case kAudioObjectPropertyName:
+            v.found = v.string = true; v.size = sizeof(CFStringRef);
+            v.data.text = object == kPlugin ? CFSTR("MarbleHaptics") : device == kSpeaker ? CFSTR("Speaker") : deviceUID(device);
+            return v;
     }
     if (object == kPlugin) {
         switch (a->mSelector) {
@@ -335,12 +283,29 @@ static Value property(AudioObjectID object, const AudioObjectPropertyAddress *a,
 #ifdef MARBLE_SPEAKER_THUNDERBOLT
                 if (device == kSpeaker) { WORD(kAudioDeviceTransportTypeThunderbolt); break; }
 #endif
-#ifdef MARBLE_VIRTUAL_ACTUATOR
-                WORD(device == kActuator ? kAudioDeviceTransportTypeVirtual : kAudioDeviceTransportTypeBuiltIn); break;
-#else
                 WORD(kAudioDeviceTransportTypeBuiltIn); break;
-#endif
+            case kDevicePropertyDataSource:
+                if (device == kActuator) { WORD('pact'); break; }
+                v.found = false; break;
+            case kDevicePropertyDataSources:
+                if (device == kActuator) { WORD('pact'); break; }
+                v.found = false; break;
+            case kDevicePropertyMute:
+                if (device == kActuator && (a->mScope == kAudioObjectPropertyScopeOutput || a->mScope == kAudioObjectPropertyScopeGlobal)) {
+                    WORD(atomic_load(&actuatorMuted)); break;
+                }
+                v.found = false; break;
+            case kDevicePropertyVolumeDecibels:
+                if (device == kActuator && (a->mScope == kAudioObjectPropertyScopeOutput || a->mScope == kAudioObjectPropertyScopeGlobal)) {
+                    v.found = true; v.size = sizeof(Float32); v.data.scalar = atomic_load(&actuatorVolumeDb); break;
+                }
+                v.found = false; break;
             case 'accs':
+                if (device == kActuator) { v.found = true; v.size = sizeof(CFArrayRef); break; }
+                WORD(0); break;
+            case 'siso':
+            case 'exsm':
+            case 'drte':
             case 'auto': WORD(0); break;
             case kAudioDevicePropertyConfigurationApplication: TEXT("com.apple.Preferences"); break;
             case kAudioObjectPropertyModelName:
@@ -384,11 +349,13 @@ static Value property(AudioObjectID object, const AudioObjectPropertyAddress *a,
                 v.found = true; v.size = sizeof(AudioValueRange);
                 v.data.range = (AudioValueRange){ MARBLE_HAPTICS_RATE, MARBLE_HAPTICS_RATE }; break;
             case kAudioDevicePropertyPreferredChannelsForStereo:
-                v.found = true; v.size = 8; v.data.words[0] = 1; v.data.words[1] = device == kSpeaker ? 2 : 1; break;
+                v.found = true; v.size = 8; v.data.words[0] = 1;
+                v.data.words[1] = device == kSpeaker || device == kActuator ? 2 : 1; break;
             case kAudioDevicePropertyPreferredChannelLayout:
                 v.found = true; v.size = sizeof(AudioChannelLayout);
-                v.data.layout.mChannelLayoutTag = device == kSpeaker ? kAudioChannelLayoutTag_Stereo : kAudioChannelLayoutTag_UseChannelDescriptions;
-                if (device != kSpeaker) {
+                v.data.layout.mChannelLayoutTag = device == kSpeaker || device == kActuator ?
+                    kAudioChannelLayoutTag_Stereo : kAudioChannelLayoutTag_UseChannelDescriptions;
+                if (device != kSpeaker && device != kActuator) {
                     v.data.layout.mNumberChannelDescriptions = 1;
                     v.data.layout.mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
                 }
@@ -433,6 +400,12 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
         *out = a->mSelector == kAudioBooleanControlPropertyValue;
         return 0;
     }
+    if (o == kActuator && (a->mSelector == kDevicePropertyDataSource || a->mSelector == kDevicePropertyMute ||
+            a->mSelector == kDevicePropertyVolumeDecibels)) {
+        *out = a->mSelector == kDevicePropertyDataSource ? true :
+            a->mScope == kAudioObjectPropertyScopeOutput || a->mScope == kAudioObjectPropertyScopeGlobal;
+        return 0;
+    }
     *out = (o == deviceFor(o) && a->mSelector == kAudioDevicePropertyNominalSampleRate) ||
         (deviceFor(o) && o != deviceFor(o) && (a->mSelector == kAudioStreamPropertyIsActive ||
          a->mSelector == kAudioStreamPropertyVirtualFormat || a->mSelector == kAudioStreamPropertyPhysicalFormat));
@@ -462,26 +435,13 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         *size = sizeof(Float32);
         return 0;
     }
-#ifdef MARBLE_VIRTUAL_ACTUATOR
-    if (o == kActuator && a && a->mSelector == 'dacp') {
-        SInt32 port = (SInt32)atomic_load(&hostActuatorID);
-        if (!port) port = kActuator;
-        CFArrayRef array = NULL;
-        if (port) {
-            CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt32Type, &port);
-            if (number) {
-                const void *values[] = {number};
-                array = CFArrayCreate(NULL, values, 1, &kCFTypeArrayCallBacks);
-                CFRelease(number);
-            }
-        }
-        if (!array) array = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+    if (o == kActuator && a && a->mSelector == 'accs') {
+        CFArrayRef array = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
         if (!array) return kAudioHardwareUnspecifiedError;
         *size = sizeof(CFArrayRef);
         memcpy(data, &array, sizeof(array));
         return 0;
     }
-#endif
     *size = v.size;
     if (v.size) { memcpy(data, &v.data, v.size); if (v.string) CFRetain(v.data.text); }
     return 0;
@@ -511,6 +471,30 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         if (host && host->PropertiesChanged) {
             const AudioObjectPropertyAddress address = {kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0};
             host->PropertiesChanged(host, kSpeakerMute, 1, &address);
+        }
+        return 0;
+    }
+    if (o == kActuator && a && a->mSelector == kDevicePropertyDataSource) {
+        if (size != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+        return *(const UInt32 *)data == 'pact' ? 0 : kAudioHardwareIllegalOperationError;
+    }
+    if (o == kActuator && a && (a->mSelector == kDevicePropertyMute || a->mSelector == kDevicePropertyVolumeDecibels)) {
+        if (a->mSelector == kDevicePropertyMute) {
+            if (size != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+            atomic_store(&actuatorMuted, *(const UInt32 *)data ? 1u : 0u);
+            if (host && host->PropertiesChanged) {
+                const AudioObjectPropertyAddress address = {kDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0};
+                host->PropertiesChanged(host, kActuator, 1, &address);
+            }
+        } else {
+            if (size != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
+            const float value = *(const Float32 *)data;
+            if (!isfinite(value)) return kAudioHardwareIllegalOperationError;
+            atomic_store(&actuatorVolumeDb, value);
+            if (host && host->PropertiesChanged) {
+                const AudioObjectPropertyAddress address = {kDevicePropertyVolumeDecibels, kAudioObjectPropertyScopeOutput, 0};
+                host->PropertiesChanged(host, kActuator, 1, &address);
+            }
         }
         return 0;
     }
@@ -681,7 +665,18 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     packet.header.rate = MARBLE_HAPTICS_RATE;
     pthread_mutex_lock(&lock);
     if (!users || endpoint < 0 || streamInactive[kStream]) { pthread_mutex_unlock(&lock); return 0; }
-    const float *input = buffer;
+    const int16_t *input = buffer;
+    int peakLeft = 0, peakRight = 0;
+    for (UInt32 i = 0; i < frames; ++i) {
+        const int left = input[2 * i], right = input[2 * i + 1];
+        const int magnitudeLeft = left < 0 ? -left : left;
+        const int magnitudeRight = right < 0 ? -right : right;
+        if (magnitudeLeft > peakLeft) peakLeft = magnitudeLeft;
+        if (magnitudeRight > peakRight) peakRight = magnitudeRight;
+    }
+    // VirtualAudio renders the actuator as a two-channel stream; the kernel
+    // takes one channel, so follow whichever channel carries the louder drive.
+    const unsigned channel = peakRight > peakLeft ? 1u : 0u;
     uint64_t at = cycle->mOutputTime.mFlags & kAudioTimeStampHostTimeValid ? cycle->mOutputTime.mHostTime :
         anchor + (uint64_t)(fmax(0, cycle->mOutputTime.mSampleTime) * ticksPerFrame);
     int result = 0;
@@ -691,8 +686,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         packet.header.host_time = at + (uint64_t)(offset * ticksPerFrame);
         unsigned packetPeak = 0;
         for (UInt32 i = 0; i < count; ++i) {
-            float sample = input[offset + i];
-            int16_t value = !isfinite(sample) ? 0 : sample >= 1 ? INT16_MAX : sample <= -1 ? INT16_MIN : (int16_t)(sample * 32767);
+            const int16_t value = input[2 * (offset + i) + channel];
             packet.samples[i] = value;
             unsigned magnitude = (unsigned)(value < 0 ? -(int)value : (int)value);
             if (magnitude > packetPeak) packetPeak = magnitude;

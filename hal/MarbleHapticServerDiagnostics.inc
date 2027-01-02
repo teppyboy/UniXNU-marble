@@ -64,6 +64,25 @@ static void routeInspect(void *context) {
         }
         if (ports) CFRelease(ports);
     }
+    CFStringRef actuatorUID = CFSTR("Actuator");
+    AudioObjectID actuator = 0; size = sizeof(actuator);
+    a = (AudioObjectPropertyAddress){'uidd', kAudioObjectPropertyScopeGlobal, 0};
+    routeDiagnostics[24] = (uint32_t)get(1, &a, sizeof(actuatorUID), &actuatorUID, &size, &actuator);
+    routeDiagnostics[25] = actuator;
+    AudioValueTranslation actuatorTranslation = {&actuatorUID, sizeof(actuatorUID), &actuator, sizeof(actuator)};
+    a.mSelector = 'duid'; size = sizeof(actuatorTranslation);
+    routeDiagnostics[26] = (uint32_t)get(1, &a, 0, NULL, &size, &actuatorTranslation);
+    routeDiagnostics[27] = actuator;
+    if (actuator) {
+        UInt32 source = 0; size = sizeof(source);
+        a = (AudioObjectPropertyAddress){'ssrc', kAudioObjectPropertyScopeGlobal, 0};
+        routeDiagnostics[28] = (uint32_t)get(actuator, &a, 0, NULL, &size, &source);
+        routeDiagnostics[29] = source;
+        UInt32 hidden = 0; size = sizeof(hidden);
+        a.mSelector = 'hidn';
+        routeDiagnostics[30] = (uint32_t)get(actuator, &a, 0, NULL, &size, &hidden);
+        routeDiagnostics[31] = hidden;
+    }
     if (getBool) {
         routeDiagnostics[21] = getBool(CFSTR("DeviceSupportsHaptics"));
         routeDiagnostics[22] = getBool(CFSTR("DeviceSupportsClosedLoopHaptics"));
