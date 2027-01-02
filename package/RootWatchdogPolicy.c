@@ -16,16 +16,17 @@ static char policy[4096], jobs[200];
 static const char cellular_jobs[] =
  "com.apple.CommCenter,com.apple.WirelessRadioManager,"
  "com.apple.CommCenterMobileHelper,com.apple.CommCenterRootHelper,"
- "com.apple.telephonyutilities.callservicesd,com.apple.voicemail.vmd,com.apple.CallHistorySyncHelper,"
- "com.apple.gpsd";
+ "com.apple.telephonyutilities.callservicesd,com.apple.voicemail.vmd,com.apple.CallHistorySyncHelper";
 /* Verified unavailable hardware, diagnostic probes, crash-looping services, and
  * telemetry uploaders on marble. Set marble-keep-bg=1 to keep them enabled.
  * The stock thermal policy expects Apple SMC/HID thermal sensors absent on SM7475;
  * SM7475 hardware TSENS throttling stays active inside MarbleCpu and MarbleGmu.
  * powerexperienced expects AppleSMC/AppleCLPC and crashes on Protobox syscall-mig 207;
- * fitcore (Fitness+/SeymourServices) crashes without its system container. */
+ * fitcore (Fitness+/SeymourServices) crashes without its system container.
+ * gpsd stays disabled until a QMI LOC/GNSS provider is wired. */
 static const char board_bg_jobs[] =
  "org.unixnu.marble.haptics.probe,"
+ "com.apple.gpsd,"
  "com.apple.thermalmonitord,"
  "com.apple.powerexperienced,com.apple.fitcore,"
  "com.apple.gamed,"
