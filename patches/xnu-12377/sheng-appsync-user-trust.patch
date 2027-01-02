@@ -300,7 +300,15 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 index 8ae337d..bbb7c3b 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
-@@ -4836,6 +4836,25 @@ ubc_cs_blob_add(
+@@ -50,6 +50,7 @@
+ #include <sys/buf.h>
+ #include <sys/user.h>
+ #include <sys/codesign.h>
++#include <sys/trust_caches.h>
+ #include <sys/codedir_internal.h>
+ #include <sys/fsevents.h>
+ #include <sys/fcntl.h>
+@@ -4836,6 +4837,25 @@ ubc_cs_blob_add(
  	tmp_blob.csb_ro_addr = blob_ro;
  	tmp_blob.csb_vnode = vp;
  
