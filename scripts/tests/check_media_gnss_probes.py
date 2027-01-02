@@ -184,6 +184,7 @@ def run_probe(binary, tag, expect_zero_exit=None, env=None, args=()):
     passed, failed, skipped = (int(value) for value in match.groups())
     checks = [LINE_RE.match(line) for line in lines if line.startswith(f'{tag} ') and not line.startswith(f'{tag}_')]
     assert all(checks), f'{binary.name}: malformed check line in:\n{result.stdout}'
+    assert len(checks) > 0, f'{binary.name}: reported no checks:\n{result.stdout}'
     assert len(checks) == passed + failed + skipped, (
         f'{binary.name}: summary counts {passed}/{failed}/{skipped} do not match {len(checks)} check lines')
     expected_exit = 0 if failed == 0 else 1
@@ -220,8 +221,9 @@ def check_host_runs(tmp):
     assert sw_failed == 0, 'VT software-mode probe failed'
 
     net_host = build_host(tmp, NET, PROBES[NET][1])
-    run_probe(net_host, 'NET_GNSS_PROBE')
-    print(f'PASS: host probe runs follow the contract (VT pass={passed}, NET ok)')
+    _lines, net_passed, _net_failed, _net_skipped = run_probe(net_host, 'NET_GNSS_PROBE')
+    assert net_passed > 0, 'net probe reported no passing interface checks on host'
+    print(f'PASS: host probe runs follow the contract (VT pass={passed}, NET pass={net_passed})')
 
 
 def main():
