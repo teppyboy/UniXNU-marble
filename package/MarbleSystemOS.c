@@ -154,6 +154,16 @@ void native_marble_ui_exit(proc_t process, const char *name, uint32_t reason_nam
                 IOLog("[bluetooth] daemon exit signal=%llu image_offset=%llx\n", reason_code, pc - main_image);
         }
     }
+    if (!strcmp(name, "xpcproxy") && current_proc() == process) {
+        /* xpcproxy renames its main thread to argv[1], the launchd service
+         * label, before it resolves the job. Logging that name identifies the
+         * job that failed with EX_CONFIG (78) before exec. */
+        char service[64];
+        bzero(service, sizeof(service));
+        thread_get_thread_name(current_thread(), service);
+        service[sizeof(service) - 1] = 0;
+        IOLog("MarbleUI: xpcproxy service=%s code=%llx\n", service, reason_code);
+    }
     IOLog("MarbleUI: %s[%u] exit namespace=%u code=%llx pc=%llx\n", record->name,
            record->pid, record->reason_namespace, record->reason_code, pc);
 }
