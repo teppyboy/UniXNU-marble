@@ -1,0 +1,40 @@
+Apply a configurable Jetsam memory-limit floor (jetsam-min-mb=<N>, default 256
+MiB; set jetsam-min-mb=0 to disable) in RELEASE as well as DEVELOPMENT/DEBUG so
+add-on daemons absent from stock com.apple.jetsamproperties (unixnu-nacd,
+unixnu-anisetted, unixnu-sapd) and Metal-using system daemons such as
+iconservicesagent are not killed at the 6 MiB default daemon limit.
+
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3309,6 +3309,30 @@
+ 		inactive_limit = memstat_increased_limit(inactive_limit, memlimit_increase);
+ 	}
+ #endif /* DEVELOPMENT || DEBUG */
++
++	/*
++	 * marble: Jetsam memory-limit floor (jetsam-min-mb=<N>, default 256 MiB)
++	 * so add-on daemons absent from stock com.apple.jetsamproperties (e.g.
++	 * unixnu-nacd, killed at the 6 MiB default) and Metal clients such as
++	 * iconservicesagent (15 MiB stock inactive limit) do not crash-loop.
++	 * Unlimited (-1) and larger limits are preserved.
++	 */
++	{
++		static int32_t marble_jetsam_min_mb = -1;
++		if (marble_jetsam_min_mb < 0) {
++			uint32_t v = 256;
++			PE_parse_boot_argn("jetsam-min-mb", &v, sizeof(v));
++			marble_jetsam_min_mb = (int32_t)v;
++		}
++		if (marble_jetsam_min_mb > 0) {
++			if (active_limit > 0 && active_limit < marble_jetsam_min_mb) {
++				active_limit = marble_jetsam_min_mb;
++			}
++			if (inactive_limit > 0 && inactive_limit < marble_jetsam_min_mb) {
++				inactive_limit = marble_jetsam_min_mb;
++			}
++		}
++	}
+ 
+ 	/*
+ 	 * Work around a bug in JetsamProperties whereby processes may mistakenly receive

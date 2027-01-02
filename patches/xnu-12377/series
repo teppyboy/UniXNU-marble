@@ -34,3 +34,5 @@ marble-phone-ui-startup.patch
 fairplay-pager.patch
 # fix(xnu): admit sandboxed Metal clients to AGXDeviceUserClient and self-task mach_vm RPCs
 marble-adreno-sandbox.patch
+# fix(xnu): apply configurable Jetsam memory-limit floor (default 256 MiB)
+marble-jetsam-floor.patch
