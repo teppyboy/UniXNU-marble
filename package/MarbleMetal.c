@@ -547,7 +547,7 @@ int native_marble_metal_prepare(proc_t process, user_addr_t scratch)
     PE_parse_boot_argn("bluetooth", &bluetooth, sizeof(bluetooth));
     uint32_t appsync = 0;
     PE_parse_boot_argn("appsync", &appsync, sizeof(appsync));
-    uint32_t auth_compat = 0;
+    uint32_t auth_compat = 1;
     PE_parse_boot_argn("ios-auth-compat", &auth_compat, sizeof(auth_compat));
     if (bluetooth == 1) {
         static const char library[] = "/private/var/ngpu/bluetooth-lib";
