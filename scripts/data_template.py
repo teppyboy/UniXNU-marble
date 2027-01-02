@@ -115,6 +115,30 @@ def merge(path, values):
     return new
 
 
+def is_placeholder_container(volume, oid):
+    """True when a Bundle/Application/<UUID> directory holds only a binary-less placeholder stub."""
+    children = volume.children.get(oid, {})
+    for name, child in children.items():
+        if not name.endswith('.app') or len(name) <= 4:
+            continue
+        if not stat.S_ISDIR(volume.owner(child)[0]):
+            continue
+        app_entries = volume.children.get(child, {})
+        if 'PlaceholderEntitlements.plist' not in app_entries:
+            continue
+        executable = name[:-4]
+        if 'Info.plist' in app_entries:
+            try:
+                info = plistlib.loads(volume.read(app_entries['Info.plist']))
+                if isinstance(info, dict) and isinstance(info.get('CFBundleExecutable'), str) and info['CFBundleExecutable']:
+                    executable = info['CFBundleExecutable']
+            except Exception:
+                pass
+        if executable not in app_entries:
+            return True
+    return False
+
+
 def extract(image_path, root, manifest):
     """Write /private/var below root, and its modes and owners as a mkapfs manifest."""
     image = apfs.Image(str(image_path))
@@ -128,10 +152,16 @@ def extract(image_path, root, manifest):
             raise ValueError('template destination must be an empty directory, not a link')
 
         def copy(oid, path):
+            expected = set()
             for name, child in volume.children[oid].items():
                 if name in ('', '.', '..') or any(c in name for c in '/\0\t\r\n'):
                     raise ValueError(f'invalid template name: {name!r}')
                 relative = f'{path}{name}'
+                if path == 'containers/Bundle/Application/' and not name.startswith('.'):
+                    mode_check = volume.owner(child)[0]
+                    if stat.S_ISDIR(mode_check) and is_placeholder_container(volume, child):
+                        continue
+                expected.add(name)
                 mode, uid, gid = rows[relative] = volume.owner(child)
                 target = root / relative
                 if stat.S_ISDIR(mode):
@@ -147,7 +177,7 @@ def extract(image_path, root, manifest):
                     raise ValueError(f'{relative}: unsupported file type {mode:o}')
 
             # mkapfs resolves manifest components by exact spelling from os.listdir.
-            if volume.children[oid].keys() != set(os.listdir(root / path)):
+            if expected != set(os.listdir(root / path)):
                 raise ValueError(f'unresolved template entries under private/var/{path}')
 
         copy(var, '')

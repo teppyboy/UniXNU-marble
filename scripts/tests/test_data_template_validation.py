@@ -63,3 +63,38 @@ class TemplateValidation(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.extract()
         self.assertFalse(outside.exists())
+
+    def test_placeholder_bundle_containers_are_skipped_only_without_executable(self):
+        import plistlib
+        self.volume.children['var']['containers'] = 'containers'
+        self.volume.children['containers'] = {'Bundle': 'bundle'}
+        self.volume.children['bundle'] = {'Application': 'apps'}
+        self.volume.children['apps'] = {
+            'PLACEHOLDER-UUID': 'ph_uuid',
+            'REAL-UUID': 'real_uuid',
+            '.jbroot-0123456789ABCDEF': 'jbroot',
+        }
+        self.volume.children['ph_uuid'] = {'Music.app': 'ph_app'}
+        self.volume.children['ph_app'] = {'PlaceholderEntitlements.plist': 'ph_ent', 'Info.plist': 'ph_info'}
+        self.volume.children['real_uuid'] = {'Sample.app': 'real_app'}
+        self.volume.children['real_app'] = {'PlaceholderEntitlements.plist': 'real_ent', 'Info.plist': 'real_info', 'SampleBin': 'real_bin'}
+        self.volume.children['jbroot'] = {'usr': 'jb_usr'}
+        self.volume.children['jb_usr'] = {}
+        for k in ('containers', 'bundle', 'apps', 'ph_uuid', 'ph_app', 'real_uuid', 'real_app', 'jbroot', 'jb_usr'):
+            self.owners[k] = (0o40755, 33, 33)
+        for k in ('ph_ent', 'ph_info', 'real_ent', 'real_info', 'real_bin'):
+            self.owners[k] = (0o100644, 33, 33)
+        info_map = {
+            'ph_info': plistlib.dumps({'CFBundleExecutable': 'Music'}),
+            'real_info': plistlib.dumps({'CFBundleExecutable': 'SampleBin'}),
+        }
+        self.volume.read.side_effect = lambda oid: info_map.get(oid, b'file')
+        self.extract()
+        apps_dir = self.root / 'containers/Bundle/Application'
+        self.assertFalse((apps_dir / 'PLACEHOLDER-UUID').exists())
+        self.assertTrue((apps_dir / 'REAL-UUID/Sample.app/SampleBin').is_file())
+        self.assertTrue((apps_dir / '.jbroot-0123456789ABCDEF').is_dir())
+        manifest = self.manifest.read_text()
+        self.assertNotIn('PLACEHOLDER-UUID', manifest)
+        self.assertIn('REAL-UUID/Sample.app/SampleBin', manifest)
+        self.assertIn('.jbroot-0123456789ABCDEF', manifest)
