@@ -65,5 +65,33 @@ class ExtractDebDpkgTests(unittest.TestCase):
             self.assertEqual(pkg_list, ['/usr/lib/TweakInject/sample.dylib'])
 
 
+class PasswdDbTests(unittest.TestCase):
+    def test_normalize_and_generate_passwd_dbs(self):
+        with tempfile.TemporaryDirectory(prefix='rh-passwd-') as td:
+            prim = Path(td)
+            (prim / 'etc').mkdir()
+            (prim / 'etc/master.passwd').write_text(
+                'nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n'
+                'root:!:0:0::0:0:System Administrator:/var/root:/usr/bin/zsh\n'
+                'mobile:$6$hash:501:501::0:0:Mobile User:/var/mobile:/usr/bin/zsh\n'
+                '_apt:*:1001:4294967295::0:0:User &:/var/empty:/usr/sbin/nologin\n'
+            )
+            (prim / 'etc/passwd').write_text(
+                'nobody:*:4294967294:4294967294:Unprivileged User:/var/empty:/usr/bin/false\n'
+                'root:!:0:0:System Administrator:/var/root:/usr/bin/zsh\n'
+                'mobile:$6$hash:501:501:Mobile User:/var/mobile:/usr/bin/zsh\n'
+            )
+            (prim / 'etc/group').write_text('nogroup:*:4294967295:_apt\n')
+            brb.normalize_passwd_files(prim)
+            assert '4294967294' not in (prim / 'etc/passwd').read_text()
+            assert '-1' in (prim / 'etc/group').read_text()
+            brb.generate_passwd_dbs(prim)
+            for name, mode in (('pwd.db', 0o644), ('spwd.db', 0o600)):
+                path = prim / 'etc' / name
+                self.assertTrue(path.is_file(), name)
+                self.assertGreater(path.stat().st_size, 0)
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+
+
 if __name__ == '__main__':
     unittest.main()

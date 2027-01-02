@@ -47,6 +47,14 @@ def test_pure_helpers(bundle):
     assert 'irisind_plist_staging' in src
     assert 'cdhashes_by_arch' in src
     assert "STABLE_IRISIND = STABLE_JBROOT + '/usr/libexec/irisind'" in src
+    assert 'ROOTHIDE_BOOTSTRAP_SHA256' in src
+    assert 'bootstrap_roothide_1900.tar.zst' in src
+    assert 'libvrootapi.dylib' in src
+    assert 'normalize_passwd_files' in src
+    assert 'generate_passwd_dbs' in src
+    assert 'rewrite_irisin_app_jbroot_refs' in src
+    assert 'sign_bundle_16k' in src
+    assert 'pwd.db' in src and 'spwd.db' in src
     # Plist rewrite keeps root/DISABLE_TWEAKS and maps to stable path.
     plist = {
         'Label': 'wiki.qaq.irisind',
@@ -171,6 +179,10 @@ def test_full_build(bundle):
         assert staging['ProgramArguments'] == [bundle.STABLE_IRISIND]
         assert staging['UserName'] == 'root'
         assert staging['EnvironmentVariables']['DISABLE_TWEAKS'] == '1'
+        for rel in ('usr/bin/sudo', 'usr/lib/libiosexec.1.dylib', 'usr/lib/libvrootapi.dylib',
+                    'Applications/irisin.app', 'Applications/irisin.app/irisin'):
+            assert rel in manifest['cdhashes'], rel
+        assert manifest['cdhashes']['Applications/irisin.app'] == manifest['cdhashes']['Applications/irisin.app/irisin']
         prim_tar = out / 'jbroot-primary.tar'
         with tarfile.open(prim_tar, 'r') as tf:
             names = set(tf.getnames())
@@ -196,6 +208,38 @@ def test_full_build(bundle):
             cmds = bundle.macho_load_command_paths(prim / rel)
             ids = [p for k, p in cmds if k == 'id']
             assert ids and ids[0].startswith('@loader_path/.jbroot/usr/lib/'), (rel, ids)
+        # RootHide bootstrap + generated passwd DBs.
+        for rel in ('etc/pwd.db', 'etc/spwd.db', 'usr/lib/libvrootapi.dylib',
+                    'usr/lib/libvroot.dylib', 'usr/lib/roothideinit.dylib',
+                    'usr/lib/libxo.0.dylib', 'usr/sbin/pwd_mkdb'):
+            assert (prim / rel).is_file(), rel
+        assert (prim / 'etc/pwd.db').stat().st_size > 0
+        assert (prim / 'etc/spwd.db').stat().st_size > 0
+        assert '4294967294' not in (prim / 'etc/passwd').read_text()
+        assert '4294967295' not in (prim / 'etc/master.passwd').read_text()
+        assert '4294967295' not in (prim / 'etc/group').read_text()
+        sudo_cmds = bundle.macho_load_command_paths(prim / 'usr/bin/sudo')
+        assert any(p == '@loader_path/.jbroot/usr/lib/libvrootapi.dylib' for k, p in sudo_cmds), sudo_cmds
+        assert not any('/var/jb' in p for k, p in sudo_cmds), sudo_cmds
+        libiosexec = bundle.macho_load_command_paths(prim / 'usr/lib/libiosexec.1.dylib')
+        assert any(p == '@loader_path/.jbroot/usr/lib/libvrootapi.dylib' for k, p in libiosexec)
+        assert not any('/var/jb' in p for k, p in libiosexec)
+        roothide = bundle.macho_load_command_paths(prim / 'usr/lib/libroothide.dylib')
+        assert any(p == '@loader_path/.jbroot/usr/lib/roothideinit.dylib' for k, p in roothide), roothide
+        # Irisin.app must not carry .jbroot links and must verify as a sealed bundle.
+        app = prim / 'Applications/irisin.app'
+        assert not any(p.name == '.jbroot' for p in app.rglob('*'))
+        verify = subprocess.run(['codesign', '--verify', '--strict', '--deep', str(app)],
+                                capture_output=True, text=True)
+        assert verify.returncode == 0, verify.stderr
+        iris_cmds = bundle.macho_load_command_paths(app / 'irisin')
+        assert any(k == 'rpath' and p == '@loader_path/../../usr/lib' for k, p in iris_cmds), iris_cmds
+        # atrun uses the active container path; libxo is present for w.
+        atrun = plistlib.loads((prim / 'Library/LaunchDaemons/com.apple.atrun.plist').read_bytes())
+        assert atrun['ProgramArguments'] == [f'/private/var/containers/Bundle/Application/{JBROOT}/usr/libexec/atrun']
+        assert not any('shshd' in name for name in os.listdir(prim / 'Library/LaunchDaemons'))
+        w_cmds = bundle.macho_load_command_paths(prim / 'usr/bin/w')
+        assert any(p == '@rpath/libxo.0.dylib' for k, p in w_cmds)
     print('PASS: full bundle build (marker/plist/install names/per-arch CDHashes)')
 
 

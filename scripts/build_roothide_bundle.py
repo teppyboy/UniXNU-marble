@@ -32,12 +32,106 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PAGE_SIZE = 16384
 ELLEKIT_SHA256 = '741d3ffd332290c12b06a28f12e79443132203876d5539c7dd92ad18ab6a14d3'
 IRISIN_SHA256 = 'fc2ab90a57c713dae973bad016fd172b03c3637b37f3f70c309aefad24451740'
+ROOTHIDE_BOOTSTRAP_URL = 'https://stripe.owngoal.dev/bootstraps/1900/bootstrap-iphoneos-arm64e.tar.zst'
+ROOTHIDE_BOOTSTRAP_SHA256 = '217da066280cd2d0d1350fb4aeeea1e117f195e25ef8bf6154c4c20f03febe24'
+ROOTHIDE_REQUIRED = (
+    '.jbroot',
+    'etc/master.passwd',
+    'etc/passwd',
+    'etc/group',
+    'usr/bin/sudo',
+    'usr/lib/libiosexec.1.dylib',
+    'usr/lib/libroothide.dylib',
+    'usr/lib/libvroot.dylib',
+    'usr/lib/libvrootapi.dylib',
+    'usr/lib/roothideinit.dylib',
+    'usr/lib/libxo.0.dylib',
+    'usr/sbin/pwd_mkdb',
+)
+PASSWD_DB_HELPER = r'''#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <fcntl.h>
+#include <db.h>
+
+static int put_entry(DB *db, const char *name, const char *passwd, int32_t uid, int32_t gid,
+                     int64_t change, const char *cls, const char *gecos, const char *dir,
+                     const char *shell, int64_t expire, uint32_t num) {
+    char key1[256], key3[5], key2[5];
+    size_t nl = strlen(name), pl = strlen(passwd), cl = strlen(cls), gl = strlen(gecos),
+           dl = strlen(dir), sl = strlen(shell);
+    size_t vlen = nl + 1 + pl + 1 + 4 + 4 + 8 + cl + 1 + gl + 1 + dl + 1 + sl + 1 + 8 + 4;
+    unsigned char *val = calloc(1, vlen);
+    if (!val) return -1;
+    unsigned char *p = val;
+    memcpy(p, name, nl + 1); p += nl + 1;
+    memcpy(p, passwd, pl + 1); p += pl + 1;
+    memcpy(p, &uid, 4); p += 4;
+    memcpy(p, &gid, 4); p += 4;
+    memcpy(p, &change, 8); p += 8;
+    memcpy(p, cls, cl + 1); p += cl + 1;
+    memcpy(p, gecos, gl + 1); p += gl + 1;
+    memcpy(p, dir, dl + 1); p += dl + 1;
+    memcpy(p, shell, sl + 1); p += sl + 1;
+    memcpy(p, &expire, 8); p += 8;
+    uint32_t flags = 0;
+    memcpy(p, &flags, 4); p += 4;
+    if ((size_t)(p - val) != vlen) { fprintf(stderr, "vlen mismatch\n"); return -1; }
+    DBT k, d;
+    memset(&k, 0, sizeof(k)); memset(&d, 0, sizeof(d));
+    d.data = val; d.size = vlen;
+    key1[0] = '1';
+    if (nl > 254) nl = 254;
+    memcpy(key1 + 1, name, nl);
+    k.data = key1; k.size = 1 + nl;
+    if (db->put(db, &k, &d, 0) != 0) { fprintf(stderr, "put name failed %s\n", name); return -1; }
+    key3[0] = '3'; memcpy(key3 + 1, &uid, 4);
+    k.data = key3; k.size = 5;
+    if (db->put(db, &k, &d, 0) != 0) { fprintf(stderr, "put uid failed %s\n", name); return -1; }
+    key2[0] = '2'; memcpy(key2 + 1, &num, 4);
+    k.data = key2; k.size = 5;
+    if (db->put(db, &k, &d, 0) != 0) { fprintf(stderr, "put num failed %s\n", name); return -1; }
+    free(val);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4) { fprintf(stderr, "usage: %s master.passwd pwd.db spwd.db\n", argv[0]); return 2; }
+    FILE *f = fopen(argv[1], "r");
+    if (!f) { perror("fopen"); return 1; }
+    DB *pdb = dbopen(argv[2], O_CREAT|O_TRUNC|O_RDWR, 0644, DB_HASH, NULL);
+    DB *sdb = dbopen(argv[3], O_CREAT|O_TRUNC|O_RDWR, 0600, DB_HASH, NULL);
+    if (!pdb || !sdb) { perror("dbopen"); return 1; }
+    char line[4096]; uint32_t num = 0; int rc = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strchr(line, '\n'); if (nl) *nl = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        char *fields[10]; int nf = 0; char *p = line;
+        while (nf < 10) { fields[nf++] = p; char *c = strchr(p, ':'); if (!c) break; *c = '\0'; p = c + 1; }
+        if (nf < 10) { fprintf(stderr, "bad line: %s\n", line); rc = 1; break; }
+        int32_t uid = (int32_t)strtol(fields[2], NULL, 10);
+        int32_t gid = (int32_t)strtol(fields[3], NULL, 10);
+        int64_t change = strtoll(fields[5], NULL, 10);
+        int64_t expire = strtoll(fields[6], NULL, 10);
+        const char *passwd = fields[1];
+        ++num;
+        if (put_entry(pdb, fields[0], "*", uid, gid, change, fields[4], fields[7], fields[8], fields[9], expire, num) != 0 ||
+            put_entry(sdb, fields[0], passwd, uid, gid, change, fields[4], fields[7], fields[8], fields[9], expire, num) != 0) { rc = 1; break; }
+    }
+    fclose(f);
+    if (pdb->close(pdb) != 0 || sdb->close(sdb) != 0) { fprintf(stderr, "close failed\n"); rc = 1; }
+    return rc;
+}
+'''
 MACHO_MAGICS = {b'\xfe\xed\xfa\xcf', b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'}
 STABLE_JBROOT = '/private/var/db/marble/jbroot'
 STABLE_IRISIND = STABLE_JBROOT + '/usr/libexec/irisind'
@@ -302,6 +396,156 @@ def rewrite_irisind_plist(plist_data: dict, jbroot_name: str) -> dict:
     return plist_data
 
 
+def download_bootstrap(dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + '.part')
+    tmp.unlink(missing_ok=True)
+    try:
+        req = urllib.request.Request(ROOTHIDE_BOOTSTRAP_URL,
+                                     headers={'User-Agent': 'UniXNU-marble/1.0'})
+        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open('wb') as fh:
+            shutil.copyfileobj(resp, fh)
+    except (OSError, urllib.error.URLError):
+        tmp.unlink(missing_ok=True)
+        subprocess.run(['curl', '-fsSL', '--retry', '3', '-o', str(tmp),
+                        ROOTHIDE_BOOTSTRAP_URL], check=True)
+    actual = sha256_file(tmp)
+    if actual != ROOTHIDE_BOOTSTRAP_SHA256:
+        tmp.unlink(missing_ok=True)
+        raise SystemExit(f'RootHide bootstrap SHA-256 mismatch: {actual} != {ROOTHIDE_BOOTSTRAP_SHA256}')
+    tmp.replace(dest)
+    return dest
+
+
+def resolve_bootstrap(args, out: Path) -> Path:
+    candidates = []
+    if args.bootstrap:
+        candidates.append(Path(args.bootstrap))
+    env = os.environ.get('MARBLE_ROOTHIDE_BOOTSTRAP')
+    if env:
+        candidates.append(Path(env))
+    candidates.extend([
+        args.inputs / 'bootstrap_roothide_1900.tar.zst',
+        args.liter8 / 'device/bootstrap_roothide_1900.tar.zst',
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            actual = sha256_file(cand)
+            if actual != ROOTHIDE_BOOTSTRAP_SHA256:
+                raise SystemExit(f'RootHide bootstrap SHA-256 mismatch for {cand}: {actual} '
+                                 f'!= {ROOTHIDE_BOOTSTRAP_SHA256}')
+            return cand.resolve()
+    print(f'Downloading RootHide bootstrap {ROOTHIDE_BOOTSTRAP_URL}', flush=True)
+    return download_bootstrap(out / 'bootstrap_roothide_1900.tar.zst')
+
+
+def normalize_passwd_files(prim: Path) -> None:
+    replacements = {'4294967294': '-2', '4294967295': '-1'}
+    for rel in ('etc/master.passwd', 'etc/passwd', 'etc/group'):
+        path = prim / rel
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(f'missing passwd database file: {rel}')
+        out_lines = []
+        for line in path.read_text().splitlines(keepends=True):
+            ending = '\n' if line.endswith('\n') else ''
+            body = line[:-1] if ending else line
+            if not body or body.startswith('#'):
+                out_lines.append(line)
+                continue
+            fields = body.split(':')
+            out_lines.append(':'.join(replacements.get(f, f) for f in fields) + ending)
+        path.write_text(''.join(out_lines))
+    master = (prim / 'etc/master.passwd').read_text()
+    for user in ('root', 'mobile'):
+        if not re.search(rf'^{user}:', master, re.M):
+            raise RuntimeError(f'master.passwd missing {user}')
+
+
+def generate_passwd_dbs(prim: Path) -> None:
+    master = prim / 'etc/master.passwd'
+    pwd_db = prim / 'etc/pwd.db'
+    spwd_db = prim / 'etc/spwd.db'
+    for path in (pwd_db, spwd_db):
+        path.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix='rh-pwdb-') as td:
+        tmp = Path(td)
+        source = tmp / 'mkpasswddb.c'
+        source.write_text(PASSWD_DB_HELPER)
+        exe = tmp / 'mkpasswddb'
+        run(['xcrun', '--sdk', 'macosx', 'clang', '-O2', '-Wall', '-Wextra', '-Werror',
+             source, '-o', exe])
+        run([exe, master, pwd_db, spwd_db])
+    pwd_db.chmod(0o644)
+    spwd_db.chmod(0o600)
+    for path in (pwd_db, spwd_db):
+        if not path.is_file() or path.stat().st_size == 0:
+            raise RuntimeError(f'failed to generate {path}')
+
+
+def rewrite_irisin_app_jbroot_refs(prim: Path, irisin_app: Path) -> None:
+    for dirpath, _, filenames in os.walk(irisin_app, followlinks=False):
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if not is_macho(path):
+                continue
+            depth = len(path.parent.relative_to(prim).parts)
+            up = '/'.join(['..'] * depth)
+            for kind, old in macho_load_command_paths(path):
+                if old == '@loader_path/.jbroot':
+                    new = '@loader_path/' + up
+                elif old.startswith('@loader_path/.jbroot/'):
+                    new = '@loader_path/' + up + '/' + old[len('@loader_path/.jbroot/'):]
+                else:
+                    continue
+                if kind == 'id':
+                    cmd = ['install_name_tool', '-id', new, str(path)]
+                elif kind == 'load':
+                    cmd = ['install_name_tool', '-change', old, new, str(path)]
+                else:
+                    cmd = ['install_name_tool', '-rpath', old, new, str(path)]
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                if result.returncode != 0:
+                    raise RuntimeError(f'install_name_tool failed on {path} ({old}): {result.stderr.strip()}')
+    leftovers = []
+    for dirpath, _, filenames in os.walk(irisin_app, followlinks=False):
+        for name in sorted(filenames):
+            path = Path(dirpath) / name
+            if not is_macho(path):
+                continue
+            for kind, old in macho_load_command_paths(path):
+                if old == '@loader_path/.jbroot' or old.startswith('@loader_path/.jbroot/'):
+                    leftovers.append(f'{path.relative_to(prim)} {kind}={old}')
+    if leftovers:
+        raise RuntimeError(f'Irisin still references .jbroot symlink: {leftovers[:5]}')
+
+
+def remove_irisin_jbroot_links(irisin_app: Path) -> int:
+    removed = 0
+    for dirpath, dirnames, filenames in os.walk(irisin_app, followlinks=False):
+        dp = Path(dirpath)
+        for name in [*dirnames, *filenames]:
+            path = dp / name
+            if name == '.jbroot' and path.is_symlink():
+                path.unlink()
+                removed += 1
+    return removed
+
+
+def sign_bundle_16k(app: Path) -> str:
+    run(['codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE),
+         '--digest-algorithm', 'sha256', '--preserve-metadata=identifier,entitlements',
+         '--generate-entitlement-der', str(app)])
+    run(['codesign', '--verify', '--strict', '--deep', str(app)])
+    detail = subprocess.run(['codesign', '--display', '--verbose=4', str(app)],
+                            check=True, capture_output=True, text=True).stderr
+    if not re.search(rf'^Page size={PAGE_SIZE}$', detail, re.MULTILINE):
+        raise RuntimeError(f'Bundle signature page size is not {PAGE_SIZE}: {app}')
+    match = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.MULTILINE)
+    if not match:
+        raise RuntimeError(f'No bundle CDHash after signing {app}')
+    return match.group(1)
+
+
 def sign_16k(path: Path, identifier: str, entitlements: Path | None = None) -> str:
     cmd = [
         'codesign', '--force', '--sign', '-', '--pagesize', str(PAGE_SIZE),
@@ -427,6 +671,7 @@ def main():
     parser.add_argument('--inputs', type=Path, default=REPO / 'outputs/UniXNU_marble/inputs/roothide')
     parser.add_argument('--out', type=Path, default=REPO / 'outputs/UniXNU_marble/build/roothide')
     parser.add_argument('--jbroot-name', default='')
+    parser.add_argument('--bootstrap', type=Path, help='RootHide bootstrap archive (default: inputs/liter8/cached download)')
     args = parser.parse_args()
 
     jbroot_name = args.jbroot_name or generate_jbroot_name()
@@ -435,17 +680,16 @@ def main():
 
     ellekit_deb = (args.inputs / 'ellekit_1.2-3_iphoneos-arm64e.deb').resolve()
     irisin_deb = (args.inputs / 'wiki.qaq.irisin_5.1.11_iphoneos-arm64e.deb').resolve()
-    bootstrap_zst = (args.liter8 / 'device/bootstrap_1900.tar.zst').resolve()
     assert sha256_file(ellekit_deb) == ELLEKIT_SHA256, 'ellekit sha mismatch'
     assert sha256_file(irisin_deb) == IRISIN_SHA256, 'irisin sha mismatch'
-    assert bootstrap_zst.is_file(), f'missing {bootstrap_zst}'
 
-    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-    l8dev = args.liter8 / 'device'
     out = args.out.resolve()
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
+    bootstrap_zst = resolve_bootstrap(args, out)
+    sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+    l8dev = args.liter8 / 'device'
 
     # 1. Build pure-C/ObjC RootHide helpers (universal arm64+arm64e, 16 KiB pages).
     helpers = out / 'helpers'
@@ -469,13 +713,6 @@ def main():
                     ['-std=c99', '-I', str(l8dev / 'common')],
                     install_name='@loader_path/.jbroot/usr/lib/libroot.dylib', is_dylib=True)
     sign_record('libroot.dylib', libroot, 'com.liter8.libroot')
-
-    libroothide = helpers / 'libroothide.dylib'
-    build_universal(sdk, [REPO / 'package/roothide/libroothide.mm'], libroothide,
-                    ['-std=c++17', '-fobjc-arc', '-I', str(l8dev / 'common'),
-                     '-framework', 'Foundation', '-lc++'],
-                    install_name='@loader_path/.jbroot/usr/lib/libroothide.dylib', is_dylib=True)
-    sign_record('libroothide.dylib', libroothide, 'org.unixnu.libroothide')
 
     rhhooks = helpers / 'l8roothidehooks.dylib'
     build_universal(sdk, [l8dev / 'roothidehooks/l8roothidehooks.m'], rhhooks,
@@ -501,21 +738,22 @@ def main():
         prim.mkdir()
         sec.mkdir()
 
-        # Extract Procursus 1900 bootstrap (./var/jb/... -> prim/)
-        bs_tmp = stage / 'bs'
-        bs_tmp.mkdir()
+        # Extract the RootHide (own-goal stripe 1900) bootstrap; it is root-relative,
+        # ships libvroot/libvrootapi/libiosexec/real libroothide, and has no /var/jb prefix.
         p1 = subprocess.Popen(['zstd', '-dc', str(bootstrap_zst)], stdout=subprocess.PIPE)
-        subprocess.run(['tar', '-xf', '-', '-C', str(bs_tmp)], stdin=p1.stdout, check=True)
+        subprocess.run(['tar', '-xf', '-', '-C', str(prim)], stdin=p1.stdout, check=True)
         p1.wait()
         assert p1.returncode == 0
-        vb = bs_tmp / 'var/jb'
-        assert vb.is_dir(), 'bootstrap missing var/jb'
-        for item in list(vb.iterdir()):
-            shutil.move(str(item), str(prim / item.name))
+        missing_bootstrap = [rel for rel in ROOTHIDE_REQUIRED
+                             if not (prim / rel).exists() and not (prim / rel).is_symlink()]
+        if missing_bootstrap:
+            raise RuntimeError(f'RootHide bootstrap missing required paths: {missing_bootstrap}')
 
         # Overlay ElleKit RootHide 1.2-3 and Irisin 5.1.11.
         extract_deb(ellekit_deb, prim)
         extract_deb(irisin_deb, prim)
+        normalize_passwd_files(prim)
+        generate_passwd_dbs(prim)
 
         # Strip /var/jb/usr/lib from Irisin LC_RPATH and place managed lists from RelaxinUD.
         irisin_app = prim / 'Applications/irisin.app'
@@ -583,18 +821,26 @@ def main():
                     continue
                 plist_data = plistlib.loads(plist_path.read_bytes())
                 changed_plist = False
+                def map_daemon_path(value):
+                    if not isinstance(value, str):
+                        return value
+                    for pfx in ('/private/var/jb/', '/var/jb/'):
+                        if value.startswith(pfx):
+                            return f'{apps_prefix}/{jbroot_name}/' + value[len(pfx):]
+                    for pfx in ('/usr/', '/bin/', '/sbin/'):
+                        if value.startswith(pfx):
+                            return f'{apps_prefix}/{jbroot_name}{value}'
+                    return value
                 if 'ProgramArguments' in plist_data and isinstance(plist_data['ProgramArguments'], list):
-                    new_args = [
-                        a.replace('/var/jb/', f'{apps_prefix}/{jbroot_name}/')
-                        if isinstance(a, str) and a.startswith('/var/jb/') else a
-                        for a in plist_data['ProgramArguments']
-                    ]
+                    new_args = [map_daemon_path(a) for a in plist_data['ProgramArguments']]
                     if new_args != plist_data['ProgramArguments']:
                         plist_data['ProgramArguments'] = new_args
                         changed_plist = True
-                if isinstance(plist_data.get('Program'), str) and plist_data['Program'].startswith('/var/jb/'):
-                    plist_data['Program'] = plist_data['Program'].replace('/var/jb/', f'{apps_prefix}/{jbroot_name}/', 1)
-                    changed_plist = True
+                if isinstance(plist_data.get('Program'), str):
+                    new_program = map_daemon_path(plist_data['Program'])
+                    if new_program != plist_data['Program']:
+                        plist_data['Program'] = new_program
+                        changed_plist = True
                 if changed_plist:
                     plist_path.write_bytes(plistlib.dumps(plist_data))
         # Patch Irisin LaunchDaemon plist to the stable jbroot symlink path and
@@ -610,7 +856,6 @@ def main():
         # Install libroot, roothidehooks, cfprefshook + filter plists + markers.
         (prim / 'usr/lib/TweakInject').mkdir(parents=True, exist_ok=True)
         shutil.copy2(libroot, prim / 'usr/lib/libroot.dylib')
-        shutil.copy2(libroothide, prim / 'usr/lib/libroothide.dylib')
         shutil.copy2(rhhooks, prim / 'usr/lib/TweakInject/l8roothidehooks.dylib')
         shutil.copy2(l8dev / 'roothidehooks/l8roothidehooks.plist',
                      prim / 'usr/lib/TweakInject/l8roothidehooks.plist')
@@ -649,34 +894,7 @@ def main():
         os.symlink('private/var', prim / 'var')
         os.symlink(f'{apps_prefix}/{jbroot_name}', sec / '.jbroot')
 
-        # Re-sign ElleKit + Irisin + any rpath-rewritten Mach-Os at 16 KiB pages
-        # BEFORE creating irisin.app/.jbroot (codesign --verify rejects symlinks escaping .app).
-        if (irisin_app / '.jbroot').is_symlink():
-            (irisin_app / '.jbroot').unlink()
-        signed_count = 0
-        to_sign = sorted(rpath_rewritten | irisin_framework_machos | rootless_rewritten | {
-            'usr/lib/libellekit.dylib',
-            'usr/lib/ellekit/libinjector.dylib',
-            'usr/lib/ellekit/MobileSafety.dylib',
-            'Applications/irisin.app/irisin',
-            'usr/libexec/irisind',
-            'usr/libexec/irisin-install',
-            'usr/bin/irisin-cli',
-        })
-        for rel in to_sign:
-            p = prim / rel
-            if is_macho(p):
-                cdhashes[rel] = resign_preserving_entitlements(p, f'org.roothide.{p.name}')
-                cdhashes_by_arch[rel] = slice_cdhashes(p)
-                signed_count += 1
-
-        # Ensure Irisin app has its relative .jbroot link, then normalize & verify links.
-        irisin_jbl = irisin_app / '.jbroot'
-        if irisin_jbl.exists() or irisin_jbl.is_symlink():
-            irisin_jbl.unlink()
-        os.symlink('../../.jbroot', irisin_jbl)
-
-        # Relocate rootless /var/jb/* symlinks from bootstrap_1900.tar.zst into
+        # Relocate rootless /var/jb/* symlinks from the bootstrap into
         # jbroot-relative paths (primary) or randomized primary container paths (secondary).
         for root_dir, is_secondary in ((prim, False), (sec, True)):
             for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
@@ -695,9 +913,40 @@ def main():
                             os.symlink(rel_target, p)
                             break
 
-        # Run Liter8's roothide_fixlinks.py on the primary container.
+        # Run Liter8's roothide_fixlinks.py on the primary container (normalizes
+        # internal symlinks and synthesizes .jbroot links for Mach-O directories).
         run(['python3', str(l8dev / 'roothide_fixlinks.py'), str(prim)])
         run(['python3', str(l8dev / 'roothide_fixlinks.py'), '--check', str(prim)])
+
+        # Irisin.app is a signed bundle: a .jbroot symlink escaping the bundle
+        # invalidates its resource seal. Rewrite its @loader_path/.jbroot refs to
+        # direct relative paths, drop the synthesized links inside the app, and
+        # re-seal the bundle after signing every Mach-O at 16 KiB pages.
+        rewrite_irisin_app_jbroot_refs(prim, irisin_app)
+        remove_irisin_jbroot_links(irisin_app)
+
+        # Re-sign every payload Mach-O at 16 KiB pages (RootHide bootstrap binaries
+        # are 4 KiB-signed upstream; codesign metadata is otherwise stale after rpath rewrites).
+        machos = []
+        for dirpath, _, filenames in os.walk(prim, followlinks=False):
+            dp = Path(dirpath)
+            for name in filenames:
+                p = dp / name
+                if is_macho(p):
+                    machos.append(p)
+        signed_count = 0
+        for p in sorted(machos):
+            rel = p.relative_to(prim).as_posix()
+            cdhashes[rel] = resign_preserving_entitlements(p, f'org.roothide.{p.name}')
+            cdhashes_by_arch[rel] = slice_cdhashes(p)
+            signed_count += 1
+
+        bundle_cdh = sign_bundle_16k(irisin_app)
+        iris_exe = irisin_app / 'irisin'
+        iris_arch = slice_cdhashes(iris_exe)
+        cdhashes['Applications/irisin.app'] = bundle_cdh
+        cdhashes['Applications/irisin.app/irisin'] = next(iter(iris_arch.values()))
+        cdhashes_by_arch['Applications/irisin.app/irisin'] = iris_arch
 
         # Fail closed if any rootless /var/jb symlink leaked into either container.
         leaked_links = []
