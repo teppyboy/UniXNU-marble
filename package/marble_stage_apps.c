@@ -310,11 +310,21 @@ static bool safe_symlink_target(const char *link_rel, const char *target) {
 }
 
 static int extract_tar(const char *root, bool apply_owner, bool allow_symlinks) {
-    if (mkdir(root, 0755) != 0 && errno != EEXIST) {
+    bool created_root = false;
+    if (mkdir(root, 0755) == 0) {
+        created_root = true;
+    } else if (errno != EEXIST) {
         fprintf(stderr, "mkdir %s: %s\n", root, strerror(errno));
         return 1;
+    } else {
+        struct stat st;
+        if (lstat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            fprintf(stderr, "root %s is not a directory\n", root);
+            return 1;
+        }
     }
-    if ((apply_owner && lchown(root, 501, 501) != 0) || chmod(root, 0755) != 0) {
+    if (created_root &&
+        ((apply_owner && lchown(root, 501, 501) != 0) || chmod(root, 0755) != 0)) {
         fprintf(stderr, "chown/chmod %s: %s\n", root, strerror(errno));
         return 1;
     }
